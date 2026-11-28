@@ -3,7 +3,7 @@ from pathlib import Path
 from app.database.connection import Database
 from app.database.seed_data import seed_demo_products
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 DEFAULT_CATEGORIES = ("Genel", "Gıda", "İçecek", "Temizlik", "Elektronik")
 
@@ -94,6 +94,8 @@ def _ensure_security_infrastructure(conn) -> None:
         ("pos_diff", "REAL"),
         ("expense_diff", "REAL"),
         ("closing_note", "TEXT"),
+        ("upper_drawer_cash", "REAL"),
+        ("lower_drawer_cash", "REAL"),
         ("reopened_at", "TEXT"),
         ("reopened_by", "TEXT"),
         ("reopen_reason", "TEXT"),
@@ -173,6 +175,7 @@ def _ensure_security_infrastructure(conn) -> None:
         """
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_credit_tx_customer ON credit_transactions(customer_id, tx_date)")
+    _ensure_column(conn, "credit_transactions", "linked_tx_id", "INTEGER")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_credit_tx_sale ON credit_transactions(sale_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_credit_tx_status ON credit_transactions(status)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_credit_tx_type_date ON credit_transactions(tx_type, tx_date)")

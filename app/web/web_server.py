@@ -1728,11 +1728,13 @@ def get_cash_day_status():
         )
         return jsonify({"ok": False, "forbidden": True, "message": "🚫 Geçmiş gün kasa bilgisi için Patron yetkisi gerekir."}), 403
     day = cloud_db.get_cash_day(business_date=req_date, user_id=user_id)
+    carryover = cloud_db.get_previous_cash_carryover(business_date=req_date, user_id=user_id)
     return jsonify({
         "ok": True,
         "business_date": req_date,
         "is_open": bool(day and day.get("status") == "open"),
         "day": day,
+        "carryover": carryover,
     })
 
 
@@ -1779,11 +1781,37 @@ def open_cash_day_route():
         opening_amount=val_check["value"],
         business_date=b_date,
         opening_note=str(data.get("opening_note") or data.get("note") or "").strip(),
+        check_carryover=bool(data.get("check_carryover", False)),
+        confirm_mismatch=bool(data.get("confirm_mismatch", False)),
         user_id=user_id,
         actor=actor,
     )
+    if not ok and isinstance(day_rec, dict) and day_rec.get("carryover_mismatch"):
+        return jsonify({
+            "ok": False,
+            "carryover_mismatch": True,
+            "message": msg,
+            "previous_date": day_rec.get("previous_date"),
+        }), 409
+
     if ok:
         notify_data_change(user_id)
+        if isinstance(day_rec, dict) and day_rec.get("morning_mismatch"):
+            mm = day_rec["morning_mismatch"]
+            try:
+                threading.Thread(
+                    target=send_push_to_all,
+                    kwargs={
+                        "title": "🚨 Sabah Kasa Devir Uyuşmazlığı!",
+                        "body": f"Önceki akşam kasada {mm['expected_morning_cash']:.2f} ₺ bırakıldı, sabah {mm['entered_amount']:.2f} ₺ girildi (Fark: {mm['diff']:+.2f} ₺).",
+                        "url": "/",
+                        "tag": f"morning-mismatch-{b_date}",
+                        "user_id": user_id,
+                    },
+                    daemon=True,
+                ).start()
+            except Exception:
+                pass
     return jsonify({"ok": ok, "message": msg, "day": day_rec}), (200 if ok else 400)
 
 
@@ -2152,9 +2180,80 @@ def cash_day_reconciliation_route():
     return jsonify({"ok": True, "reconciliation": summary, "role": actor["role"]})
 
 
+@app.route("/api/cash-day/check-blind", methods=["POST"])
+def check_blind_cash_day_route():
+    """Çalışana beklenen ciroyu göstermeden sayılan nakit ve POS'ta açık/fazlalık var mı kontrol eder; fark varsa Patron'a anında bildirim gönderir."""
+    denied = enforce_permission("cash_day:close", "CASH_DAY_BLIND_CHECK")
+    if denied:
+        return denied
+    user_id = get_current_user_id()
+    actor = get_current_actor()
+    data = request.json or {}
+    today_str = get_turkey_now_str("%Y-%m-%d")
+    b_date = str(data.get("business_date") or today_str).strip()[:10]
+
+    try:
+        c_cash = float(data.get("counted_cash"))
+        e_pos = float(data.get("entered_pos_total", 0))
+    except (ValueError, TypeError):
+        return jsonify({"ok": False, "message": "Lütfen kasadaki toplam nakit ve POS tutarını sayısal olarak giriniz!"}), 400
+
+    if c_cash < 0 or e_pos < 0:
+        return jsonify({"ok": False, "message": "Tutarlar negatif olamaz!"}), 400
+
+    summary = cloud_db.get_cash_summary(
+        business_date=b_date,
+        user_id=user_id,
+        counted_cash=c_cash,
+        entered_pos_total=e_pos,
+    )
+    cash_cmp = summary["comparison"]["cash"]
+    pos_cmp = summary["comparison"]["pos"]
+    has_diff = bool(summary["has_difference"])
+
+    warnings = []
+    if cash_cmp["status"] == "shortage":
+        warnings.append(f"Nakit kasada {abs(float(cash_cmp['diff'])):.2f} ₺ AÇIK (eksik) var")
+    elif cash_cmp["status"] == "surplus":
+        warnings.append(f"Nakit kasada +{float(cash_cmp['diff']):.2f} ₺ FAZLALIK var")
+    if pos_cmp["status"] == "shortage":
+        warnings.append(f"POS toplamında {abs(float(pos_cmp['diff'])):.2f} ₺ AÇIK (eksik) var")
+    elif pos_cmp["status"] == "surplus":
+        warnings.append(f"POS toplamında +{float(pos_cmp['diff']):.2f} ₺ FAZLALIK var")
+
+    if has_diff:
+        emp_msg = f"⚠️ Girdiğiniz değerlerde fark tespit edildi: {', '.join(warnings)}. Lütfen tekrar kontrol sağlayınız!"
+        try:
+            threading.Thread(
+                target=send_push_to_all,
+                kwargs={
+                    "title": "🚨 Gün Sonu Sayımda FARK Tespit Edildi!",
+                    "body": f"{actor['name']}: {', '.join(warnings)} (Girilen Nakit: {c_cash:.2f} ₺, POS: {e_pos:.2f} ₺).",
+                    "url": "/",
+                    "tag": f"day-check-diff-{b_date}",
+                    "user_id": user_id,
+                },
+                daemon=True,
+            ).start()
+        except Exception:
+            pass
+    else:
+        emp_msg = "✅ Girdiğiniz nakit ve POS değerleri tam tutuyor! Şimdi bozuk paraları ayırıp tam paraları alt çekmeceye kaldırabilirsiniz."
+
+    return jsonify({
+        "ok": True,
+        "has_difference": has_diff,
+        "cash_status": cash_cmp["status"],
+        "cash_diff": cash_cmp["diff"],
+        "pos_status": pos_cmp["status"],
+        "pos_diff": pos_cmp["diff"],
+        "employee_message": emp_msg,
+    })
+
+
 @app.route("/api/cash-day/close", methods=["POST"])
 def close_cash_day_route():
-    """Gün sonu kapanışını ve mutabakatı onaylar, günü kilitler."""
+    """Gün sonu kapanışını, üst/alt çekmece nakit ayrımını onaylar ve Patron'a günlük ciro + fark bildirimi yollar."""
     denied = enforce_permission("cash_day:close", "CASH_DAY_CLOSE")
     if denied:
         return denied
@@ -2220,6 +2319,23 @@ def close_cash_day_route():
             }), (409 if exp_chk["requires_confirmation"] else 400)
         ent_exp_val = exp_chk["value"]
 
+    raw_upper = data.get("upper_drawer_cash")
+    upper_val = None
+    if raw_upper is not None and str(raw_upper).strip() != "":
+        up_chk = validate_monetary_amount(
+            raw_upper,
+            field_label="Üst çekmece bozuk para",
+            allow_zero=True,
+            confirm_high_amount=confirm_high,
+        )
+        if not up_chk["ok"]:
+            return jsonify({
+                "ok": False,
+                "message": up_chk["message"],
+                "requires_confirmation": up_chk["requires_confirmation"],
+            }), (409 if up_chk["requires_confirmation"] else 400)
+        upper_val = up_chk["value"]
+
     # Kapanışta sabah kasa da düzenlendiyse önce saatli değişiklik kaydını işle
     raw_open = data.get("opening_amount")
     if raw_open is not None and str(raw_open).strip() != "":
@@ -2243,6 +2359,7 @@ def close_cash_day_route():
         entered_pos_total=pos_val["value"],
         business_date=b_date,
         closing_note=str(data.get("closing_note") or "").strip(),
+        upper_drawer_cash=upper_val,
         new_expenses=data.get("new_expenses") or [],
         entered_expenses_total=ent_exp_val,
         user_id=user_id,
@@ -2250,6 +2367,38 @@ def close_cash_day_route():
     )
     if ok:
         notify_data_change(user_id)
+        try:
+            s = summary or {}
+            tot_rev = float(s.get("total_revenue") or 0.0)
+            has_diff = bool(s.get("has_difference"))
+            c_lbl = s.get("comparison", {}).get("cash", {}).get("label") or "Tutuyor"
+            p_lbl = s.get("comparison", {}).get("pos", {}).get("label") or "Tutuyor"
+            drawer_txt = ""
+            if s.get("upper_drawer_cash") is not None:
+                drawer_txt = f" · Alt Çekmece: {float(s.get('lower_drawer_cash') or 0):.2f} ₺ · Üst Bozuk: {float(s['upper_drawer_cash']):.2f} ₺"
+            push_title = (
+                f"🚨 Gün Sonu FARKLI Kapatıldı! (Ciro: {tot_rev:.2f} ₺)"
+                if has_diff
+                else f"📊 Gün Sonu Alındı — Bugünkü Ciro: {tot_rev:.2f} ₺"
+            )
+            push_body = (
+                f"Nakit Satış: {float(s.get('cash_sales') or 0):.2f} ₺ · POS: {float(s.get('pos_sales') or 0):.2f} ₺ · "
+                f"Veresiye: {float(s.get('credit_sales') or 0):.2f} ₺ · Gider: {float(s.get('total_expenses') or 0):.2f} ₺ | "
+                f"Kasa: {c_lbl} · POS: {p_lbl}{drawer_txt}"
+            )
+            threading.Thread(
+                target=send_push_to_all,
+                kwargs={
+                    "title": push_title,
+                    "body": push_body,
+                    "url": "/",
+                    "tag": f"day-close-{b_date}",
+                    "user_id": user_id,
+                },
+                daemon=True,
+            ).start()
+        except Exception:
+            pass
     return jsonify({"ok": ok, "message": msg, "reconciliation": summary}), (200 if ok else 400)
 
 
@@ -2365,6 +2514,7 @@ def add_credit_collection_route():
         customer_id=int(customer_id),
         amount=val_check["value"],
         payment_method=data.get("payment_method", "nakit"),
+        clear_remaining_debt=bool(data.get("clear_remaining_debt", False)),
         note=str(data.get("note") or "").strip(),
         tx_date=tx_date,
         user_id=user_id,
@@ -2372,7 +2522,266 @@ def add_credit_collection_route():
     )
     if ok:
         notify_data_change(user_id)
-    return jsonify({"ok": ok, "message": msg, "collection": rec}), (200 if ok else 400)
+    return jsonify({
+        "ok": ok,
+        "message": msg,
+        "collection": rec,
+        "recent_sales": cloud_db.get_recent_sales(user_id=user_id, limit=5) if ok else [],
+    }), (200 if ok else 400)
+
+
+# ════════════════════════════════════════════════════════════════════
+# POS GÜNLÜK KENDİ HATASINI DÜZELTME / İPTAL & HIZLI PATRON ÇEKİM UÇ NOKTALARI
+# (Sadece bugünün açık kasa gününde çalışır; her işlem audit_logs'a işlenir)
+# ════════════════════════════════════════════════════════════════════
+def _ensure_open_today_for_pos(user_id: int) -> tuple[Optional[str], Optional[tuple]]:
+    today_str = get_turkey_now_str("%Y-%m-%d")
+    day = cloud_db.get_cash_day(business_date=today_str, user_id=user_id)
+    if day and str(day.get("status") or "").lower() == "closed":
+        return None, (jsonify({"ok": False, "day_closed": True, "message": f"🔒 {today_str} günü kapatılmıştır! Kapanan günde işlem yapılamaz."}), 409)
+    if not day or day.get("status") != "open":
+        return None, (jsonify({"ok": False, "day_not_open": True, "message": "⚠️ Önce sabah kasasını girerek günü açınız!"}), 409)
+    return today_str, None
+
+
+@app.route("/api/pos/patron-withdraw", methods=["POST"])
+def pos_quick_patron_withdraw_route():
+    """POS ekranından şifre değiştirmeye veya not yazmaya gerek kalmadan hızlı 'Patron Nakit Aldı' kaydı."""
+    denied = enforce_permission("sale:create", "POS_PATRON_WITHDRAW")
+    if denied:
+        return denied
+    user_id = get_current_user_id()
+    actor = get_current_actor()
+    _, err_resp = _ensure_open_today_for_pos(user_id)
+    if err_resp:
+        return err_resp
+
+    data = request.json or {}
+    confirm_high = bool(data.get("confirm_high_amount", False))
+    val_check = validate_monetary_amount(
+        data.get("amount"),
+        field_label="Patron nakit çekim tutarı",
+        allow_zero=False,
+        confirm_high_amount=confirm_high,
+    )
+    if not val_check["ok"]:
+        return jsonify({
+            "ok": False,
+            "message": val_check["message"],
+            "requires_confirmation": val_check["requires_confirmation"],
+            "amount": val_check["value"],
+        }), (409 if val_check["requires_confirmation"] else 400)
+
+    desc = str(data.get("note") or data.get("description") or "").strip() or "Patron kasadan nakit aldı"
+    ok, msg, mov = cloud_db.add_cash_movement(
+        movement_type="kasa_cikis",
+        category="patron_cekis",
+        amount=val_check["value"],
+        description=desc,
+        user_id=user_id,
+        actor=actor,
+    )
+    if ok:
+        notify_data_change(user_id)
+    return jsonify({"ok": ok, "message": msg, "movement": mov}), (200 if ok else 400)
+
+
+@app.route("/api/pos/recent-sales/<int:sale_id>/update", methods=["POST"])
+def pos_update_recent_sale_route(sale_id: int):
+    """POS Son 5 İşlem panelinden bugüne ait bir satışı düzenler (ödeme türü, tutar, müşteri)."""
+    denied = enforce_permission("sale:create", "POS_RECENT_SALE_UPDATE")
+    if denied:
+        return denied
+    user_id = get_current_user_id()
+    actor = get_current_actor()
+    today_str, err_resp = _ensure_open_today_for_pos(user_id)
+    if err_resp:
+        return err_resp
+
+    with cloud_db.db.get_connection() as conn:
+        s_row = conn.execute("SELECT sold_at FROM sales WHERE id = ?", (sale_id,)).fetchone()
+    if not s_row:
+        return jsonify({"ok": False, "message": "Satış kaydı bulunamadı!"}), 404
+    if str(s_row["sold_at"] or "")[:10] != today_str and not has_permission(actor["role"], "sale:edit"):
+        return jsonify({"ok": False, "forbidden": True, "message": "🚫 Sadece bugüne ait son satışlar düzenlenebilir."}), 403
+
+    data = request.json or {}
+    confirm_high = bool(data.get("confirm_high_amount", False))
+    new_total = None
+    if data.get("total_amount") is not None and str(data.get("total_amount")).strip() != "":
+        chk = validate_monetary_amount(data.get("total_amount"), field_label="Satış tutarı", allow_zero=True, confirm_high_amount=confirm_high)
+        if not chk["ok"]:
+            return jsonify({"ok": False, "message": chk["message"], "requires_confirmation": chk["requires_confirmation"]}), (409 if chk["requires_confirmation"] else 400)
+        new_total = chk["value"]
+
+    ok, msg, updated = cloud_db.update_pos_sale(
+        sale_id=sale_id,
+        payment_method=data.get("payment_method"),
+        total_amount=new_total,
+        customer_id=data.get("customer_id"),
+        customer_name=data.get("customer_name"),
+        note=data.get("note"),
+        user_id=user_id,
+        actor=actor,
+    )
+    if ok:
+        notify_data_change(user_id)
+    return jsonify({
+        "ok": ok,
+        "message": msg,
+        "sale": updated,
+        "recent_sales": cloud_db.get_recent_sales(user_id=user_id, limit=5) if ok else [],
+    }), (200 if ok else 400)
+
+
+@app.route("/api/pos/recent-sales/<int:sale_id>/cancel", methods=["POST"])
+def pos_cancel_recent_sale_route(sale_id: int):
+    """POS Son 5 İşlem panelinden bugüne ait bir satışı iptal eder; stok ve cari bakiyeyi geri alır, Patron raporuna düşürür."""
+    denied = enforce_permission("sale:create", "POS_RECENT_SALE_CANCEL")
+    if denied:
+        return denied
+    user_id = get_current_user_id()
+    actor = get_current_actor()
+    today_str, err_resp = _ensure_open_today_for_pos(user_id)
+    if err_resp:
+        return err_resp
+
+    with cloud_db.db.get_connection() as conn:
+        s_row = conn.execute("SELECT sold_at FROM sales WHERE id = ?", (sale_id,)).fetchone()
+    if not s_row:
+        return jsonify({"ok": False, "message": "Satış kaydı bulunamadı!"}), 404
+    if str(s_row["sold_at"] or "")[:10] != today_str and not has_permission(actor["role"], "sale:cancel"):
+        return jsonify({"ok": False, "forbidden": True, "message": "🚫 Sadece bugüne ait son satışlar iptal edilebilir."}), 403
+
+    data = request.json or {}
+    reason = str(data.get("cancel_reason") or "Yanlış ürün / barkod girişi").strip()
+    note = str(data.get("cancel_note") or "POS Son 5 İşlem ekranından iptal edildi").strip()
+    ok, msg = cloud_db.cancel_sale(
+        sale_id=sale_id,
+        cancel_reason=reason,
+        cancel_note=note,
+        user_id=user_id,
+        restore_stock=True,
+        actor=actor,
+    )
+    if ok:
+        notify_data_change(user_id)
+    return jsonify({
+        "ok": ok,
+        "message": msg,
+        "recent_sales": cloud_db.get_recent_sales(user_id=user_id, limit=5) if ok else [],
+    }), (200 if ok else 400)
+
+
+@app.route("/api/pos/recent-collections/<int:tx_id>/cancel", methods=["POST"])
+def pos_cancel_recent_collection_route(tx_id: int):
+    """POS Son 5 İşlem panelinden bugüne ait bir veresiye tahsilatını iptal eder."""
+    denied = enforce_permission("credit:collect", "POS_RECENT_COLLECTION_CANCEL")
+    if denied:
+        return denied
+    user_id = get_current_user_id()
+    actor = get_current_actor()
+    today_str, err_resp = _ensure_open_today_for_pos(user_id)
+    if err_resp:
+        return err_resp
+
+    with cloud_db.db.get_connection() as conn:
+        c_row = conn.execute("SELECT tx_date FROM credit_transactions WHERE id = ?", (tx_id,)).fetchone()
+    if not c_row:
+        return jsonify({"ok": False, "message": "Tahsilat kaydı bulunamadı!"}), 404
+    if str(c_row["tx_date"] or "")[:10] != today_str and not has_permission(actor["role"], "credit:cancel"):
+        return jsonify({"ok": False, "forbidden": True, "message": "🚫 Sadece bugüne ait tahsilatlar iptal edilebilir."}), 403
+
+    data = request.json or {}
+    reason = str(data.get("cancel_reason") or "Yanlış tutar / miktar girişi").strip()
+    note = str(data.get("cancel_note") or "POS Son 5 İşlem ekranından iptal edildi").strip()
+    ok, msg = cloud_db.cancel_credit_collection(
+        tx_id=tx_id,
+        cancel_reason=reason,
+        cancel_note=note,
+        user_id=user_id,
+        actor=actor,
+    )
+    if ok:
+        notify_data_change(user_id)
+    return jsonify({
+        "ok": ok,
+        "message": msg,
+        "recent_sales": cloud_db.get_recent_sales(user_id=user_id, limit=5) if ok else [],
+    }), (200 if ok else 400)
+
+
+@app.route("/api/pos/expenses/<int:expense_id>/update", methods=["POST"])
+def pos_update_today_expense_route(expense_id: int):
+    """Bugünün açık kasa gününde girilmiş hatalı gideri (örn: 500 ₺ -> 50 ₺) ve notunu günceller; Patron raporuna loglar."""
+    denied = enforce_permission("cash_day:open", "POS_EXPENSE_UPDATE")
+    if denied:
+        return denied
+    user_id = get_current_user_id()
+    actor = get_current_actor()
+    today_str, err_resp = _ensure_open_today_for_pos(user_id)
+    if err_resp:
+        return err_resp
+
+    with cloud_db.db.get_connection() as conn:
+        e_row = conn.execute("SELECT expense_date FROM expenses WHERE id = ?", (expense_id,)).fetchone()
+    if not e_row:
+        return jsonify({"ok": False, "message": "Gider kaydı bulunamadı!"}), 404
+    if str(e_row["expense_date"] or "")[:10] != today_str and not has_permission(actor["role"], "expense:cancel"):
+        return jsonify({"ok": False, "forbidden": True, "message": "🚫 Sadece bugüne ait giderler düzenlenebilir."}), 403
+
+    data = request.json or {}
+    confirm_high = bool(data.get("confirm_high_amount", False))
+    chk = validate_monetary_amount(data.get("amount"), field_label="Gider tutarı", allow_zero=False, confirm_high_amount=confirm_high)
+    if not chk["ok"]:
+        return jsonify({"ok": False, "message": chk["message"], "requires_confirmation": chk["requires_confirmation"]}), (409 if chk["requires_confirmation"] else 400)
+
+    ok, msg, exp = cloud_db.update_expense(
+        expense_id=expense_id,
+        amount=chk["value"],
+        title=data.get("title"),
+        note=data.get("note"),
+        payment_method=data.get("payment_method"),
+        user_id=user_id,
+        actor=actor,
+    )
+    if ok:
+        notify_data_change(user_id)
+    return jsonify({"ok": ok, "message": msg, "expense": exp}), (200 if ok else 400)
+
+
+@app.route("/api/pos/expenses/<int:expense_id>/cancel", methods=["POST"])
+def pos_cancel_today_expense_route(expense_id: int):
+    """Bugünün açık kasa gününde girilmiş hatalı gideri iptal eder (silinmiş olarak Patron raporuna düşer)."""
+    denied = enforce_permission("cash_day:open", "POS_EXPENSE_CANCEL")
+    if denied:
+        return denied
+    user_id = get_current_user_id()
+    actor = get_current_actor()
+    today_str, err_resp = _ensure_open_today_for_pos(user_id)
+    if err_resp:
+        return err_resp
+
+    with cloud_db.db.get_connection() as conn:
+        e_row = conn.execute("SELECT expense_date FROM expenses WHERE id = ?", (expense_id,)).fetchone()
+    if not e_row:
+        return jsonify({"ok": False, "message": "Gider kaydı bulunamadı!"}), 404
+    if str(e_row["expense_date"] or "")[:10] != today_str and not has_permission(actor["role"], "expense:cancel"):
+        return jsonify({"ok": False, "forbidden": True, "message": "🚫 Sadece bugüne ait giderler silinebilir."}), 403
+
+    data = request.json or {}
+    reason = str(data.get("cancel_reason") or "Yanlış tutar / miktar girişi").strip()
+    note = str(data.get("cancel_note") or "POS gider ekranından silindi").strip()
+    ok, msg = cloud_db.cancel_expense(
+        expense_id=expense_id,
+        cancel_reason=reason,
+        cancel_note=note,
+        user_id=user_id,
+        actor=actor,
+    )
+    if ok:
+        notify_data_change(user_id)
+    return jsonify({"ok": ok, "message": msg}), (200 if ok else 400)
 
 
 @app.route("/api/credit/collections/<int:tx_id>", methods=["DELETE"])

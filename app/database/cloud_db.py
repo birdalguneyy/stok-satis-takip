@@ -3257,11 +3257,12 @@ class CloudDatabase:
         user_id: Optional[Union[int, str]] = None,
         limit: int = 5,
     ) -> List[Dict[str, Any]]:
-        """Satış ekranının (POS) kenarında son yapılan işlemleri göstermek için en son N satışı döner."""
+        """Satış ekranının (POS) kenarında son yapılan işlemleri (aktif satışlar + veresiye tahsilatları) döner."""
         uid = self._resolve_user_id(user_id)
         safe_limit = max(1, min(int(limit or 5), 50))
         query = (
             "SELECT * FROM sales WHERE (user_id = ? OR user_id IS NULL) "
+            "AND COALESCE(status, 'active') != 'cancelled' "
             "ORDER BY replace(sold_at, 'T', ' ') DESC, id DESC LIMIT ?"
         )
         params: list = [uid, safe_limit]
@@ -3281,6 +3282,7 @@ class CloudDatabase:
                         items_by_sale.setdefault(i_dict["sale_id"], []).append(i_dict)
                     for s in s_list:
                         s["items"] = items_by_sale.get(s["id"], [])
+                        s["entry_type"] = "sale"
                 return s_list
 
         sales = _fetch_recent(query, params)
@@ -3307,7 +3309,203 @@ class CloudDatabase:
             except Exception:
                 pass
 
-        return sales
+        # Aktif veresiye tahsilatlarını da Son 5 İşlem listesine birleştir
+        collections_entries: List[Dict[str, Any]] = []
+        try:
+            with self.db.get_connection() as conn:
+                col_rows = conn.execute(
+                    """
+                    SELECT ct.*, cc.name AS customer_name,
+                           (SELECT COALESCE(SUM(amount_kurus), 0) FROM credit_transactions d
+                            WHERE d.linked_tx_id = ct.id AND COALESCE(d.status, 'active') != 'cancelled') AS discount_kurus
+                    FROM credit_transactions ct
+                    LEFT JOIN credit_customers cc ON cc.id = ct.customer_id
+                    WHERE (ct.user_id = ? OR ct.user_id IS NULL)
+                      AND ct.tx_type = 'tahsilat'
+                      AND COALESCE(ct.status, 'active') != 'cancelled'
+                    ORDER BY replace(ct.tx_date, 'T', ' ') DESC, ct.id DESC
+                    LIMIT ?
+                    """,
+                    (uid, safe_limit),
+                ).fetchall()
+                for cr in col_rows:
+                    amt = from_kurus(int(cr["amount_kurus"] or 0))
+                    disc = from_kurus(int(cr["discount_kurus"] or 0))
+                    pm = str(cr["payment_method"] or "nakit").lower()
+                    pm_lbl = "POS" if pm == "kart" else "Nakit"
+                    cust_name = cr["customer_name"] or "Cari Müşteri"
+                    summary_txt = f"💵 Veresiye Ödemesi ({pm_lbl}) — {cust_name}"
+                    if disc > 0:
+                        summary_txt += f" (+{disc:.2f} ₺ borç silindi / sıfırlandı)"
+                    collections_entries.append({
+                        "id": cr["id"],
+                        "tx_id": cr["id"],
+                        "entry_type": "collection",
+                        "sold_at": cr["tx_date"],
+                        "channel": "tahsilat",
+                        "payment_method": pm,
+                        "customer_id": cr["customer_id"],
+                        "customer_name": cust_name,
+                        "total_amount": amt,
+                        "discount_amount": disc,
+                        "item_count": 1,
+                        "note": cr["description"] or summary_txt,
+                        "items": [{"product_name": summary_txt, "quantity": 1, "unit": "adet", "unit_price": amt, "subtotal": amt}],
+                        "synced_to_cloud": 1,
+                    })
+        except Exception as e_col:
+            logger.debug(f"get_recent_sales tahsilat birleştirme uyarısı: {e_col}")
+
+        merged = list(sales) + collections_entries
+        merged.sort(key=lambda x: str(x.get("sold_at") or "").replace("T", " "), reverse=True)
+        return merged[:safe_limit]
+
+    def update_pos_sale(
+        self,
+        sale_id: int,
+        *,
+        payment_method: Optional[str] = None,
+        total_amount: Optional[float] = None,
+        customer_id: Optional[int] = None,
+        customer_name: Optional[str] = None,
+        note: Optional[str] = None,
+        user_id: Optional[int] = None,
+        actor: Optional[Dict[str, Any]] = None,
+    ) -> tuple[bool, str, Optional[Dict[str, Any]]]:
+        """POS Son 5 İşlem panelinden aktif bir satışı (ödeme türü, tutar, müşteri, not) günceller ve eski/yeni değerle audit log yazar."""
+        uid = self._resolve_user_id(user_id)
+        now = get_turkey_now_str()
+        act = actor or {"name": "Çalışan", "role": "calisan", "user_id": uid}
+
+        with self.db.get_connection() as conn:
+            sale = conn.execute(
+                "SELECT * FROM sales WHERE id = ? AND (user_id = ? OR user_id IS NULL)",
+                (int(sale_id), uid),
+            ).fetchone()
+            if not sale:
+                return False, "Düzenlenecek satış bulunamadı!", None
+            if str(sale["status"] or "active").lower() == "cancelled":
+                return False, "İptal edilmiş satış düzenlenemez!", None
+
+            old_pm = str(sale["payment_method"] or "nakit").lower()
+            old_total = round(float(sale["total_amount"] or 0.0), 2)
+            old_cust_id = sale["customer_id"]
+            old_cust_name = sale["customer_name"] or ""
+            old_note = sale["note"] or ""
+
+            new_pm = str(payment_method or old_pm).strip().lower()
+            if new_pm == "pos":
+                new_pm = "kart"
+            if new_pm not in ("nakit", "kart", "veresiye"):
+                return False, "Geçersiz ödeme yöntemi! (Nakit, POS veya Veresiye seçiniz)", None
+
+            new_total = round(float(total_amount), 2) if total_amount is not None else old_total
+            if new_total < 0:
+                return False, "Satış tutarı negatif olamaz!", None
+
+            new_note = str(note).strip() if note is not None else old_note
+            eff_cust_id = int(customer_id) if customer_id else (old_cust_id if new_pm == "veresiye" else None)
+            eff_cust_name = str(customer_name).strip() if customer_name is not None else old_cust_name
+
+            if new_pm == "veresiye":
+                if eff_cust_id:
+                    c_row = conn.execute("SELECT id, name FROM credit_customers WHERE id = ?", (eff_cust_id,)).fetchone()
+                    if not c_row:
+                        return False, "Seçilen cari müşteri bulunamadı!", None
+                    eff_cust_name = c_row["name"]
+                elif eff_cust_name:
+                    ex_c = conn.execute(
+                        "SELECT id, name FROM credit_customers WHERE lower(name) = lower(?) AND (user_id = ? OR user_id IS NULL)",
+                        (eff_cust_name, uid),
+                    ).fetchone()
+                    if ex_c:
+                        eff_cust_id = ex_c["id"]
+                        eff_cust_name = ex_c["name"]
+                    else:
+                        c_cur = conn.execute(
+                            "INSERT INTO credit_customers (user_id, name, created_at) VALUES (?, ?, ?)",
+                            (uid, eff_cust_name, now),
+                        )
+                        eff_cust_id = c_cur.lastrowid
+                else:
+                    return False, "Veresiye satış için müşteri seçilmeli veya müşteri adı yazılmalıdır!", None
+
+            # Eski cari hareketleri iptal et (varsa)
+            conn.execute(
+                """
+                UPDATE credit_transactions
+                SET status = 'cancelled', cancelled_at = ?, cancelled_by = ?, cancel_reason = 'Satış düzenlendi'
+                WHERE sale_id = ? AND COALESCE(status, 'active') != 'cancelled'
+                """,
+                (now, act.get("name") or "Çalışan", int(sale_id)),
+            )
+
+            paid_cash = new_total if new_pm == "nakit" else 0.0
+            paid_pos = new_total if new_pm == "kart" else 0.0
+            credit_amt = new_total if new_pm == "veresiye" else 0.0
+
+            conn.execute(
+                """
+                UPDATE sales
+                SET payment_method = ?,
+                    total_amount = ?,
+                    paid_cash_amount = ?,
+                    paid_pos_amount = ?,
+                    credit_amount = ?,
+                    customer_id = ?,
+                    customer_name = ?,
+                    note = ?,
+                    synced_to_cloud = 0
+                WHERE id = ?
+                """,
+                (new_pm, new_total, paid_cash, paid_pos, credit_amt, eff_cust_id, eff_cust_name or None, new_note, int(sale_id)),
+            )
+
+            if new_pm == "veresiye" and eff_cust_id and to_kurus(new_total) > 0:
+                amt_k = to_kurus(new_total)
+                conn.execute(
+                    """
+                    INSERT INTO credit_transactions (
+                        user_id, customer_id, sale_id, tx_type, payment_method,
+                        amount_kurus, signed_kurus, description, product_summary,
+                        tx_date, status, created_by, created_by_role, created_at
+                    ) VALUES (?, ?, ?, 'borc', 'veresiye', ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+                    """,
+                    (
+                        uid, eff_cust_id, int(sale_id), amt_k, amt_k,
+                        f"Veresiye Satış (Fiş #{sale_id})", f"Fiş #{sale_id}",
+                        sale["sold_at"], act.get("name") or "Çalışan", normalize_role(act.get("role")), now,
+                    ),
+                )
+
+            old_snapshot = {
+                "id": int(sale_id),
+                "payment_method": old_pm,
+                "total_amount": old_total,
+                "customer_name": old_cust_name,
+                "note": old_note,
+            }
+            new_snapshot = {
+                "id": int(sale_id),
+                "payment_method": new_pm,
+                "total_amount": new_total,
+                "customer_name": eff_cust_name,
+                "note": new_note,
+                "updated_at": now,
+            }
+            log_audit(
+                action="SALE_POS_UPDATE",
+                entity_type="sale",
+                entity_id=int(sale_id),
+                old_value=old_snapshot,
+                new_value=new_snapshot,
+                reason=f"Son 5 işlemden düzenlendi ({old_pm} {old_total:.2f} ₺ → {new_pm} {new_total:.2f} ₺)",
+                actor=act,
+                user_id=uid,
+                conn=conn,
+            )
+
+        return True, f"Fiş #{sale_id} başarıyla güncellendi ({new_total:.2f} ₺).", new_snapshot
 
     def sync_shop_egg_sales_to_farm(self, user_id: Optional[int] = None) -> int:
         """Dükkanda satılmış olup henüz farm_egg_sales tablosuna aktarılmamış tüm yumurta satışlarını aktarır."""
@@ -3800,6 +3998,101 @@ class CloudDatabase:
 
         return True, "Gider kaydı iptal edildi."
 
+    def update_expense(
+        self,
+        expense_id: int,
+        *,
+        amount: Optional[float] = None,
+        title: Optional[str] = None,
+        note: Optional[str] = None,
+        payment_method: Optional[str] = None,
+        user_id: Optional[int] = None,
+        actor: Optional[Dict[str, Any]] = None,
+    ) -> tuple[bool, str, Optional[Dict[str, Any]]]:
+        """Aktif bir gider kaydının tutarını (örn: 500 ₺ -> 50 ₺), açıklamasını/notunu veya ödeme tipini günceller ve audit log yazar."""
+        uid = self._resolve_user_id(user_id)
+        now = get_turkey_now_str()
+        act = actor or {"name": "Çalışan", "role": "calisan", "user_id": uid}
+
+        with self.db.get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM expenses WHERE id = ? AND (user_id = ? OR user_id IS NULL)",
+                (int(expense_id), uid),
+            ).fetchone()
+            if not row:
+                return False, "Gider kaydı bulunamadı!", None
+            if str(row["status"] or "active").lower() == "cancelled":
+                return False, "İptal edilmiş gider düzenlenemez!", None
+
+            old_amt = round(float(row["amount"] or 0.0), 2)
+            old_title = str(row["title"] or "")
+            old_note = str(row["note"] or "")
+            old_pm = str(row["payment_method"] or "nakit").lower()
+
+            new_amt = round(float(amount), 2) if amount is not None else old_amt
+            if new_amt <= 0:
+                return False, "Gider tutarı 0'dan büyük olmalıdır!", None
+
+            new_title = str(title).strip() if title is not None else old_title
+            new_note = str(note).strip() if note is not None else old_note
+            if not new_title and new_note:
+                new_title = new_note
+            if not new_title:
+                return False, "Gider açıklaması / notu boş bırakılamaz!", None
+
+            new_pm = str(payment_method or old_pm).strip().lower()
+            if new_pm not in ("nakit", "kart", "havale"):
+                new_pm = "nakit"
+
+            conn.execute(
+                """
+                UPDATE expenses
+                SET title = ?, amount = ?, note = ?, payment_method = ?, synced_to_cloud = 0
+                WHERE id = ?
+                """,
+                (new_title, new_amt, new_note, new_pm, int(expense_id)),
+            )
+
+            old_val = {
+                "id": int(expense_id),
+                "title": old_title,
+                "amount": old_amt,
+                "note": old_note,
+                "payment_method": old_pm,
+                "expense_date": row["expense_date"],
+            }
+            new_val = {
+                "id": int(expense_id),
+                "title": new_title,
+                "amount": new_amt,
+                "note": new_note,
+                "payment_method": new_pm,
+                "expense_date": row["expense_date"],
+                "updated_at": now,
+            }
+            log_audit(
+                action="EXPENSE_UPDATE",
+                entity_type="expense",
+                entity_id=int(expense_id),
+                old_value=old_val,
+                new_value=new_val,
+                reason=f"Gider güncellendi: {old_amt:.2f} ₺ ({old_title}) → {new_amt:.2f} ₺ ({new_title})",
+                actor=act,
+                user_id=uid,
+                conn=conn,
+            )
+
+        if self.firestore_db:
+            try:
+                self.firestore_db.collection("expenses").document(f"u{uid}_e{expense_id}").set(
+                    {"title": new_title, "amount": new_amt, "note": new_note, "payment_method": new_pm},
+                    merge=True,
+                )
+            except Exception:
+                pass
+
+        return True, f"Gider güncellendi: {new_amt:.2f} ₺ ({new_title})", new_val
+
     # ════════════════════════════════════════════════════════════════════
     # GÜN AÇILIŞI VE KASA YÖNETİMİ (CASH DAYS + BEKLENEN NAKİT)
     # ════════════════════════════════════════════════════════════════════
@@ -3821,16 +4114,58 @@ class CloudDatabase:
             ).fetchone()
             return dict(row) if row else None
 
+    def get_previous_cash_carryover(
+        self,
+        business_date: Optional[str] = None,
+        user_id: Optional[Union[int, str]] = None,
+    ) -> Dict[str, Any]:
+        """Önceki iş gününden üst çekmecede bırakılan (yarına devreden) nakit bilgisini döner."""
+        uid = self._resolve_user_id(user_id)
+        b_date = (business_date or get_turkey_now_str("%Y-%m-%d")).strip()[:10]
+        with self.db.get_connection() as conn:
+            prev = conn.execute(
+                """
+                SELECT * FROM cash_days
+                WHERE business_date < ? AND (user_id = ? OR user_id IS NULL)
+                ORDER BY business_date DESC, id DESC LIMIT 1
+                """,
+                (b_date, uid),
+            ).fetchone()
+        if not prev:
+            return {
+                "has_previous": False,
+                "previous_date": None,
+                "expected_morning_cash": None,
+                "previous_upper_drawer": None,
+                "previous_lower_drawer": None,
+                "previous_counted_cash": None,
+            }
+        prev_d = dict(prev)
+        upper = prev_d.get("upper_drawer_cash")
+        lower = prev_d.get("lower_drawer_cash")
+        counted = prev_d.get("counted_cash") if prev_d.get("counted_cash") is not None else prev_d.get("closing_amount")
+        expected_morning = round(float(upper), 2) if upper is not None else (round(float(counted), 2) if counted is not None else None)
+        return {
+            "has_previous": True,
+            "previous_date": prev_d.get("business_date"),
+            "expected_morning_cash": expected_morning,
+            "previous_upper_drawer": round(float(upper), 2) if upper is not None else None,
+            "previous_lower_drawer": round(float(lower), 2) if lower is not None else None,
+            "previous_counted_cash": round(float(counted), 2) if counted is not None else None,
+        }
+
     def open_cash_day(
         self,
         opening_amount: float,
         *,
         business_date: Optional[str] = None,
         opening_note: str = "",
+        check_carryover: bool = False,
+        confirm_mismatch: bool = False,
         user_id: Optional[int] = None,
         actor: Optional[Dict[str, Any]] = None,
     ) -> tuple[bool, str, Optional[Dict[str, Any]]]:
-        """Belirtilen gün için açılış kasasını kaydeder, kim/saat bilgisini tutar ve audit log yazar."""
+        """Belirtilen gün için açılış kasasını kaydeder; önceki akşam üst çekmecede bırakılan bozuk parayla uyuşmazlık varsa uyarır."""
         if opening_amount < 0:
             return False, "Açılış kasası negatif olamaz!", None
 
@@ -3842,6 +4177,22 @@ class CloudDatabase:
         opened_by_role = normalize_role(act.get("role"))
         clean_amt = round(float(opening_amount), 2)
         clean_note = str(opening_note or "").strip()
+        carryover = self.get_previous_cash_carryover(business_date=b_date, user_id=uid)
+        expected_morning = carryover.get("expected_morning_cash")
+        has_mismatch = bool(expected_morning is not None and abs(clean_amt - float(expected_morning)) >= 0.01)
+
+        if check_carryover and has_mismatch and not confirm_mismatch:
+            return (
+                False,
+                "⚠️ Girdiğiniz tutar önceki akşam kasada bırakılan tutarla uyuşmuyor! Yanlış girdiniz, lütfen kasayı tekrar sayıp deneyiniz.",
+                {
+                    "carryover_mismatch": True,
+                    "previous_date": carryover.get("previous_date"),
+                    "entered_amount": clean_amt,
+                    "expected_morning_cash": expected_morning,
+                    "diff": round(clean_amt - float(expected_morning), 2),
+                },
+            )
 
         with self.db.get_connection() as conn:
             existing = conn.execute(
@@ -3870,13 +4221,14 @@ class CloudDatabase:
                 action="CASH_DAY_OPEN",
                 entity_type="cash_day",
                 entity_id=day_id,
-                old_value=None,
+                old_value={"expected_morning_cash": expected_morning, "previous_date": carryover.get("previous_date")} if expected_morning is not None else None,
                 new_value={
                     "id": day_id,
                     "business_date": b_date,
                     "field": "Sabah Kasa",
                     "opening_amount": clean_amt,
                     "amount": clean_amt,
+                    "expected_morning_cash": expected_morning,
                     "opened_at": now,
                     "opened_by": opened_by,
                     "opened_by_role": opened_by_role,
@@ -3887,6 +4239,26 @@ class CloudDatabase:
                 user_id=uid,
                 conn=conn,
             )
+
+            if has_mismatch:
+                diff_val = round(clean_amt - float(expected_morning), 2)
+                day_dict["morning_mismatch"] = {
+                    "previous_date": carryover.get("previous_date"),
+                    "expected_morning_cash": expected_morning,
+                    "entered_amount": clean_amt,
+                    "diff": diff_val,
+                }
+                log_audit(
+                    action="MORNING_CASH_MISMATCH",
+                    entity_type="cash_day",
+                    entity_id=day_id,
+                    old_value={"expected_morning_cash": expected_morning, "previous_date": carryover.get("previous_date")},
+                    new_value={"entered_amount": clean_amt, "diff": diff_val, "opened_by": opened_by},
+                    reason=f"Sabah kasa uyuşmazlığı: Beklenen {expected_morning:.2f} ₺, Girilen {clean_amt:.2f} ₺ (Fark: {diff_val:+.2f} ₺)",
+                    actor=act,
+                    user_id=uid,
+                    conn=conn,
+                )
 
         return True, f"Gün açıldı! Sabah kasa: {clean_amt:.2f} ₺", day_dict
 
@@ -4375,6 +4747,9 @@ class CloudDatabase:
             "has_difference": rec["has_difference"],
             "movements": movements,
             "expenses": expenses,
+            "upper_drawer_cash": day.get("upper_drawer_cash") if day else None,
+            "lower_drawer_cash": day.get("lower_drawer_cash") if day else None,
+            "carryover": self.get_previous_cash_carryover(business_date=b_date, user_id=uid),
             "value_history": self.get_cash_day_value_history(business_date=b_date, user_id=uid),
         }
 
@@ -4385,14 +4760,17 @@ class CloudDatabase:
         entered_pos_total: float,
         business_date: Optional[str] = None,
         closing_note: str = "",
+        upper_drawer_cash: Optional[float] = None,
         new_expenses: Optional[List[Dict[str, Any]]] = None,
         entered_expenses_total: Optional[float] = None,
         user_id: Optional[int] = None,
         actor: Optional[Dict[str, Any]] = None,
     ) -> tuple[bool, str, Optional[Dict[str, Any]]]:
-        """Gün sonu kapanışını ve mutabakatı kaydeder, günü kilitler ve audit log yazar."""
+        """Gün sonu kapanışını, üst/alt çekmece nakit ayrımını ve mutabakatı kaydeder, günü kilitler."""
         if counted_cash < 0 or entered_pos_total < 0:
             return False, "Sayılan nakit ve POS toplamı negatif olamaz!", None
+        if upper_drawer_cash is not None and (float(upper_drawer_cash) < 0 or float(upper_drawer_cash) > float(counted_cash) + 0.01):
+            return False, "Üst çekmecede bırakılan bozuk para negatif olamaz ve toplam sayılan nakiti aşamaz!", None
 
         uid = self._resolve_user_id(user_id)
         b_date = (business_date or get_turkey_now_str("%Y-%m-%d")).strip()[:10]
@@ -4462,6 +4840,9 @@ class CloudDatabase:
         )
         comp = final_summary["comparison"]
         now = get_turkey_now_str()
+        clean_counted = round(float(counted_cash), 2)
+        clean_upper = round(float(upper_drawer_cash), 2) if upper_drawer_cash is not None else None
+        clean_lower = max(0.0, round(clean_counted - clean_upper, 2)) if clean_upper is not None else None
 
         with self.db.get_connection() as conn:
             conn.execute(
@@ -4481,14 +4862,16 @@ class CloudDatabase:
                     cash_diff = ?,
                     pos_diff = ?,
                     expense_diff = ?,
-                    closing_note = ?
+                    closing_note = ?,
+                    upper_drawer_cash = ?,
+                    lower_drawer_cash = ?
                 WHERE id = ?
                 """,
                 (
                     now,
                     closed_by,
                     closed_by_role,
-                    round(float(counted_cash), 2),
+                    clean_counted,
                     comp["cash"]["system"],
                     comp["pos"]["system"],
                     comp["expenses"]["system"],
@@ -4499,9 +4882,13 @@ class CloudDatabase:
                     comp["pos"]["diff"],
                     comp["expenses"]["diff"],
                     clean_note,
+                    clean_upper,
+                    clean_lower,
                     day["id"],
                 ),
             )
+            final_summary["upper_drawer_cash"] = clean_upper
+            final_summary["lower_drawer_cash"] = clean_lower
             log_audit(
                 action="CASH_DAY_CLOSE",
                 entity_type="cash_day",
@@ -4521,6 +4908,8 @@ class CloudDatabase:
                     "expected_expenses": comp["expenses"]["system"],
                     "entered_expenses_total": comp["expenses"]["entered"],
                     "expense_diff": comp["expenses"]["diff"],
+                    "upper_drawer_cash": clean_upper,
+                    "lower_drawer_cash": clean_lower,
                     "closing_note": clean_note,
                 },
                 reason=clean_note or f"{b_date} gün sonu kapanışı (Tutuyor)",
@@ -5085,12 +5474,13 @@ class CloudDatabase:
         amount: float,
         payment_method: str = "nakit",
         *,
+        clear_remaining_debt: bool = False,
         note: str = "",
         tx_date: Optional[str] = None,
         user_id: Optional[int] = None,
         actor: Optional[Dict[str, Any]] = None,
     ) -> tuple[bool, str, Optional[Dict[str, Any]]]:
-        """Cari müşteriden sadece borç ödemesi (Tahsilat - Nakit veya POS) alır."""
+        """Cari müşteriden borç ödemesi (Tahsilat - Nakit veya POS) alır; clear_remaining_debt=True ise kalan borcu iskonto ile sıfırlar."""
         amt_k = to_kurus(amount)
         if amt_k <= 0:
             return False, "Tahsilat tutarı 0'dan büyük olmalıdır!", None
@@ -5116,6 +5506,12 @@ class CloudDatabase:
             if not c_row:
                 return False, "Cari müşteri bulunamadı!", None
 
+            prev_bal_row = conn.execute(
+                "SELECT COALESCE(SUM(signed_kurus), 0) AS bal FROM credit_transactions WHERE customer_id = ? AND COALESCE(status, 'active') != 'cancelled'",
+                (int(customer_id),),
+            ).fetchone()
+            prev_bal_k = int(prev_bal_row["bal"] or 0)
+
             pm_label = "Nakit" if pm_raw == "nakit" else "POS"
             desc = f"Tahsilat ({pm_label})" + (f" — {clean_note}" if clean_note else "")
             cur = conn.execute(
@@ -5134,6 +5530,26 @@ class CloudDatabase:
             )
             tx_id = cur.lastrowid
 
+            discount_k = 0
+            remaining_after_pay_k = prev_bal_k - amt_k
+            if clear_remaining_debt and remaining_after_pay_k > 0:
+                discount_k = remaining_after_pay_k
+                disc_desc = f"Hesap sıfırlama indirimi ({from_kurus(discount_k):.2f} ₺ silindi)"
+                conn.execute(
+                    """
+                    INSERT INTO credit_transactions (
+                        user_id, customer_id, sale_id, linked_tx_id, tx_type, payment_method,
+                        amount_kurus, signed_kurus, description, product_summary,
+                        tx_date, status, created_by, created_by_role, created_at
+                    ) VALUES (?, ?, NULL, ?, 'odeme', 'iskonto', ?, ?, ?, 'Borç Sıfırlama İndirimi', ?, 'active', ?, ?, ?)
+                    """,
+                    (
+                        uid, int(customer_id), tx_id,
+                        discount_k, -discount_k, disc_desc,
+                        now, created_by, created_by_role, now,
+                    ),
+                )
+
             bal_row = conn.execute(
                 "SELECT COALESCE(SUM(signed_kurus), 0) AS bal FROM credit_transactions WHERE customer_id = ? AND COALESCE(status, 'active') != 'cancelled'",
                 (int(customer_id),),
@@ -5144,12 +5560,13 @@ class CloudDatabase:
                 action="CREDIT_COLLECTION_CREATE",
                 entity_type="credit_collection",
                 entity_id=tx_id,
-                old_value={"customer_id": int(customer_id), "balance": from_kurus(new_bal_k + amt_k)},
+                old_value={"customer_id": int(customer_id), "balance": from_kurus(prev_bal_k)},
                 new_value={
                     "id": tx_id,
                     "customer_id": int(customer_id),
                     "customer_name": c_row["name"],
                     "amount": from_kurus(amt_k),
+                    "discount_cleared": from_kurus(discount_k),
                     "payment_method": pm_raw,
                     "new_balance": from_kurus(new_bal_k),
                     "tx_date": now,
@@ -5160,12 +5577,17 @@ class CloudDatabase:
                 conn=conn,
             )
 
-        return True, f"'{c_row['name']}' müşterisinden {from_kurus(amt_k):.2f} ₺ ({pm_label}) tahsilat alındı.", {
+        msg_txt = f"'{c_row['name']}' müşterisinden {from_kurus(amt_k):.2f} ₺ ({pm_label}) tahsilat alındı."
+        if discount_k > 0:
+            msg_txt += f" Kalan {from_kurus(discount_k):.2f} ₺ silinerek borcu sıfırlandı!"
+
+        return True, msg_txt, {
             "id": tx_id,
             "customer_id": int(customer_id),
             "customer_name": c_row["name"],
             "amount": from_kurus(amt_k),
             "amount_kurus": amt_k,
+            "discount_amount": from_kurus(discount_k),
             "payment_method": pm_raw,
             "tx_date": now,
             "new_balance": from_kurus(new_bal_k),
@@ -5180,7 +5602,7 @@ class CloudDatabase:
         user_id: Optional[int] = None,
         actor: Optional[Dict[str, Any]] = None,
     ) -> tuple[bool, str]:
-        """Tahsilat kaydını fiziksel silmek yerine zorunlu nedenle iptal eder ve bakiyeyi günceller."""
+        """Tahsilat kaydını (ve varsa bağlı borç sıfırlama indirimini) iptal eder ve bakiyeyi günceller."""
         ok_r, msg_r, clean_reason, clean_note = validate_cancel_reason(cancel_reason, cancel_note)
         if not ok_r:
             return False, msg_r
@@ -5212,9 +5634,9 @@ class CloudDatabase:
                     cancelled_by_role = ?,
                     cancel_reason = ?,
                     cancel_note = ?
-                WHERE id = ?
+                WHERE id = ? OR linked_tx_id = ?
                 """,
-                (now, actor_name, actor_role, clean_reason, clean_note, int(tx_id)),
+                (now, actor_name, actor_role, clean_reason, clean_note, int(tx_id), int(tx_id)),
             )
             log_audit(
                 action="CREDIT_COLLECTION_CANCEL",
@@ -5255,6 +5677,37 @@ class CloudDatabase:
         filter_type = str(entity_type or "").strip().lower()
 
         with self.db.get_connection() as conn:
+            if not filter_type or filter_type == "collection":
+                q_ct = """
+                    SELECT ct.*, cc.name AS customer_name
+                    FROM credit_transactions ct
+                    LEFT JOIN credit_customers cc ON cc.id = ct.customer_id
+                    WHERE (ct.user_id = ? OR ct.user_id IS NULL)
+                      AND ct.tx_type = 'tahsilat'
+                      AND ct.status = 'cancelled'
+                """
+                p_ct: list = [uid]
+                if start_date:
+                    q_ct += " AND COALESCE(ct.cancelled_at, ct.tx_date) >= ?"
+                    p_ct.append(start_date + " 00:00:00")
+                if end_date:
+                    q_ct += " AND COALESCE(ct.cancelled_at, ct.tx_date) <= ?"
+                    p_ct.append(end_date + " 23:59:59")
+                for r in conn.execute(q_ct, p_ct).fetchall():
+                    records.append({
+                        "entity_type": "collection",
+                        "entity_label": "Veresiye Tahsilat",
+                        "record_id": r["id"],
+                        "amount": from_kurus(int(r["amount_kurus"] or 0)),
+                        "title": f"{r['customer_name'] or 'Müşteri'} — {r['description']}",
+                        "original_date": r["tx_date"],
+                        "cancelled_at": r["cancelled_at"],
+                        "cancelled_by": r["cancelled_by"] or "Patron",
+                        "cancelled_by_role": r["cancelled_by_role"] or "patron",
+                        "cancel_reason": r["cancel_reason"] or "",
+                        "cancel_note": r["cancel_note"] or "",
+                    })
+
             if not filter_type or filter_type == "sale":
                 q = "SELECT * FROM sales WHERE (user_id = ? OR user_id IS NULL) AND status = 'cancelled'"
                 p: list = [uid]
@@ -5386,8 +5839,53 @@ class CloudDatabase:
             rs = rec.get("cancel_reason") or "Belirtilmedi"
             by_reason[rs] = by_reason.get(rs, 0) + 1
 
+        # Patron için düzenlenen/değiştirilen kayıtlar (500->50 gider düzeltmesi, son 5 satış düzenleme, sabah kasa uyuşmazlığı vb.)
+        modified_records: List[Dict[str, Any]] = []
+        mod_actions = (
+            "EXPENSE_UPDATE",
+            "SALE_POS_UPDATE",
+            "MORNING_CASH_MISMATCH",
+            "MORNING_CASH_UPDATE",
+            "EVENING_CASH_UPDATE",
+            "EVENING_POS_UPDATE",
+        )
+        placeholders = ",".join("?" for _ in mod_actions)
+        with self.db.get_connection() as conn:
+            q_mod = f"SELECT * FROM audit_logs WHERE action IN ({placeholders})"
+            p_mod: list = list(mod_actions)
+            if start_date:
+                q_mod += " AND created_at >= ?"
+                p_mod.append(start_date + " 00:00:00")
+            if end_date:
+                q_mod += " AND created_at <= ?"
+                p_mod.append(end_date + " 23:59:59")
+            q_mod += " ORDER BY id DESC LIMIT 100"
+            for mr in conn.execute(q_mod, p_mod).fetchall():
+                try:
+                    ov = json.loads(mr["old_value"]) if mr["old_value"] else {}
+                except Exception:
+                    ov = {}
+                try:
+                    nv = json.loads(mr["new_value"]) if mr["new_value"] else {}
+                except Exception:
+                    nv = {}
+                modified_records.append({
+                    "id": mr["id"],
+                    "action": mr["action"],
+                    "entity_type": mr["entity_type"],
+                    "entity_id": mr["entity_id"],
+                    "actor_name": mr["actor_name"],
+                    "actor_role": mr["actor_role"],
+                    "old_value": ov,
+                    "new_value": nv,
+                    "reason": mr["reason"] or "",
+                    "created_at": mr["created_at"],
+                })
+
         return {
             "records": records,
+            "modified_records": modified_records,
+            "modified_count": len(modified_records),
             "total_count": len(records),
             "total_amount": total_amount,
             "by_reason": by_reason,

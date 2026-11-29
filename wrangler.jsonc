@@ -1,0 +1,18 @@
+{
+  // Ücretsiz Cloudflare Worker: Python/Flask Arka Uç Hızlandırıcı Proxy + 5 Dakikada Bir Uyku Önleyici Cron
+  "name": "stok-satis-takip",
+  "main": "cloudflare_worker.js",
+  "compatibility_date": "2025-12-01",
+  "observability": {
+    "enabled": true
+  },
+  "triggers": {
+    // Render/Python sunucusunun uykuya dalmaması için her 5 dakikada bir otomatik /ping atar
+    "crons": ["*/5 * * * *"]
+  },
+  "vars": {
+    // Render panelindeki kendi https://....onrender.com adresiniz farklıysa
+    // Cloudflare -> Settings -> Variables and Secrets kısmından BACKEND_URL ekleyerek değiştirebilirsiniz.
+    "BACKEND_URL": "https://stok-satis-takip.onrender.com"
+  }
+}

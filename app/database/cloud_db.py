@@ -531,11 +531,11 @@ class CloudDatabase:
                     self.firebase_last_error = "Firestore günlük kota sınırı aşıldı."
                     return False, "Firebase bağlantısı sağlandı ancak günlük okuma kotası (50.000 limit) aşıldığı için Firestore sorguları reddediliyor."
 
-            # İlk veri çekimini (initial hydration) derhal gerçekleştir
-            try:
-                self.ensure_initial_hydration(force=True)
-            except Exception as hyd_err:
-                logger.warning(f"save_firebase_credentials hydration uyarısı: {hyd_err}")
+            # İlk veri çekimini (initial hydration) HTTP isteğini zaman aşımına sokmadan arka planda başlat
+            threading.Thread(
+                target=lambda: self.ensure_initial_hydration(force=True),
+                daemon=True,
+            ).start()
 
             proj = self.firebase_project_id or c_dict.get("project_id", "")
             pulled_info = f" ({self._last_pulled_count} kayıt aktarıldı)" if getattr(self, "_last_pulled_count", 0) > 0 else ""

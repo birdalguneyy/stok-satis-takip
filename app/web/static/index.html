@@ -8512,7 +8512,14 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ credentials: rawText })
         });
-        const json = await res.json();
+        const rawResp = await res.text();
+        let json = null;
+        try {
+          json = JSON.parse(rawResp);
+        } catch (_parseErr) {
+          showToast(`⚠️ Sunucu HTTP ${res.status} döndü (Render uyanıyor veya Cloudflare BACKEND_URL eski Render adresine bakıyor olabilir).`, 5500);
+          return;
+        }
         if (json.ok) {
           try {
             localStorage.setItem('stok_firebase_cred_backup', rawText);

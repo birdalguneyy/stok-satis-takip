@@ -741,26 +741,30 @@ def sync_status():
 @app.route("/api/firebase/config", methods=["POST"])
 def configure_firebase():
     """Web arayüzünden Firebase Service Account JSON kimlik bilgilerini yükler ve kaydeder."""
-    denied = enforce_permission("settings:manage", "FIREBASE_CONFIG")
-    if denied:
-        return denied
-    data = request.json or {}
-    cred_content = data.get("credentials")
-    if not cred_content:
-        return jsonify({"ok": False, "message": "Lütfen geçerli bir Firebase Service Account JSON metni sağlayınız!"}), 400
+    try:
+        denied = enforce_permission("settings:manage", "FIREBASE_CONFIG")
+        if denied:
+            return denied
+        data = request.get_json(silent=True) or {}
+        cred_content = data.get("credentials")
+        if not cred_content:
+            return jsonify({"ok": False, "message": "Lütfen geçerli bir Firebase Service Account JSON metni sağlayınız!"}), 400
 
-    ok, msg = cloud_db.save_firebase_credentials(cred_content)
-    if ok:
-        src = cloud_db.firebase_cred_source or ""
-        return jsonify({
-            "ok": True,
-            "message": msg,
-            "project_id": cloud_db.firebase_project_id,
-            "cred_source": cloud_db.firebase_cred_source,
-            "is_permanent": bool(src and ("Ortam Değişkeni" in src or "secrets" in src)),
-            "is_ephemeral": bool(src and "Yerel Dosya" in src),
-        })
-    return jsonify({"ok": False, "message": msg, "last_error": cloud_db.firebase_last_error}), 400
+        ok, msg = cloud_db.save_firebase_credentials(cred_content)
+        if ok:
+            src = cloud_db.firebase_cred_source or ""
+            return jsonify({
+                "ok": True,
+                "message": msg,
+                "project_id": cloud_db.firebase_project_id,
+                "cred_source": cloud_db.firebase_cred_source,
+                "is_permanent": bool(src and ("Ortam Değişkeni" in src or "secrets" in src)),
+                "is_ephemeral": bool(src and "Yerel Dosya" in src),
+            })
+        return jsonify({"ok": False, "message": msg, "last_error": cloud_db.firebase_last_error}), 400
+    except Exception as exc:
+        logger.exception("POST /api/firebase/config hatası")
+        return jsonify({"ok": False, "message": f"Sunucu hatası: {exc}", "last_error": str(exc)}), 500
 
 
 @app.route("/api/firebase/status", methods=["GET"])

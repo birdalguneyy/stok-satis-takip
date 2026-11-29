@@ -8,7 +8,7 @@
  */
 
 function normalizeBackendOrigin(env) {
-  const raw = String((env && env.BACKEND_URL) || "https://stok-satis-takip.onrender.com").trim();
+  const raw = String((env && env.BACKEND_URL) || "https://stok-satis-takip-3g6s.onrender.com").trim();
   return raw.replace(/\/+$/, "");
 }
 

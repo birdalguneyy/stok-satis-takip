@@ -13,6 +13,6 @@
   "vars": {
     // Render panelindeki kendi https://....onrender.com adresiniz farklıysa
     // Cloudflare -> Settings -> Variables and Secrets kısmından BACKEND_URL ekleyerek değiştirebilirsiniz.
-    "BACKEND_URL": "https://stok-satis-takip.onrender.com"
+    "BACKEND_URL": "https://stok-satis-takip-3g6s.onrender.com"
   }
 }

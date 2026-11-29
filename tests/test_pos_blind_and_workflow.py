@@ -312,6 +312,51 @@ class TestPosBlindAndWorkflow(unittest.TestCase):
         self.assertIn("Alt Çekmece (Bütün Para): 700.00 ₺", cj["patron_notification"]["body"])
         self.assertIn("Üst Çekmece (Bozuk Para): 250.00 ₺", cj["patron_notification"]["body"])
 
+    def test_idempotency_hourly_operations_and_camera_drive_config(self):
+        """Aynı idempotency_key ile mükerrer satış engellenmeli, farklı key'li aynı tutarlı satışlar eksiksiz kaydolmalı ve saatlik özet çalışmalı."""
+        self.client.post("/api/cash-day/open", headers=self.staff_headers, json={"opening_amount": 200.0})
+        payload1 = {
+            "items": [{"product_id": 801, "product_name": "Yumurta 30lu", "barcode": "8690801", "unit_price": 300.0, "quantity": 1, "subtotal": 300.0}],
+            "total_amount": 300.0,
+            "payment_method": "nakit",
+            "idempotency_key": "idem_key_A",
+        }
+        r1 = self.client.post("/api/sales", headers=self.staff_headers, json=payload1)
+        self.assertEqual(r1.status_code, 200)
+        self.assertTrue(r1.get_json()["server_saved"])
+
+        # Aynı key ile tekrar gönderim -> aynı sale_id dönmeli, 2. kez yazmamalı
+        r1_dup = self.client.post("/api/sales", headers=self.staff_headers, json=payload1)
+        self.assertEqual(r1_dup.status_code, 200)
+        self.assertEqual(r1_dup.get_json()["sale_id"], r1.get_json()["sale_id"])
+
+        # Farklı key ile aynı tutarlı ikinci satış -> mutlaka kaydolmalı!
+        payload2 = {**payload1, "idempotency_key": "idem_key_B"}
+        r2 = self.client.post("/api/sales", headers=self.staff_headers, json=payload2)
+        self.assertEqual(r2.status_code, 200)
+
+        # Patron çekimi + saatlik özet
+        self.client.post("/api/pos/patron-withdraw", headers=self.patron_headers, json={"amount": 150.0})
+
+        r_hr_staff = self.client.get("/api/reports/hourly-operations", headers=self.staff_headers)
+        self.assertEqual(r_hr_staff.status_code, 403)
+
+        r_hr = self.client.get("/api/reports/hourly-operations", headers=self.patron_headers)
+        self.assertEqual(r_hr.status_code, 200)
+        rep = r_hr.get_json()["report"]
+        self.assertGreaterEqual(rep["total_events"], 3)
+        total_sales_in_hours = sum(h["sales_total"] for h in rep["hours"])
+        self.assertAlmostEqual(total_sales_in_hours, 600.0, places=2)
+
+        # Google Drive kamera klasörü ayarı
+        r_drv = self.client.post(
+            "/api/camera/drive-config",
+            headers=self.patron_headers,
+            json={"drive_folder_url": "https://drive.google.com/drive/folders/test123", "camera_name": "Tapo C200"},
+        )
+        self.assertEqual(r_drv.status_code, 200)
+        self.assertEqual(r_drv.get_json()["config"]["drive_folder_url"], "https://drive.google.com/drive/folders/test123")
+
 
 if __name__ == "__main__":
     unittest.main()

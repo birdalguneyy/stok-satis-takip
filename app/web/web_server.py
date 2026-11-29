@@ -215,6 +215,33 @@ def add_security_headers(response):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0, post-check=0, pre-check=0"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
+    elif request.path.startswith("/static/"):
+        # Statik görseller ve logolar tarayıcıda önbelleklensin (Render trafik kotası tasarrufu)
+        response.headers["Cache-Control"] = "public, max-age=604800"
+
+    # Bant genişliği optimizasyonu: HTML ve JSON yanıtlarını gzip ile ~%80 küçült
+    try:
+        accept_enc = (request.headers.get("Accept-Encoding") or "").lower()
+        ct = (response.content_type or "").lower()
+        if (
+            "gzip" in accept_enc
+            and not response.direct_passthrough
+            and response.status_code >= 200
+            and response.status_code < 300
+            and "Content-Encoding" not in response.headers
+            and ("text/html" in ct or "application/json" in ct or "javascript" in ct or "text/css" in ct)
+        ):
+            raw_data = response.get_data()
+            if len(raw_data) >= 512:
+                import gzip as _gzip
+                gz_data = _gzip.compress(raw_data, compresslevel=6)
+                if len(gz_data) < len(raw_data):
+                    response.set_data(gz_data)
+                    response.headers["Content-Encoding"] = "gzip"
+                    response.headers["Content-Length"] = str(len(gz_data))
+                    response.headers["Vary"] = "Accept-Encoding"
+    except Exception:
+        pass
     return response
 
 
@@ -1247,11 +1274,14 @@ def record_sale():
             paid_cash_amount=paid_cash_amount,
             paid_pos_amount=paid_pos_amount,
             overpayment_mode=overpayment_mode,
+            idempotency_key=idempotency_key,
         )
         recent_sales = []
+        created_sale_id = None
         if ok:
             notify_data_change(user_id)
             recent_sales = cloud_db.get_recent_sales(user_id=user_id, limit=5)
+            created_sale_id = recent_sales[0]["id"] if recent_sales else None
             send_sale_notification_async(
                 items=items,
                 total_amount=total_override,
@@ -1261,6 +1291,8 @@ def record_sale():
             )
         resp_data = {
             "ok": ok,
+            "server_saved": bool(ok),
+            "sale_id": created_sale_id,
             "message": msg,
             "recent_sales": recent_sales,
             "has_firebase": bool(cloud_db.firestore_db),
@@ -2440,7 +2472,7 @@ def close_cash_day_route():
                 kwargs={
                     "title": push_title,
                     "body": push_body,
-                    "url": "/",
+                    "url": "/?open=daily-summary",
                     "tag": f"day-close-{b_date}",
                     "user_id": user_id,
                 },
@@ -3353,6 +3385,61 @@ def api_push_test():
         user_id=user_id,
     )
     return jsonify({"ok": result["sent"] > 0, **result})
+
+
+@app.route("/api/reports/hourly-operations", methods=["GET"])
+def get_hourly_operations_route():
+    """Patron paneli için günün saatlik tüm işlem dökümünü döner (0 video trafiği, hafif JSON)."""
+    denied = enforce_permission("report:view", "HOURLY_OPERATIONS_VIEW")
+    if denied:
+        return denied
+    user_id = get_current_user_id()
+    b_date = (request.args.get("date") or get_turkey_now_str("%Y-%m-%d")).strip()[:10]
+    report = cloud_db.get_hourly_operations(business_date=b_date, user_id=user_id)
+    return jsonify({"ok": True, "report": report})
+
+
+@app.route("/api/camera/drive-config", methods=["GET", "POST"])
+def handle_camera_drive_config():
+    """Tapo C200 Google Drive klasör linkini Firestore/yerel ayarlarda saklar (Render üzerinden video geçirmez)."""
+    denied = enforce_permission("report:view", "CAMERA_DRIVE_CONFIG")
+    if denied:
+        return denied
+    user_id = get_current_user_id()
+    cfg_file = DATA_DIR / "camera_drive_config.json"
+
+    if request.method == "POST":
+        data = request.json or {}
+        drive_url = str(data.get("drive_folder_url") or "").strip()
+        camera_name = str(data.get("camera_name") or "Tapo C200").strip()[:60]
+        if drive_url and not drive_url.startswith(("https://drive.google.com", "https://docs.google.com")):
+            return jsonify({"ok": False, "message": "Lütfen geçerli bir Google Drive klasör linki (https://drive.google.com/...) giriniz!"}), 400
+        payload = {
+            "drive_folder_url": drive_url,
+            "camera_name": camera_name,
+            "updated_at": get_turkey_now_str(),
+        }
+        try:
+            cfg_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+        cloud_db._sync_doc_to_cloud("system_settings", f"camera_drive_u{user_id}", payload)
+        return jsonify({"ok": True, "message": "✅ Google Drive kamera klasörü kaydedildi (Render trafiğini harcamaz).", "config": payload})
+
+    cfg = {"drive_folder_url": "", "camera_name": "Tapo C200"}
+    if cfg_file.exists():
+        try:
+            cfg.update(json.loads(cfg_file.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    elif cloud_db.ensure_firebase() and cloud_db.firestore_db:
+        try:
+            snap = cloud_db.firestore_db.collection("system_settings").document(f"camera_drive_u{user_id}").get()
+            if snap.exists:
+                cfg.update(snap.to_dict() or {})
+        except Exception:
+            pass
+    return jsonify({"ok": True, "config": cfg})
 
 
 _bg_sync_started = False

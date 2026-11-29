@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS sales (
     cancel_note       TEXT,
     created_by        TEXT,
     created_by_role   TEXT,
+    idempotency_key   TEXT,
     synced_to_cloud   INTEGER NOT NULL DEFAULT 0
 );
 

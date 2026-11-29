@@ -2367,6 +2367,10 @@
             <span>📋</span>
             <span>Satışlar & Filtre</span>
           </button>
+          <button class="reports-subnav-btn" id="btn-subtab-daily-summary" onclick="switchReportsSubTab('daily-summary', this)">
+            <span>📅</span>
+            <span>Günlük Özet & Grafikler</span>
+          </button>
           <button class="reports-subnav-btn" id="btn-subtab-revenue-periodic" onclick="switchReportsSubTab('revenue-periodic', this)">
             <span>💰</span>
             <span>Ciro & Finans</span>
@@ -2471,6 +2475,60 @@
 
           <div id="sales-history-container">
             <!-- Sales history renders here -->
+          </div>
+        </div>
+
+        <!-- ═══════════════════════════════════════════════════════════════ -->
+        <!-- SUB-TAB 1.5: GÜNLÜK ÖZET, SAATLİK İŞLEMLER, KAMERA & GRAFİKLER -->
+        <!-- ═══════════════════════════════════════════════════════════════ -->
+        <div id="subtab-daily-summary" class="reports-subtab-content" style="display:none;">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
+            <div>
+              <h3 style="margin:0; font-size:1.08rem; color:var(--accent);">📅 Günlük Özet, Saatlik İşlemler & Satış Grafikleri</h3>
+              <div style="font-size:0.78rem; color:var(--text-muted);">Tüm işlemler Firebase üzerinden hafif JSON olarak çekilir (Render trafiğini yormaz).</div>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <input type="date" id="ds-date-picker" onchange="loadDailySummaryDashboard(this.value)" style="padding:6px 10px; border-radius:8px; border:1px solid var(--border); background:var(--card-subtle); color:var(--text); font-weight:700;">
+              <button type="button" class="btn btn-secondary" style="width:auto; padding:6px 12px; font-size:0.8rem;" onclick="loadDailySummaryDashboard()">🔄 Yenile</button>
+            </div>
+          </div>
+
+          <div id="ds-narrative-card" style="background:linear-gradient(135deg, rgba(16,185,129,0.12), rgba(59,130,246,0.1)); border:1.5px solid var(--accent); border-radius:14px; padding:14px; margin-bottom:14px; font-size:0.88rem; line-height:1.6;">
+            Yükleniyor...
+          </div>
+
+          <div style="background:var(--card-subtle); border:1px solid rgba(2,132,199,0.4); border-radius:12px; padding:12px; margin-bottom:14px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+              <div style="font-weight:800; font-size:0.86rem; color:#0284C7;">📹 Tapo C200 Kamera & Google Drive Kayıt Klasörü</div>
+              <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center; flex:1; max-width:520px;">
+                <input type="url" id="ds-drive-folder-url" placeholder="https://drive.google.com/drive/folders/..." style="flex:1; min-width:200px; padding:7px 10px; font-size:0.8rem;">
+                <button type="button" class="btn" style="width:auto; padding:7px 12px; font-size:0.78rem; background:#0284C7; color:#fff; font-weight:800;" onclick="saveCameraDriveConfig()">💾 Kaydet</button>
+                <a id="ds-open-drive-btn" href="#" target="_blank" rel="noopener" style="display:none; padding:7px 12px; border-radius:8px; background:#10B981; color:#fff; font-weight:800; font-size:0.78rem; text-decoration:none;">📂 Drive'ı Aç</a>
+              </div>
+            </div>
+            <div style="font-size:0.73rem; color:var(--text-muted); margin-top:4px;">
+              ℹ️ Görüntüler doğrudan Google Drive hesabınızdan açılır; Render sunucusundan hiçbir video verisi geçmez.
+            </div>
+          </div>
+
+          <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:12px; margin-bottom:14px;">
+            <div style="background:var(--card-subtle); border:1px solid var(--border); border-radius:12px; padding:12px;">
+              <div style="font-weight:800; font-size:0.86rem; margin-bottom:8px;">⏱️ Saatlik Yoğunluk Grafiği (Hangi Saatler Yoğun?)</div>
+              <div id="ds-hourly-chart"></div>
+            </div>
+            <div style="background:var(--card-subtle); border:1px solid var(--border); border-radius:12px; padding:12px;">
+              <div style="font-weight:800; font-size:0.86rem; margin-bottom:8px;">📆 Günlük Satış Grafiği (Son 14 Gün)</div>
+              <div id="ds-daily-chart"></div>
+            </div>
+            <div style="background:var(--card-subtle); border:1px solid var(--border); border-radius:12px; padding:12px;">
+              <div style="font-weight:800; font-size:0.86rem; margin-bottom:8px;">🗓️ Aylık Satış Grafiği (Son 12 Ay)</div>
+              <div id="ds-monthly-chart"></div>
+            </div>
+          </div>
+
+          <div style="background:var(--card-subtle); border:1px solid var(--border); border-radius:12px; padding:12px;">
+            <div style="font-weight:900; font-size:0.9rem; margin-bottom:8px;">🕒 Saat Saat Tüm İşlemler (Satışlar, Giderler, Tahsilatlar, Patron Çekimleri)</div>
+            <div id="ds-hourly-timeline-list">Yükleniyor...</div>
           </div>
         </div>
 
@@ -4983,6 +5041,10 @@
         if (res.status === 502 || res.status === 503 || res.status === 504) {
           throw new Error('Render waking up HTTP ' + res.status);
         }
+        if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 409) {
+          const errJson = await res.json();
+          return errJson;
+        }
         const json = await res.json();
         updatePOSConnectionPill('online', json.has_firebase ? '🟢 Sunucu & Bulut Aktif' : '🟢 Sunucu Aktif');
         return json;
@@ -4993,6 +5055,9 @@
         try {
           await fetch('/ping?wakeup=' + Date.now(), { cache: 'no-store' });
           const retryRes = await attemptPost(18000);
+          if (retryRes.status === 400 || retryRes.status === 401 || retryRes.status === 403 || retryRes.status === 409) {
+            return await retryRes.json();
+          }
           if (retryRes.ok) {
             const retryJson = await retryRes.json();
             updatePOSConnectionPill('online', retryJson.has_firebase ? '🟢 Sunucu & Bulut Aktif' : '🟢 Sunucu Aktif');
@@ -5006,7 +5071,7 @@
         return {
           ok: true,
           queued_offline: true,
-          message: '🛡️ Sunucu çevrimdışı/uykuda olduğu için satış güvenli kuyruğa kaydedildi! Bağlantı gelir gelmez otomatik işlenecek.'
+          message: '🟡 Sunucuya ulaşılamadığı için satış bu cihazda KUYRUĞA alındı! Gün sonundan önce mutlaka internetten eşitlenmelidir.'
         };
       }
     }
@@ -6476,6 +6541,8 @@
       try {
         if (subTabName === 'sales-list') {
           loadSalesHistory();
+        } else if (subTabName === 'daily-summary') {
+          loadDailySummaryDashboard();
         } else if (subTabName === 'revenue-periodic') {
           loadSalesAnalytics();
           loadExpenses();
@@ -8199,14 +8266,14 @@
         if (json.ok) {
           if (!json.has_firebase) {
             const backupCred = localStorage.getItem('stok_firebase_cred_backup');
-            if (json.authenticated && backupCred && !_isAutoRestoringFirebase && Date.now() >= _firebaseAutoRestoreRetryAfter) {
+            if (backupCred && !_isAutoRestoringFirebase && Date.now() >= _firebaseAutoRestoreRetryAfter) {
               autoRestoreFirebaseCredentials(backupCred);
             }
-            const shortReason = json.last_error && json.last_error.includes('bulunamadı') ? 'Yapılandırılmadı' : 'Yeniden Bağlanıyor';
-            badge.innerText = `🔥 🔴 Firebase (${shortReason})`;
-            badge.style.background = 'rgba(239, 68, 68, 0.2)';
-            badge.style.color = '#EF4444';
-            badge.title = json.last_error || 'Firebase bağlantısı kurulamadı. Tıklayarak ayarlayınız.';
+            const shortReason = (backupCred ? 'Otomatik Bağlanıyor...' : (json.last_error && json.last_error.includes('bulunamadı') ? 'Yapılandırılmadı' : 'Yeniden Bağlanıyor'));
+            badge.innerText = `🔥 🟡 Firebase (${shortReason})`;
+            badge.style.background = 'rgba(245, 158, 11, 0.2)';
+            badge.style.color = '#F59E0B';
+            badge.title = json.last_error || 'Firebase bağlantısı otomatik kuruluyor...';
           } else {
             _firebaseAutoRestoreRetryAfter = 0;
             // Sunucuda Firebase bağlıysa ve yerel yedek henüz yoksa, arka planda güvenle yedek al
@@ -9574,6 +9641,28 @@
     }
 
     async function handleSingleDayCloseCheck() {
+      // Gün sonu kontrolünden önce bu cihazda kuyrukta bekleyen satış varsa mutlaka sunucuya işle!
+      if (!window._simModeActive && typeof getPendingSalesQueue === 'function') {
+        if (getPendingSalesQueue().length > 0 && typeof flushPendingSalesQueue === 'function') {
+          await flushPendingSalesQueue(false);
+        }
+        const remQueue = getPendingSalesQueue();
+        if (remQueue.length > 0) {
+          const qTotal = remQueue.reduce((acc, q) => acc + Number(q.total_amount || 0), 0);
+          const verdictBox = document.getElementById('dc-autocheck-verdict');
+          if (verdictBox) {
+            verdictBox.innerHTML = `
+              <div style="padding:14px 16px; border-radius:12px; background:rgba(239,68,68,0.18); border:2px solid #EF4444; color:#EF4444; font-weight:900; font-size:0.88rem; line-height:1.5;">
+                🚨 BU CİHAZDA HENÜZ SUNUCUYA GÖNDERİLMEMİŞ <b>${remQueue.length} ADET (${qTotal.toFixed(2)} ₺)</b> SATIŞ BEKLİYOR!<br>
+                <span style="font-size:0.78rem; color:var(--text); font-weight:700;">Bu satışlar sisteme işlenmeden gün sonu alınırsa kasa açık verecektir. Lütfen internet bağlantınızı kontrol edip tekrar deneyin.</span>
+              </div>
+            `;
+          }
+          showToast(`🚨 Kuyrukta bekleyen ${remQueue.length} satış (${qTotal.toFixed(2)} ₺) sunucuya aktarılamadı!`, 4500);
+          return;
+        }
+      }
+
       const cashRaw = document.getElementById('dc-counted-cash')?.value;
       const posRaw = document.getElementById('dc-pos-total')?.value;
       if (cashRaw === '' || cashRaw === undefined) {
@@ -11455,6 +11544,210 @@
       } catch (e) {}
     }
 
+    // ════════════════════════════════════════════════════════════════════
+    // 📅 PATRON GÜNLÜK ÖZET, SAATLİK İŞLEMLER, GRAFİKLER & DRIVE KAMERA
+    // ════════════════════════════════════════════════════════════════════
+    let _dsDriveFolderUrl = '';
+
+    function renderMiniBarChart(containerId, items, color = '#10B981', emptyMsg = 'Veri yok.') {
+      const el = document.getElementById(containerId);
+      if (!el) return;
+      if (!items || !items.length) {
+        el.innerHTML = `<div style="font-size:0.78rem; color:var(--text-muted); text-align:center; padding:18px 0;">${emptyMsg}</div>`;
+        return;
+      }
+      const maxVal = Math.max(...items.map(i => Number(i.value || 0)), 1);
+      el.innerHTML = `
+        <div style="display:flex; align-items:flex-end; gap:4px; height:128px; padding-top:16px; border-bottom:1px solid var(--border); overflow-x:auto;">
+          ${items.map(it => {
+            const val = Number(it.value || 0);
+            const pct = Math.max(4, Math.round((val / maxVal) * 100));
+            return `
+              <div title="${it.label}: ${val.toFixed(2)} ₺ (${it.sub || ''})" style="flex:1; min-width:18px; display:flex; flex-direction:column; align-items:center; height:100%; justify-content:flex-end;">
+                <div style="font-size:0.62rem; font-weight:800; color:var(--text-muted); margin-bottom:2px; white-space:nowrap;">${val > 0 ? Math.round(val) : ''}</div>
+                <div style="width:100%; max-width:26px; height:${pct}%; background:${color}; border-radius:4px 4px 0 0; opacity:${val > 0 ? '0.92' : '0.2'}; transition:height 0.25s;"></div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+        <div style="display:flex; gap:4px; margin-top:4px; overflow-x:auto;">
+          ${items.map(it => `<div style="flex:1; min-width:18px; text-align:center; font-size:0.62rem; color:var(--text-muted); font-weight:700; white-space:nowrap;">${it.shortLabel || it.label}</div>`).join('')}
+        </div>
+      `;
+    }
+
+    async function saveCameraDriveConfig() {
+      const url = (document.getElementById('ds-drive-folder-url')?.value || '').trim();
+      try {
+        const res = await fetchWithAuth('/api/camera/drive-config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ drive_folder_url: url, camera_name: 'Tapo C200' })
+        });
+        const json = await res.json();
+        showToast(json.message || 'Kaydedildi.');
+        if (json.ok) {
+          _dsDriveFolderUrl = url;
+          const btn = document.getElementById('ds-open-drive-btn');
+          if (btn) {
+            btn.style.display = url ? 'inline-block' : 'none';
+            btn.href = url || '#';
+          }
+          loadDailySummaryDashboard();
+        }
+      } catch (e) {
+        showToast('⚠️ Drive bağlantısı kaydedilemedi.');
+      }
+    }
+
+    async function loadDailySummaryDashboard(selectedDate = null) {
+      const picker = document.getElementById('ds-date-picker');
+      const todayStr = getTodayYMDStr();
+      const targetDate = selectedDate || (picker && picker.value) || todayStr;
+      if (picker && !picker.value) picker.value = targetDate;
+
+      try {
+        const [opsRes, recRes, anaRes, drvRes] = await Promise.all([
+          fetchWithAuth(`/api/reports/hourly-operations?date=${encodeURIComponent(targetDate)}`),
+          fetchWithAuth('/api/cash-day/reconciliation', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ business_date: targetDate })
+          }),
+          fetchWithAuth('/api/sales/analytics'),
+          fetchWithAuth('/api/camera/drive-config')
+        ]);
+
+        const opsJson = await opsRes.json();
+        const recJson = await recRes.json();
+        const anaJson = await anaRes.json();
+        const drvJson = await drvRes.json();
+
+        if (drvJson.ok && drvJson.config) {
+          _dsDriveFolderUrl = drvJson.config.drive_folder_url || '';
+          const inp = document.getElementById('ds-drive-folder-url');
+          const openBtn = document.getElementById('ds-open-drive-btn');
+          if (inp && !inp.value) inp.value = _dsDriveFolderUrl;
+          if (openBtn) {
+            openBtn.style.display = _dsDriveFolderUrl ? 'inline-block' : 'none';
+            openBtn.href = _dsDriveFolderUrl || '#';
+          }
+        }
+
+        // 1) Anlatımlı Günlük Hikaye & Kasa Özeti
+        const narBox = document.getElementById('ds-narrative-card');
+        if (narBox && recJson.ok && recJson.reconciliation) {
+          const r = recJson.reconciliation;
+          const hours = opsJson.report?.hours || [];
+          const allEvents = hours.flatMap(h => h.events || []);
+          const patronTakes = allEvents.filter(e => e.channel === 'patron_cekis' && e.status !== 'cancelled');
+          const patronNote = patronTakes.length
+            ? patronTakes.map(p => `saat <b>${p.time.slice(0,5)}</b>'de <b>${Number(p.amount).toFixed(2)} ₺</b> aldınız`).join(', ')
+            : 'kasadan çekim yapmadınız';
+          const cashCmp = r.comparison?.cash || {};
+          const lowerDrawer = r.day?.lower_drawer_cash;
+          const upperDrawer = r.day?.upper_drawer_cash;
+          const drawerTxt = (lowerDrawer != null || upperDrawer != null)
+            ? `Alt çekmeceye konulan bütün para: <b style="color:#4F46E5;">${Number(lowerDrawer || 0).toFixed(2)} ₺</b> · Üst çekmecede yarına bırakılan bozuk para: <b style="color:#059669;">${Number(upperDrawer || 0).toFixed(2)} ₺</b>.`
+            : 'Gün sonu çekmece ayrımı henüz yapılmadı.';
+
+          narBox.innerHTML = `
+            <div style="font-size:1.02rem; font-weight:900; color:var(--accent); margin-bottom:6px;">
+              💰 ${targetDate} Günlük Ciro: ${Number(r.total_revenue || 0).toFixed(2)} ₺
+            </div>
+            <div>
+              • Bugün toplam <b>${Number(r.total_revenue || 0).toFixed(2)} ₺</b> tutarlık iş yapıldı
+              (💵 Nakit: <b>${Number(r.cash_sales || 0).toFixed(2)} ₺</b> · 💳 POS: <b>${Number(r.pos_sales || 0).toFixed(2)} ₺</b> · 📒 Veresiye: <b>${Number(r.credit_sales || 0).toFixed(2)} ₺</b>).<br>
+              • Gün içinde <b>${patronNote}</b>; toplam gider <b>${Number(r.total_expenses || 0).toFixed(2)} ₺</b> oldu.<br>
+              • Kasada olması gereken nakit: <b style="color:#10B981;">${Number(r.expected_cash || 0).toFixed(2)} ₺</b>
+              ${r.day?.counted_cash != null ? ` · Çalışanın girdiği: <b>${Number(r.day.counted_cash).toFixed(2)} ₺</b> (${cashCmp.label || ''})` : ''}.<br>
+              • 📦 ${drawerTxt}
+            </div>
+          `;
+        }
+
+        // 2) Saatlik, Günlük ve Aylık Grafikler
+        const hoursData = (opsJson.report?.hours || []);
+        const hourMap = {};
+        hoursData.forEach(h => { hourMap[h.hour] = h; });
+        const hourlyBars = [];
+        for (let i = 8; i <= 22; i++) {
+          const hh = String(i).padStart(2, '0');
+          const b = hourMap[hh];
+          hourlyBars.push({
+            label: `${hh}:00`,
+            shortLabel: hh,
+            value: b ? Number(b.sales_total || 0) : 0,
+            sub: b ? `${b.count} işlem` : '0 işlem'
+          });
+        }
+        renderMiniBarChart('ds-hourly-chart', hourlyBars, '#3B82F6', 'Bugün henüz saatlik satış yok.');
+
+        if (anaJson.ok && anaJson.analytics) {
+          const dRows = (anaJson.analytics.daily_trend || []).slice(-14);
+          renderMiniBarChart('ds-daily-chart', dRows.map(d => ({
+            label: d.day,
+            shortLabel: String(d.day || '').slice(8, 10),
+            value: Number(d.revenue || 0),
+            sub: `${d.sales_count || 0} satış`
+          })), '#10B981', 'Günlük grafik verisi yok.');
+
+          const mRows = (anaJson.analytics.monthly_revenue || []).slice(-12);
+          renderMiniBarChart('ds-monthly-chart', mRows.map(m => ({
+            label: m.month,
+            shortLabel: String(m.month || '').slice(5, 7),
+            value: Number(m.revenue || 0),
+            sub: `${m.sales_count || 0} satış`
+          })), '#8B5CF6', 'Aylık grafik verisi yok.');
+        }
+
+        // 3) Saat Saat Tüm İşlemler Listesi + Drive Kaydı Butonu
+        const listEl = document.getElementById('ds-hourly-timeline-list');
+        if (listEl) {
+          if (!hoursData.length) {
+            listEl.innerHTML = '<div style="text-align:center; padding:18px; color:var(--text-muted);">Bu tarih için henüz işlem kaydı yok.</div>';
+          } else {
+            listEl.innerHTML = hoursData.map(h => {
+              const driveBtn = _dsDriveFolderUrl
+                ? `<a href="${_dsDriveFolderUrl}" target="_blank" rel="noopener" style="padding:3px 9px; border-radius:6px; background:rgba(2,132,199,0.16); color:#0284C7; font-weight:800; font-size:0.74rem; text-decoration:none;">📹 ${h.hour}:00 Drive Kaydı</a>`
+                : '';
+              return `
+                <div style="margin-bottom:12px; border:1px solid var(--border); border-radius:10px; overflow:hidden;">
+                  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; padding:8px 10px; background:var(--card); border-bottom:1px solid var(--border);">
+                    <span style="font-weight:900; font-size:0.86rem;">🕒 ${h.hour_label} (${h.count} işlem)</span>
+                    <div style="display:flex; align-items:center; gap:8px;">
+                      <span style="font-size:0.78rem; font-weight:800; color:#10B981;">Satış: ${Number(h.sales_total || 0).toFixed(2)} ₺</span>
+                      ${h.expenses_total > 0 ? `<span style="font-size:0.78rem; font-weight:800; color:var(--danger);">Gider: ${Number(h.expenses_total).toFixed(2)} ₺</span>` : ''}
+                      ${driveBtn}
+                    </div>
+                  </div>
+                  <div style="padding:4px 10px;">
+                    ${(h.events || []).map(ev => {
+                      const isCanc = (ev.status === 'cancelled');
+                      const badgeCol = ev.kind === 'expense' ? '#EF4444' : (ev.kind === 'collection' ? '#059669' : (ev.kind === 'cash_movement' ? '#8B5CF6' : '#3B82F6'));
+                      return `
+                        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding:6px 0; border-bottom:1px dashed var(--border); font-size:0.8rem; ${isCanc ? 'opacity:0.5; text-decoration:line-through;' : ''}">
+                          <div>
+                            <span style="font-weight:800; color:${badgeCol};">[${ev.time}]</span>
+                            <span style="font-weight:700;">${ev.title}</span>
+                            <span style="font-size:0.72rem; color:var(--text-muted);"> · ${ev.actor} (${ev.payment_method})</span>
+                          </div>
+                          <b style="white-space:nowrap;">${Number(ev.amount || 0).toFixed(2)} ₺</b>
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>
+                </div>
+              `;
+            }).join('');
+          }
+        }
+      } catch (e) {
+        const narBox = document.getElementById('ds-narrative-card');
+        if (narBox) narBox.innerHTML = '⚠️ Günlük özet verileri alınamadı.';
+      }
+    }
+
     function initAppAfterGateUnlock() {
       const savedRole = sessionStorage.getItem('user_role') || 'personnel';
       setWebRole(savedRole);
@@ -11471,8 +11764,26 @@
       checkSyncStatus();
       pingServerKeepAlive();
       startRealtimeListener();
-      setInterval(checkSyncStatus, 45000);
-      setInterval(() => pingServerKeepAlive(false), 180000);
+      // Render 100 GB bant genişliği tasarrufu: arka plan polling aralıkları optimize edildi
+      setInterval(checkSyncStatus, 180000);
+      setInterval(() => pingServerKeepAlive(false), 300000);
+      // Yalnızca cihazda bekleyen çevrimdışı satış varsa 15 saniyede bir göndermeyi dene
+      setInterval(() => {
+        if (!window._simModeActive && typeof getPendingSalesQueue === 'function' && getPendingSalesQueue().length > 0) {
+          flushPendingSalesQueue(false);
+        }
+      }, 15000);
+
+      // Bildirimden (?open=daily-summary) gelindiyse Patron Günlük Özet sekmesini aç
+      try {
+        const sp = new URLSearchParams(window.location.search);
+        if (sp.get('open') === 'daily-summary' && !isEmployeeBlindMode()) {
+          setTimeout(() => {
+            switchTab('reports', document.getElementById('nav-btn-reports'));
+            switchReportsSubTab('daily-summary', document.getElementById('btn-subtab-daily-summary'));
+          }, 400);
+        }
+      } catch (e) {}
       window.addEventListener('online', () => {
         _firebaseAutoRestoreRetryAfter = 0;
         checkSyncStatus();

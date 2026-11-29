@@ -3,7 +3,7 @@ from pathlib import Path
 from app.database.connection import Database
 from app.database.seed_data import seed_demo_products
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 DEFAULT_CATEGORIES = ("Genel", "Gıda", "İçecek", "Temizlik", "Elektronik")
 
@@ -81,6 +81,11 @@ def _ensure_security_infrastructure(conn) -> None:
     _ensure_column(conn, "sales", "paid_pos_amount", "REAL NOT NULL DEFAULT 0")
     _ensure_column(conn, "sales", "credit_amount", "REAL NOT NULL DEFAULT 0")
     _ensure_column(conn, "sales", "overpayment_mode", "TEXT")
+    _ensure_column(conn, "sales", "idempotency_key", "TEXT")
+    try:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sales_idempotency_key ON sales(idempotency_key)")
+    except Exception:
+        pass
     _ensure_column(conn, "expenses", "payment_method", "TEXT NOT NULL DEFAULT 'nakit'")
     for col, col_def in (
         ("closed_by_role", "TEXT"),

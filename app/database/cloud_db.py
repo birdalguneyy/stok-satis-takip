@@ -856,8 +856,11 @@ class CloudDatabase:
                                 conn.execute(
                                     """
                                     INSERT OR REPLACE INTO sales (
-                                        id, user_id, total_amount, item_count, sold_at, note, channel, customer_name, synced_to_cloud
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+                                        id, user_id, total_amount, item_count, sold_at, note, channel,
+                                        payment_method, customer_id, customer_name,
+                                        paid_cash_amount, paid_pos_amount, credit_amount, overpayment_mode,
+                                        status, created_by, created_by_role, idempotency_key, synced_to_cloud
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                                     """,
                                     (
                                         sid,
@@ -867,7 +870,17 @@ class CloudDatabase:
                                         s_at,
                                         d.get("note", "Satış"),
                                         d.get("channel", "magaza"),
+                                        d.get("payment_method") or ("kart" if d.get("channel") == "internet" else "nakit"),
+                                        d.get("customer_id"),
                                         d.get("customer_name"),
+                                        float(d.get("paid_cash_amount") or 0.0),
+                                        float(d.get("paid_pos_amount") or 0.0),
+                                        float(d.get("credit_amount") or 0.0),
+                                        d.get("overpayment_mode"),
+                                        d.get("status") or "active",
+                                        d.get("created_by"),
+                                        d.get("created_by_role"),
+                                        d.get("idempotency_key"),
                                     ),
                                 )
                                 # Sale items
@@ -1251,8 +1264,122 @@ class CloudDatabase:
                 except Exception as e:
                     logger.warning(f"Çiftlik yem alımlarını buluttan çekme hatası: {e}")
 
-                # 7. UPDATE SQLITE AUTOINCREMENT SEQUENCES
-                for tbl in ["users", "categories", "products", "sales", "expenses", "farm_customers", "farm_egg_sales", "farm_feed_purchases"]:
+                # 7. CASH DAYS, CASH MOVEMENTS & CREDIT ACCOUNTS (Veri kaybını önlemek için tam geri yükleme)
+                try:
+                    cd_docs = list(self.firestore_db.collection("cash_days").stream())
+                    for doc in cd_docs:
+                        d = doc.to_dict() or {}
+                        cd_uid = self._resolve_user_id(d.get("user_id"))
+                        b_date = str(d.get("business_date") or "").strip()[:10]
+                        if not b_date:
+                            continue
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO cash_days (
+                                id, user_id, business_date, opening_amount, opened_at, opened_by, opened_by_role,
+                                opening_note, status, closed_at, closed_by, closed_by_role, closing_amount,
+                                expected_cash, expected_pos, expected_expenses, counted_cash, entered_pos_total,
+                                entered_expenses_total, cash_diff, pos_diff, expense_diff, closing_note,
+                                upper_drawer_cash, lower_drawer_cash
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                d.get("id"), cd_uid, b_date, float(d.get("opening_amount") or 0.0),
+                                d.get("opened_at") or get_turkey_now_str(), d.get("opened_by") or "Patron",
+                                d.get("opened_by_role") or "patron", d.get("opening_note") or "",
+                                d.get("status") or "open", d.get("closed_at"), d.get("closed_by"),
+                                d.get("closed_by_role"), d.get("closing_amount"),
+                                d.get("expected_cash"), d.get("expected_pos"), d.get("expected_expenses"),
+                                d.get("counted_cash"), d.get("entered_pos_total"), d.get("entered_expenses_total"),
+                                d.get("cash_diff"), d.get("pos_diff"), d.get("expense_diff"),
+                                d.get("closing_note"), d.get("upper_drawer_cash"), d.get("lower_drawer_cash"),
+                            ),
+                        )
+                        pulled_count += 1
+                except Exception as e:
+                    logger.warning(f"Kasa günlerini buluttan çekme hatası: {e}")
+
+                try:
+                    cm_docs = list(self.firestore_db.collection("cash_movements").stream())
+                    for doc in cm_docs:
+                        d = doc.to_dict() or {}
+                        cm_id = d.get("id")
+                        if not cm_id:
+                            continue
+                        cm_uid = self._resolve_user_id(d.get("user_id"))
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO cash_movements (
+                                id, user_id, cash_day_id, movement_type, category, amount, description,
+                                customer_name, movement_date, note, status, created_by, created_by_role,
+                                synced_to_cloud, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                            """,
+                            (
+                                cm_id, cm_uid, d.get("cash_day_id"), d.get("movement_type") or "kasa_cikis",
+                                d.get("category") or "genel", float(d.get("amount") or 0.0),
+                                d.get("description") or "", d.get("customer_name"),
+                                normalize_datetime_str(d.get("movement_date") or d.get("created_at")),
+                                d.get("note") or "", d.get("status") or "active",
+                                d.get("created_by") or "Patron", d.get("created_by_role") or "patron",
+                                normalize_datetime_str(d.get("created_at")),
+                            ),
+                        )
+                        pulled_count += 1
+                except Exception as e:
+                    logger.warning(f"Kasa hareketlerini buluttan çekme hatası: {e}")
+
+                try:
+                    cc_docs = list(self.firestore_db.collection("credit_customers").stream())
+                    for doc in cc_docs:
+                        d = doc.to_dict() or {}
+                        cc_id = d.get("id")
+                        if not cc_id:
+                            continue
+                        cc_uid = self._resolve_user_id(d.get("user_id"))
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO credit_customers (id, user_id, name, phone, note, is_active, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                cc_id, cc_uid, d.get("name") or "Müşteri", d.get("phone") or "",
+                                d.get("note") or "", int(d.get("is_active", 1)),
+                                normalize_datetime_str(d.get("created_at")),
+                            ),
+                        )
+                        pulled_count += 1
+                    ct_docs = list(self.firestore_db.collection("credit_transactions").stream())
+                    for doc in ct_docs:
+                        d = doc.to_dict() or {}
+                        ct_id = d.get("id")
+                        if not ct_id:
+                            continue
+                        ct_uid = self._resolve_user_id(d.get("user_id"))
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO credit_transactions (
+                                id, user_id, customer_id, sale_id, linked_tx_id, tx_type, payment_method,
+                                amount_kurus, signed_kurus, description, product_summary, tx_date,
+                                status, created_by, created_by_role, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                ct_id, ct_uid, d.get("customer_id"), d.get("sale_id"), d.get("linked_tx_id"),
+                                d.get("tx_type") or "borc", d.get("payment_method") or "nakit",
+                                int(d.get("amount_kurus") or 0), int(d.get("signed_kurus") or 0),
+                                d.get("description") or "", d.get("product_summary") or "",
+                                normalize_datetime_str(d.get("tx_date") or d.get("created_at")),
+                                d.get("status") or "active", d.get("created_by") or "Patron",
+                                d.get("created_by_role") or "patron", normalize_datetime_str(d.get("created_at")),
+                            ),
+                        )
+                        pulled_count += 1
+                except Exception as e:
+                    logger.warning(f"Cari hesapları buluttan çekme hatası: {e}")
+
+                # 8. UPDATE SQLITE AUTOINCREMENT SEQUENCES
+                for tbl in ["users", "categories", "products", "sales", "expenses", "cash_days", "cash_movements", "credit_customers", "credit_transactions", "farm_customers", "farm_egg_sales", "farm_feed_purchases"]:
                     try:
                         max_row = conn.execute(f"SELECT MAX(id) as max_id FROM {tbl}").fetchone()
                         if max_row and max_row["max_id"] is not None:
@@ -1270,6 +1397,22 @@ class CloudDatabase:
             logger.error(f"Firestore tam indirme (pull) hatası: {exc}")
 
         return pulled_count
+
+    def _sync_doc_to_cloud(self, collection_name: str, doc_id: str, payload: Dict[str, Any]) -> None:
+        """Tekil bir belgeyi ek okuma yapmadan doğrudan Firestore'a yazar (hata durumunda uygulamayı kilitlemez)."""
+        self.ensure_firebase()
+        if not self.firestore_db:
+            return
+        try:
+            def _do_set(db):
+                ref = db.collection(collection_name).document(doc_id)
+                try:
+                    return ref.set(payload, merge=True, timeout=10.0)
+                except TypeError:
+                    return ref.set(payload, merge=True)
+            self._firestore_call_with_retry(_do_set, op_name=f"sync_{collection_name}_{doc_id}", max_retries=2)
+        except Exception as exc:
+            logger.warning(f"Firestore belge aktarım uyarısı ({collection_name}/{doc_id}): {exc}")
 
     # ════════════════════════════════════════════════════════════════════
     # FİREBASE OTOMATİK SENKRONİZASYON (2-WAY OFFLINE-FIRST SYNC)
@@ -2194,6 +2337,7 @@ class CloudDatabase:
         paid_cash_amount: Optional[float] = None,
         paid_pos_amount: Optional[float] = None,
         overpayment_mode: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
     ) -> tuple[bool, str]:
         if not cart_items:
             return False, "Sepet boş!"
@@ -2300,9 +2444,18 @@ class CloudDatabase:
 
         credit_net_k = diff_k if (overpay_k == 0 or ov_mode == "credit") else 0
 
+        clean_idem = str(idempotency_key).strip()[:120] if (idempotency_key and str(idempotency_key).strip()) else None
+
         with self.db.get_connection() as conn:
-            # Çevrimdışı kuyruk tekrar gönderimlerinde mükerrer satış kaydını engelle (idempotency)
-            if sold_at:
+            # Çevrimdışı kuyruk tekrar gönderimlerinde mükerrer satış kaydını kesin anahtar ile engelle (idempotency)
+            if clean_idem:
+                dup_row = conn.execute(
+                    "SELECT id FROM sales WHERE (user_id = ? OR user_id IS NULL) AND idempotency_key = ? LIMIT 1",
+                    (uid, clean_idem),
+                ).fetchone()
+                if dup_row:
+                    return True, f"Satış başarıyla tamamlandı. Toplam: {total_amount:.2f} ₺"
+            elif sold_at:
                 dup_row = conn.execute(
                     """
                     SELECT id FROM sales
@@ -2323,14 +2476,14 @@ class CloudDatabase:
                 INSERT INTO sales (
                     user_id, total_amount, item_count, sold_at, note, channel, payment_method,
                     customer_id, customer_name, paid_cash_amount, paid_pos_amount, credit_amount, overpayment_mode,
-                    status, created_by, created_by_role, synced_to_cloud
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, 0)
+                    status, created_by, created_by_role, idempotency_key, synced_to_cloud
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, 0)
                 """,
                 (
                     uid, total_amount, item_count, now, note, ch, pm,
                     resolved_cust_id, cust_name,
                     from_kurus(paid_cash_k), from_kurus(paid_pos_k), from_kurus(credit_net_k), ov_mode,
-                    created_by, created_by_role,
+                    created_by, created_by_role, clean_idem,
                 ),
             )
             sale_id = cursor.lastrowid
@@ -2522,7 +2675,16 @@ class CloudDatabase:
                     "note": note,
                     "channel": ch,
                     "payment_method": pm,
+                    "customer_id": resolved_cust_id,
                     "customer_name": cust_name,
+                    "paid_cash_amount": from_kurus(paid_cash_k),
+                    "paid_pos_amount": from_kurus(paid_pos_k),
+                    "credit_amount": from_kurus(credit_net_k),
+                    "overpayment_mode": ov_mode,
+                    "status": "active",
+                    "created_by": created_by,
+                    "created_by_role": created_by_role,
+                    "idempotency_key": clean_idem,
                     "items": cart_items,
                     "synced_to_cloud": 1,
                     "created_at": now,
@@ -4260,6 +4422,7 @@ class CloudDatabase:
                     conn=conn,
                 )
 
+        self._sync_doc_to_cloud("cash_days", f"u{uid}_{b_date}", day_dict)
         return True, f"Gün açıldı! Sabah kasa: {clean_amt:.2f} ₺", day_dict
 
     def update_cash_day_values(
@@ -4969,6 +5132,8 @@ class CloudDatabase:
                 )
 
         updated = self.get_cash_summary(business_date=b_date, user_id=uid)
+        if updated.get("day"):
+            self._sync_doc_to_cloud("cash_days", f"u{uid}_{b_date}", dict(updated["day"]))
         if final_summary["has_difference"]:
             disc_report = self.get_discrepancy_report(user_id=uid)
             cashier_name = resolve_day_cashier(updated.get("day") or {})
@@ -5171,6 +5336,7 @@ class CloudDatabase:
             "created_by_role": created_by_role,
             "created_at": now,
         }
+        self._sync_doc_to_cloud("cash_movements", f"u{uid}_cm{mid}", {**rec, "synced_to_cloud": 1})
         return True, f"Kasa hareketi kaydedildi ({clean_amt:.2f} ₺).", rec
 
     def get_cash_movements(
@@ -5604,6 +5770,27 @@ class CloudDatabase:
         msg_txt = f"'{c_row['name']}' müşterisinden {from_kurus(amt_k):.2f} ₺ ({pm_label}) tahsilat alındı."
         if discount_k > 0:
             msg_txt += f" Kalan {from_kurus(discount_k):.2f} ₺ silinerek borcu sıfırlandı!"
+
+        self._sync_doc_to_cloud(
+            "credit_transactions",
+            f"u{uid}_ct{tx_id}",
+            {
+                "id": tx_id,
+                "user_id": uid,
+                "customer_id": int(customer_id),
+                "tx_type": "tahsilat",
+                "payment_method": pm_raw,
+                "amount_kurus": amt_k,
+                "signed_kurus": -amt_k,
+                "description": desc,
+                "product_summary": f"Tahsilat ({pm_label})",
+                "tx_date": now,
+                "status": "active",
+                "created_by": created_by,
+                "created_by_role": created_by_role,
+                "created_at": now,
+            },
+        )
 
         return True, msg_txt, {
             "id": tx_id,
@@ -7466,5 +7653,182 @@ class CloudDatabase:
                 pass
 
         return True, f"Sipariş (#{oid}) onaylandı! Müşterinin +{earned_pts} Puanı hesabında aktifleşti."
+
+    def get_hourly_operations(
+        self,
+        *,
+        business_date: Optional[str] = None,
+        user_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Patron paneli için seçilen güne ait TÜM işlemleri (satış, tahsilat, gider, kasa hareketi, iptal/düzenleme) saat saat gruplar."""
+        uid = self._resolve_user_id(user_id)
+        b_date = (business_date or get_turkey_now_str("%Y-%m-%d")).strip()[:10]
+        start_ts = f"{b_date} 00:00:00"
+        end_ts = f"{b_date} 23:59:59"
+
+        events: List[Dict[str, Any]] = []
+        with self.db.get_connection() as conn:
+            # 1. Satışlar (aktif + iptal)
+            s_rows = conn.execute(
+                """
+                SELECT id, sold_at, total_amount, channel, COALESCE(payment_method, 'nakit') as payment_method,
+                       customer_name, status, created_by, note
+                FROM sales
+                WHERE (user_id = ? OR user_id IS NULL)
+                  AND replace(sold_at, 'T', ' ') >= ?
+                  AND replace(sold_at, 'T', ' ') <= ?
+                ORDER BY replace(sold_at, 'T', ' ') ASC, id ASC
+                """,
+                (uid, start_ts, end_ts),
+            ).fetchall()
+
+            for sr in s_rows:
+                items_rows = conn.execute(
+                    "SELECT product_name, quantity, unit, subtotal FROM sale_items WHERE sale_id = ?",
+                    (sr["id"],),
+                ).fetchall()
+                items_parts = []
+                for it in items_rows:
+                    q_val = float(it["quantity"])
+                    q_str = f"{q_val:.2f}kg" if it["unit"] == "kg" else f"{int(q_val)}x"
+                    items_parts.append(f"{q_str} {it['product_name']}")
+                items_txt = ", ".join(items_parts) or (sr["note"] or "Satış")
+                dt_str = str(sr["sold_at"] or "").replace("T", " ")
+                events.append({
+                    "kind": "sale",
+                    "id": sr["id"],
+                    "timestamp": dt_str,
+                    "time": dt_str[11:19] if len(dt_str) >= 19 else dt_str,
+                    "hour": dt_str[11:13] if len(dt_str) >= 13 else "00",
+                    "title": f"Satış #{sr['id']} — {items_txt}",
+                    "amount": round(float(sr["total_amount"] or 0.0), 2),
+                    "payment_method": sr["payment_method"],
+                    "channel": sr["channel"],
+                    "customer_name": sr["customer_name"],
+                    "actor": sr["created_by"] or "Kasiyer",
+                    "status": sr["status"] or "active",
+                })
+
+            # 2. Veresiye Tahsilatları
+            c_rows = conn.execute(
+                """
+                SELECT ct.id, ct.tx_date, ct.amount_kurus, ct.payment_method, ct.status, ct.created_by,
+                       ct.description, cc.name as customer_name
+                FROM credit_transactions ct
+                LEFT JOIN credit_customers cc ON cc.id = ct.customer_id
+                WHERE (ct.user_id = ? OR ct.user_id IS NULL)
+                  AND ct.tx_type = 'tahsilat'
+                  AND replace(ct.tx_date, 'T', ' ') >= ?
+                  AND replace(ct.tx_date, 'T', ' ') <= ?
+                ORDER BY replace(ct.tx_date, 'T', ' ') ASC, ct.id ASC
+                """,
+                (uid, start_ts, end_ts),
+            ).fetchall()
+            for cr in c_rows:
+                dt_str = str(cr["tx_date"] or "").replace("T", " ")
+                events.append({
+                    "kind": "collection",
+                    "id": cr["id"],
+                    "timestamp": dt_str,
+                    "time": dt_str[11:19] if len(dt_str) >= 19 else dt_str,
+                    "hour": dt_str[11:13] if len(dt_str) >= 13 else "00",
+                    "title": f"Veresiye Tahsilatı — {cr['customer_name'] or 'Müşteri'}",
+                    "amount": from_kurus(int(cr["amount_kurus"] or 0)),
+                    "payment_method": cr["payment_method"] or "nakit",
+                    "channel": "tahsilat",
+                    "customer_name": cr["customer_name"],
+                    "actor": cr["created_by"] or "Kasiyer",
+                    "status": cr["status"] or "active",
+                })
+
+            # 3. Giderler
+            e_rows = conn.execute(
+                """
+                SELECT id, title, amount, payment_method, status, created_by, created_at
+                FROM expenses
+                WHERE (user_id = ? OR user_id IS NULL)
+                  AND expense_date = ?
+                ORDER BY id ASC
+                """,
+                (uid, b_date),
+            ).fetchall()
+            for er in e_rows:
+                dt_str = str(er["created_at"] or f"{b_date} 12:00:00").replace("T", " ")
+                events.append({
+                    "kind": "expense",
+                    "id": er["id"],
+                    "timestamp": dt_str,
+                    "time": dt_str[11:19] if len(dt_str) >= 19 else dt_str,
+                    "hour": dt_str[11:13] if len(dt_str) >= 13 else "12",
+                    "title": f"Gider — {er['title']}",
+                    "amount": round(float(er["amount"] or 0.0), 2),
+                    "payment_method": er["payment_method"] or "nakit",
+                    "channel": "gider",
+                    "customer_name": None,
+                    "actor": er["created_by"] or "Kasiyer",
+                    "status": er["status"] or "active",
+                })
+
+            # 4. Kasa Hareketleri (Patron Çekimi / Kasa Giriş-Çıkış)
+            m_rows = conn.execute(
+                """
+                SELECT id, movement_type, category, amount, description, movement_date, status, created_by
+                FROM cash_movements
+                WHERE (user_id = ? OR user_id IS NULL)
+                  AND replace(movement_date, 'T', ' ') >= ?
+                  AND replace(movement_date, 'T', ' ') <= ?
+                ORDER BY replace(movement_date, 'T', ' ') ASC, id ASC
+                """,
+                (uid, start_ts, end_ts),
+            ).fetchall()
+            for mr in m_rows:
+                dt_str = str(mr["movement_date"] or "").replace("T", " ")
+                events.append({
+                    "kind": "cash_movement",
+                    "id": mr["id"],
+                    "timestamp": dt_str,
+                    "time": dt_str[11:19] if len(dt_str) >= 19 else dt_str,
+                    "hour": dt_str[11:13] if len(dt_str) >= 13 else "00",
+                    "title": f"{'💸 Patron Nakit Aldı' if mr['category'] == 'patron_cekis' else '💰 Kasa Hareketi'}: {mr['description']}",
+                    "amount": round(float(mr["amount"] or 0.0), 2),
+                    "payment_method": mr["movement_type"],
+                    "channel": mr["category"] or "kasa",
+                    "customer_name": None,
+                    "actor": mr["created_by"] or "Patron",
+                    "status": mr["status"] or "active",
+                })
+
+        events.sort(key=lambda ev: (ev["timestamp"], ev["id"]))
+
+        buckets: Dict[str, Dict[str, Any]] = {}
+        for ev in events:
+            h = ev["hour"]
+            if h not in buckets:
+                buckets[h] = {
+                    "hour": h,
+                    "hour_label": f"{h}:00 - {h}:59",
+                    "sales_total": 0.0,
+                    "collections_total": 0.0,
+                    "expenses_total": 0.0,
+                    "count": 0,
+                    "events": [],
+                }
+            b = buckets[h]
+            b["events"].append(ev)
+            b["count"] += 1
+            if ev["status"] != "cancelled":
+                if ev["kind"] == "sale":
+                    b["sales_total"] = round(b["sales_total"] + ev["amount"], 2)
+                elif ev["kind"] == "collection":
+                    b["collections_total"] = round(b["collections_total"] + ev["amount"], 2)
+                elif ev["kind"] == "expense":
+                    b["expenses_total"] = round(b["expenses_total"] + ev["amount"], 2)
+
+        ordered_hours = [buckets[k] for k in sorted(buckets.keys(), reverse=True)]
+        return {
+            "business_date": b_date,
+            "total_events": len(events),
+            "hours": ordered_hours,
+        }
 
 

@@ -38,19 +38,47 @@ class Database:
         return inst
 
     def connect(self) -> sqlite3.Connection:
+        import os as _os
         conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA synchronous = NORMAL")
+            # Render / bulut konteyner dosya sistemlerinde mmap ve WAL bozulmalarını önlemek için güvenli mod
+            is_cloud = bool(_os.environ.get("RENDER") or _os.environ.get("RENDER_EXTERNAL_URL"))
+            if is_cloud:
+                conn.execute("PRAGMA journal_mode = DELETE")
+                conn.execute("PRAGMA synchronous = FULL")
+            else:
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute("PRAGMA busy_timeout = 30000")
-            conn.execute("PRAGMA cache_size = -64000")
+            conn.execute("PRAGMA cache_size = -16000")
             conn.execute("PRAGMA temp_store = MEMORY")
-            conn.execute("PRAGMA mmap_size = 268435456")
         except Exception:
             pass
         conn.execute("PRAGMA foreign_keys = ON")
         return conn
+
+    def quarantine_corrupt_db(self) -> bool:
+        """Bozulmuş SQLite dosyasını (-wal/-shm dahil) karantinaya alır, böylece temiz DB + Firebase geri yükleme çalışabilir."""
+        import time as _time
+        from pathlib import Path
+        p = Path(self.db_path)
+        ts = int(_time.time())
+        moved = False
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            target = Path(f"{p}{suffix}")
+            if target.exists():
+                try:
+                    backup = Path(f"{p}.corrupt.{ts}{suffix}")
+                    target.rename(backup)
+                    moved = True
+                except Exception:
+                    try:
+                        target.unlink()
+                        moved = True
+                    except Exception:
+                        pass
+        return moved
 
 
     @contextmanager

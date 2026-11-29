@@ -1,6 +1,7 @@
 import logging
 import os
 import socket
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -198,6 +199,30 @@ def gatekeeper_check():
             "gate_locked": True,
             "message": "🔒 Yetkisiz erişim. Lütfen güvenlik PIN kodunu giriniz."
         }), 401
+
+
+@app.errorhandler(sqlite3.DatabaseError)
+def handle_sqlite_corruption(exc):
+    """Render/disk kaynaklı 'database disk image is malformed' hatasında bozuk SQLite dosyasını otomatik temizleyip Firebase'den yeniden kurar."""
+    msg = str(exc).lower()
+    if "malformed" in msg or "not a database" in msg or "corrupt" in msg:
+        logger.error("Bozuk SQLite dosyası tespit edildi (%s) — otomatik kurtarma başlatılıyor...", exc)
+        try:
+            cloud_db.db.quarantine_corrupt_db()
+            run_migrations()
+            cloud_db._hydration_completed = False
+            threading.Thread(
+                target=lambda: cloud_db.ensure_initial_hydration(force=True),
+                daemon=True,
+            ).start()
+            return jsonify({
+                "ok": False,
+                "recovered": True,
+                "message": "⚠️ Yerel önbellek dosyası bozulmuştu; otomatik temizlendi ve verileriniz Firebase'den geri yükleniyor. Lütfen 3 saniye sonra tekrar deneyin.",
+            }), 503
+        except Exception as rec_err:
+            logger.exception("SQLite otomatik kurtarma hatası: %s", rec_err)
+    return jsonify({"ok": False, "message": f"Veritabanı hatası: {exc}"}), 500
 
 
 @app.after_request

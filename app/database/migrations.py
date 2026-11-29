@@ -255,11 +255,23 @@ def _seed_categories(conn) -> None:
         )
 
 
-def run_migrations() -> None:
+def run_migrations(_retried: bool = False) -> None:
+    import sqlite3
     schema_path = Path(__file__).parent / "schema.sql"
     schema_sql = schema_path.read_text(encoding="utf-8")
 
     db = Database()
+    try:
+        _run_migrations_inner(db, schema_sql)
+    except sqlite3.DatabaseError as exc:
+        msg = str(exc).lower()
+        if not _retried and ("malformed" in msg or "not a database" in msg or "corrupt" in msg):
+            db.quarantine_corrupt_db()
+            return run_migrations(_retried=True)
+        raise
+
+
+def _run_migrations_inner(db: Database, schema_sql: str) -> None:
     with db.get_connection() as conn:
         current = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'"

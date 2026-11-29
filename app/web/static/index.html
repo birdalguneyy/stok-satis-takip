@@ -1217,99 +1217,131 @@
     </div>
   </div>
 
-  <!-- GÜN SONU KAPANIŞ & MUTABAKAT MODALI -->
+  <!-- GÜN SONU KAPANIŞ & MUTABAKAT MODALI (TEK BUTON KONTROL -> PARA AYRIMI & ALT ÇEKMECE) -->
   <div id="day-close-modal-overlay" style="display:none; position:fixed; inset:0; background:rgba(15,23,42,0.92); backdrop-filter:blur(10px); z-index:9997; justify-content:center; align-items:center; padding:16px;">
     <div class="card" style="width:100%; max-width:650px; max-height:92vh; overflow-y:auto; border:1px solid #6366F1; box-shadow:0 18px 48px rgba(0,0,0,0.5);">
       <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:12px; border-bottom:1px solid var(--border); padding-bottom:8px;">
-        <h3 style="margin:0; font-size:1.08rem;">📊 Gün Sonu Al — Kasa Sayımı & Kapanış</h3>
+        <h3 style="margin:0; font-size:1.08rem;">📊 Gün Sonu Al — Kasa & POS Kontrolü</h3>
         <div style="display:flex; align-items:center; gap:8px;">
           <input type="date" id="dc-date-picker" onchange="onDayCloseDateChange(this.value)" title="Patron Gün Seçimi" style="display:none; padding:5px 8px; border-radius:8px; border:1px solid var(--border); background:var(--card-subtle); color:var(--text); font-size:0.78rem; font-weight:700;">
           <button type="button" style="background:none; border:none; color:var(--text-muted); font-size:1.5rem; cursor:pointer;" onclick="closeDayCloseModal()">&times;</button>
         </div>
       </div>
 
-      <!-- PATRON ÖZET BANNER (Çalışan modunda gizlenir!) -->
+      <!-- PATRON ÖZET BANNER (Çalışan ve Simülasyon modunda gizlenir!) -->
       <div id="dc-summary-banner" style="background:var(--card-subtle); border:1px solid var(--border); border-radius:12px; padding:12px; margin-bottom:10px;">
         Yükleniyor...
       </div>
 
-      <!-- PATRON TEK BAKIŞTA CİRO ŞERİDİ (Çalışan modunda gizlenir!) -->
+      <!-- PATRON TEK BAKIŞTA CİRO ŞERİDİ (Çalışan ve Simülasyon modunda gizlenir!) -->
       <div id="dc-quick-metrics-strip" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(115px, 1fr)); gap:6px; margin-bottom:12px;"></div>
 
-      <!-- GÜN SONU SAYIM GİRİŞLERİ -->
-      <div id="dc-inputs-section" style="background:var(--card-subtle); border:1px solid var(--border); border-radius:12px; padding:14px; margin-bottom:12px;">
-        <div style="font-weight:900; font-size:0.9rem; margin-bottom:10px;">1️⃣ Kasanızı Sayın ve Değerleri Girin</div>
-        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(195px, 1fr)); gap:10px; margin-bottom:12px;">
-          <div>
-            <label for="dc-counted-cash" style="display:block; font-size:0.8rem; font-weight:900; color:#10B981; margin-bottom:4px;">💵 Kasanızda Kaç TL Nakit Var? *</label>
-            <input type="number" id="dc-counted-cash" step="0.01" min="0" placeholder="Bozuklar dahil tüm nakit" oninput="onDayCloseInputsTyped()" style="width:100%; padding:11px; font-size:1.1rem; font-weight:900; border-color:#10B981;">
-            <div style="font-size:0.7rem; color:var(--text-muted); margin-top:2px;">Bozuk paralar dahil kasadaki toplam parayı yazın.</div>
+      <!-- ADIM 1: NAKİT & POS GİRİŞİ + TEK BUTON KONTROL -->
+      <div id="dc-step-1-count">
+        <div id="dc-inputs-section" style="background:var(--card-subtle); border:1px solid var(--border); border-radius:12px; padding:14px; margin-bottom:12px;">
+          <div style="font-weight:900; font-size:0.92rem; margin-bottom:10px;">💵 Kasanızdaki Toplam Nakit ve POS Tutarlarını Giriniz</div>
+          <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:10px; margin-bottom:12px;">
+            <div>
+              <label for="dc-counted-cash" style="display:block; font-size:0.82rem; font-weight:900; color:#10B981; margin-bottom:4px;">💵 Kasanızda Kaç TL Nakit Var? *</label>
+              <input type="number" id="dc-counted-cash" step="0.01" min="0" placeholder="Bozuklar dahil tüm nakit" oninput="onDayCloseInputsTyped()" style="width:100%; padding:12px; font-size:1.15rem; font-weight:900; border-color:#10B981;">
+              <div style="font-size:0.71rem; color:var(--text-muted); margin-top:3px;">Bozuk paralar dahil kasadaki tüm parayı yazınız.</div>
+            </div>
+            <div>
+              <label for="dc-pos-total" style="display:block; font-size:0.82rem; font-weight:900; color:#3B82F6; margin-bottom:4px;">💳 POS Toplamı Kaç TL? *</label>
+              <input type="number" id="dc-pos-total" step="0.01" min="0" placeholder="POS gün sonu toplamı" oninput="onDayCloseInputsTyped()" style="width:100%; padding:12px; font-size:1.15rem; font-weight:900; border-color:#3B82F6;">
+              <div style="font-size:0.71rem; color:var(--text-muted); margin-top:3px;">POS cihazından alınan gün sonu toplamını yazınız.</div>
+            </div>
+            <div id="dc-opening-cash-wrap" style="display:none;">
+              <label for="dc-opening-cash" style="display:block; font-size:0.78rem; font-weight:700; margin-bottom:4px;">🌅 Sabah Kasa (₺)</label>
+              <input type="number" id="dc-opening-cash" step="0.01" min="0" placeholder="Örn: 270" oninput="onDayCloseInputsTyped()" style="width:100%; padding:12px; font-size:1rem; font-weight:700;">
+            </div>
           </div>
-          <div>
-            <label for="dc-pos-total" style="display:block; font-size:0.8rem; font-weight:900; color:#3B82F6; margin-bottom:4px;">💳 POS Gün Sonu Toplamı Kaç TL? *</label>
-            <input type="number" id="dc-pos-total" step="0.01" min="0" placeholder="POS Z raporu toplamı" oninput="onDayCloseInputsTyped()" style="width:100%; padding:11px; font-size:1.1rem; font-weight:900; border-color:#3B82F6;">
-            <div style="font-size:0.7rem; color:var(--text-muted); margin-top:2px;">POS cihazından alınan gün sonu toplamını yazın.</div>
-          </div>
-          <div id="dc-opening-cash-wrap">
-            <label for="dc-opening-cash" style="display:block; font-size:0.78rem; font-weight:700; margin-bottom:4px;">🌅 Sabah Kasa (₺)</label>
-            <input type="number" id="dc-opening-cash" step="0.01" min="0" placeholder="Örn: 250" oninput="onDayCloseInputsTyped()" style="width:100%; padding:11px; font-size:1rem; font-weight:700;">
+
+          <!-- GÜNÜN GİDERLERİ (DÜZENLENEBİLİR & SİLİNEBİLİR) -->
+          <div style="border-top:1px dashed var(--border); padding-top:10px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+              <span style="font-weight:800; font-size:0.82rem;">🧾 Bugünkü Giderler</span>
+              <button type="button" class="btn btn-secondary" style="width:auto; padding:5px 10px; font-size:0.76rem; font-weight:800; border-color:#F59E0B; color:#D97706;" onclick="openQuickPosExpenseModal()">➕ Gider Ekle / Düzenle</button>
+            </div>
+            <div id="dc-expenses-list" style="font-size:0.78rem; color:var(--text-muted);"></div>
           </div>
         </div>
 
-        <button type="button" class="btn" style="width:100%; padding:11px; font-size:0.9rem; font-weight:900; background:linear-gradient(135deg, #0EA5E9, #0284C7); color:#fff; margin-bottom:12px;" onclick="runBlindDayCloseCheck()">
-          🔍 Değerleri Kontrol Et (Açık / Fazlalık Kontrolü)
-        </button>
+        <!-- CANLI OTO-KONTROL SONUÇ KARTI (Açık / Fazlalık uyarısı burada çıkar) -->
+        <div id="dc-autocheck-verdict" style="margin-bottom:12px;"></div>
 
-        <!-- ÜST ÇEKMECE BOZUK PARA & ALT ÇEKMECE YÖNLENDİRMESİ -->
-        <div style="background:rgba(16,185,129,0.08); border:1.5px solid rgba(16,185,129,0.4); border-radius:12px; padding:12px; margin-bottom:12px;">
-          <label for="dc-upper-drawer-cash" style="display:block; font-size:0.82rem; font-weight:900; color:#059669; margin-bottom:4px;">🪙 Üst Çekmecede Yarına Bırakılan Bozuk Para Tutarı (₺) *</label>
-          <input type="number" id="dc-upper-drawer-cash" step="0.01" min="0" placeholder="Örn: 270" oninput="updateDrawerSplitInstruction()" style="width:100%; padding:10px; font-size:1.05rem; font-weight:900;">
-          <div id="dc-drawer-split-instruction" style="margin-top:8px; font-size:0.82rem; font-weight:800; color:var(--text); line-height:1.5;">
-            ℹ️ Bozuk paraları ayırıp tutarını yazınız; kalan bütün kağıt paraları alt çekmeceye koyunuz.
+        <!-- FARK VARSA İSTEĞE BAĞLI AÇIKLAMA NOTU -->
+        <div id="dc-insist-note-wrap" style="display:none; margin-bottom:12px;">
+          <label for="dc-closing-note" id="dc-closing-note-label" style="display:block; font-size:0.8rem; font-weight:700; margin-bottom:4px;">Açıklama Notu (İsteğe Bağlı)</label>
+          <textarea id="dc-closing-note" rows="2" placeholder="Varsa fark nedeni veya notunuz..." style="width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:var(--card-subtle); color:var(--text); font-size:0.84rem;"></textarea>
+        </div>
+
+        <!-- PATRON DETAY TABLOLARI (Çalışan ve Simülasyon modunda gizlenir!) -->
+        <div id="dc-patron-only-details">
+          <div style="background:var(--card-subtle); border:1px solid var(--border); border-radius:12px; padding:12px; margin-bottom:12px;">
+            <div style="font-weight:700; font-size:0.86rem; margin-bottom:8px;">2️⃣ Otomatik Karşılaştırma (Olması Gereken | Yazılan | Açık / Fazla)</div>
+            <div id="dc-comparison-table"></div>
+          </div>
+          <div style="background:var(--card-subtle); border:1px solid var(--border); border-radius:12px; padding:12px; margin-bottom:12px;">
+            <div style="font-weight:700; font-size:0.86rem; margin-bottom:6px;">3️⃣ Gün İçi Kasa Dökümü</div>
+            <div id="dc-breakdown-list" style="font-size:0.8rem;"></div>
+          </div>
+          <div style="background:var(--card-subtle); border:1px solid var(--border); border-radius:12px; padding:12px; margin-bottom:12px;">
+            <div style="font-weight:700; font-size:0.86rem; margin-bottom:6px;">🕒 Sabah / Akşam Kasa Değişiklik Geçmişi</div>
+            <div id="dc-value-history-list" style="font-size:0.76rem; color:var(--text-muted); max-height:160px; overflow-y:auto;"></div>
           </div>
         </div>
 
-        <!-- GÜNÜN GİDERLERİ (DÜZENLENEBİLİR & SİLİNEBİLİR) -->
-        <div style="border-top:1px dashed var(--border); padding-top:10px;">
-          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-            <span style="font-weight:800; font-size:0.82rem;">🧾 Bugünkü Giderler</span>
-            <button type="button" class="btn btn-secondary" style="width:auto; padding:5px 10px; font-size:0.76rem; font-weight:800; border-color:#F59E0B; color:#D97706;" onclick="openQuickPosExpenseModal()">➕ Gider Ekle / Düzenle</button>
-          </div>
-          <div id="dc-expenses-list" style="font-size:0.78rem; color:var(--text-muted);"></div>
+        <!-- TEK BUTONLU ONAY & KONTROL -->
+        <div id="dc-close-footer" style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button type="button" class="btn btn-secondary" style="flex:0.6; min-width:85px;" onclick="closeDayCloseModal()">Vazgeç</button>
+          <button type="button" id="btn-dc-single-check" class="btn" style="flex:1.8; min-width:200px; padding:14px; font-size:1rem; font-weight:900; background:linear-gradient(135deg, #059669, #10B981); color:#fff; box-shadow:0 6px 18px rgba(16,185,129,0.3);" onclick="handleSingleDayCloseCheck()">
+            ✅ ONAYLA VE KONTROL ET
+          </button>
         </div>
       </div>
 
-      <!-- CANLI OTO-KONTROL SONUÇ KARTI -->
-      <div id="dc-autocheck-verdict" style="margin-bottom:12px;"></div>
+      <!-- ADIM 2: BÜTÜN PARA & BOZUK PARA AYRIMI + BÜYÜK PUNTOLU ALT ÇEKMECE TALİMATI -->
+      <div id="dc-step-2-drawer-split" style="display:none;">
+        <div id="dc-step2-status-banner" style="padding:12px 14px; border-radius:12px; margin-bottom:14px; font-weight:800; font-size:0.88rem;"></div>
 
-      <!-- PATRON DETAY TABLOLARI (Çalışan modunda gizlenir!) -->
-      <div id="dc-patron-only-details">
-        <div style="background:var(--card-subtle); border:1px solid var(--border); border-radius:12px; padding:12px; margin-bottom:12px;">
-          <div style="font-weight:700; font-size:0.86rem; margin-bottom:8px;">2️⃣ Otomatik Karşılaştırma (Olması Gereken | Yazılan | Açık / Fazla)</div>
-          <div id="dc-comparison-table"></div>
+        <div style="background:var(--card-subtle); border:2px solid #6366F1; border-radius:14px; padding:16px; margin-bottom:14px;">
+          <div style="font-size:1.1rem; font-weight:900; color:var(--text); margin-bottom:4px;">
+            🪙 Lütfen Bütün Parayı ve Bozuk Parayı Ayırınız
+          </div>
+          <div style="font-size:0.82rem; color:var(--text-muted); margin-bottom:14px;">
+            Sayılan toplam nakit paranızı <b>bütün para (kağıt para)</b> ve <b>bozuk para</b> olarak ayırıp her ikisinin tutarını aşağıya yazınız:
+          </div>
+
+          <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:12px;">
+            <div>
+              <label for="dc-lower-drawer-cash" style="display:block; font-size:0.86rem; font-weight:900; color:#4F46E5; margin-bottom:5px;">💵 Bütün Para Tutarı (₺) *</label>
+              <input type="number" id="dc-lower-drawer-cash" step="0.01" min="0" placeholder="Alt çekmeceye gidecek kağıt para" oninput="onDrawerSplitTyped('lower')" style="width:100%; padding:13px; font-size:1.2rem; font-weight:900; border:2px solid #4F46E5;">
+            </div>
+            <div>
+              <label for="dc-upper-drawer-cash" style="display:block; font-size:0.86rem; font-weight:900; color:#059669; margin-bottom:5px;">🪙 Bozuk Para Tutarı (₺) *</label>
+              <input type="number" id="dc-upper-drawer-cash" step="0.01" min="0" placeholder="Üst çekmecede kalacak bozuk para" oninput="onDrawerSplitTyped('upper')" style="width:100%; padding:13px; font-size:1.2rem; font-weight:900; border:2px solid #059669;">
+            </div>
+          </div>
+
+          <div id="dc-step2-sum-helper" style="margin-top:10px; font-size:0.82rem; font-weight:800; color:var(--text-muted);"></div>
         </div>
 
-        <div style="background:var(--card-subtle); border:1px solid var(--border); border-radius:12px; padding:12px; margin-bottom:12px;">
-          <div style="font-weight:700; font-size:0.86rem; margin-bottom:6px;">3️⃣ Gün İçi Kasa Dökümü</div>
-          <div id="dc-breakdown-list" style="font-size:0.8rem;"></div>
+        <!-- BÜYÜK PUNTOLU FİZİKSEL ÇEKMECE UYARISI -->
+        <div style="margin:14px 0 16px; padding:20px 16px; border-radius:16px; background:linear-gradient(135deg, rgba(245,158,11,0.22), rgba(217,119,6,0.12)); border:3px solid #F59E0B; text-align:center; box-shadow:0 8px 24px rgba(245,158,11,0.2);">
+          <div style="font-size:1.52rem; font-weight:900; color:#D97706; line-height:1.3; letter-spacing:0.4px; text-transform:uppercase;">
+            ⬇️ BÜTÜN PARAYI LÜTFEN ALT ÇEKMECEYE KOYUNUZ!
+          </div>
+          <div id="dc-step2-drawer-amounts" style="margin-top:10px; font-size:0.98rem; font-weight:800; color:var(--text); line-height:1.45;">
+            Bozuk paraları ise yarın sabah için <b>ÜST ÇEKMECEDE</b> bırakınız.
+          </div>
         </div>
 
-        <div style="background:var(--card-subtle); border:1px solid var(--border); border-radius:12px; padding:12px; margin-bottom:12px;">
-          <div style="font-weight:700; font-size:0.86rem; margin-bottom:6px;">🕒 Sabah / Akşam Kasa Değişiklik Geçmişi</div>
-          <div id="dc-value-history-list" style="font-size:0.76rem; color:var(--text-muted); max-height:160px; overflow-y:auto;"></div>
-        </div>
-      </div>
-
-      <!-- KAPANIŞ AÇIKLAMA NOTU & AKSİYONLAR -->
-      <div id="dc-close-footer">
-        <div style="margin-bottom:10px;">
-          <label for="dc-closing-note" id="dc-closing-note-label" style="display:block; font-size:0.8rem; font-weight:700; margin-bottom:4px;">Açıklama / Değişiklik Notu (Fark varsa zorunludur)</label>
-          <textarea id="dc-closing-note" rows="2" placeholder="Fark nedeni veya tutar değişiklik açıklaması..." style="width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:var(--card-subtle); color:var(--text); font-size:0.84rem;"></textarea>
-        </div>
-        <div style="display:flex; gap:8px; flex-wrap:wrap;">
-          <button type="button" class="btn btn-secondary" style="flex:0.8; min-width:85px;" onclick="closeDayCloseModal()">Kapat</button>
-          <button type="button" id="btn-save-cash-values" class="btn" style="flex:1.2; min-width:140px; background:#0EA5E9; color:#fff; font-weight:700;" onclick="saveCashDayValuesOnly()">💾 Değerleri Kaydet</button>
-          <button type="button" id="btn-confirm-day-close" class="btn" style="flex:1.4; min-width:155px; background:linear-gradient(135deg, #4F46E5, #6366F1); color:#fff; font-weight:800;" onclick="submitCloseCashDay()">🔒 Gün Sonu Al & Kapat</button>
+        <div style="display:flex; gap:10px; flex-wrap:wrap;">
+          <button type="button" class="btn btn-secondary" style="flex:0.65; min-width:95px;" onclick="backToDayCloseStep1()">← Geri Dön</button>
+          <button type="button" id="btn-dc-finalize-split" class="btn" style="flex:1.8; min-width:210px; padding:15px; font-size:1.05rem; font-weight:900; background:linear-gradient(135deg, #4F46E5, #6366F1); color:#fff; box-shadow:0 6px 18px rgba(79,70,229,0.35);" onclick="submitFinalDrawerSplitAndClose()">
+            🔒 TAMAMLA VE GÜNÜ KAPAT
+          </button>
         </div>
       </div>
     </div>
@@ -2101,7 +2133,7 @@
     </h1>
     <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; justify-content:flex-end;">
       <div id="role-status-badge" class="status-badge" style="font-weight:800; background:rgba(99,102,241,0.16); color:#818CF8; border-color:rgba(99,102,241,0.35);">👑 Patron</div>
-      <div id="simulation-header-badge" class="status-badge admin-only" style="font-weight:800; background:linear-gradient(135deg, #EC4899, #8B5CF6); color:#fff; border:none; cursor:pointer;" onclick="switchTab('simulation', document.getElementById('nav-btn-simulation'))" title="Canlı verileri ve Firebase'i etkilemeden tüm kasa/satış akışını test et">🧪 Simülasyon</div>
+      <div id="simulation-header-badge" class="status-badge admin-only" style="font-weight:800; background:linear-gradient(135deg, #EC4899, #8B5CF6); color:#fff; border:none; cursor:pointer;" onclick="enterSimulationMode()" title="Çalışanın gördüğü satış ekranının birebir aynısında, gerçek verilere dokunmadan tüm akışı test et">🧪 Simülasyon</div>
       <div id="discrepancy-alert-badge" class="status-badge admin-only" style="display:none; font-weight:800; background:rgba(239,68,68,0.18); color:#EF4444; border-color:rgba(239,68,68,0.45); cursor:pointer;" onclick="openPatronDiscrepancyPanel()" title="Gün sonu fark uyarılarını gör">🚨 Fark Uyarısı</div>
       <div id="credit-header-badge" class="status-badge" style="font-weight:700; background:rgba(245,158,11,0.18); color:#D97706; border-color:rgba(245,158,11,0.35); cursor:pointer;" onclick="openCreditModal()">📒 Veresiye</div>
       <div id="nav-lock-badge" class="status-badge" style="display:none; font-weight:700; cursor:pointer;" onclick="toggleNavLock()"></div>
@@ -2125,6 +2157,39 @@
   <main class="pos-wide" id="main-container">
     <!-- TAB 1: MOBILE POS SALES SCANNER (DEFAULT STARTUP TAB) -->
     <div id="tab-pos" class="tab-content active">
+      <!-- SİMÜLASYON KONTROL & CANLI PATRON BİLDİRİM ŞERİDİ (Sadece Simülasyon Modunda Görünür — Ekranın Geri Kalanı Çalışan POS Ekranıyla %100 Birebir Aynıdır!) -->
+      <div id="sim-floating-control-bar" class="card" style="display:none; margin-bottom:12px; padding:12px 14px; border:2px solid #EC4899; background:linear-gradient(135deg, rgba(236,72,153,0.12), rgba(139,92,246,0.12));">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+          <div>
+            <div style="font-size:0.95rem; font-weight:900; color:#EC4899; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+              <span>🧪 SİMÜLASYON MODU — Çalışan Satış Ekranı (Birebir Aynı)</span>
+              <span id="sim-day-pill" style="font-size:0.75rem; padding:2px 8px; border-radius:999px; background:#8B5CF6; color:#fff;">Gün #1</span>
+            </div>
+            <div id="sim-carryover-info-line" style="font-size:0.78rem; color:var(--text-muted); margin-top:3px;">
+              🛡️ Gerçek SQLite ve Firebase verilerinize <b>kesinlikle dokunulmaz</b>. Değerleri kendiniz girip test edebilirsiniz.
+            </div>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button type="button" class="btn" style="width:auto; padding:7px 11px; font-size:0.76rem; font-weight:800; background:#8B5CF6; color:#fff;" onclick="toggleSimPatronDrawer()">
+              📱 Patron Bildirimleri & Kayıtlar (<span id="sim-push-count-badge">0</span>)
+            </button>
+            <button type="button" class="btn" style="width:auto; padding:7px 11px; font-size:0.76rem; font-weight:800; background:#10B981; color:#fff;" onclick="simNextMorningDay()" title="Kapanışta bıraktığınız bozuk parayla ertesi sabah açılışını test edin">
+              ⏭️ Ertesi Sabaha Geç
+            </button>
+            <button type="button" class="btn btn-secondary" style="width:auto; padding:7px 11px; font-size:0.76rem; font-weight:800;" onclick="resetSimulationSandbox()">
+              🔄 Sıfırla
+            </button>
+            <button type="button" class="btn" style="width:auto; padding:7px 12px; font-size:0.76rem; font-weight:900; background:#EF4444; color:#fff;" onclick="exitSimulationMode()">
+              🚪 Simülasyondan Çık
+            </button>
+          </div>
+        </div>
+        <!-- EN SON PATRONA GİDEN CANLI BİLDİRİM & İŞLEM BANDI -->
+        <div id="sim-latest-push-banner" style="display:none; margin-top:10px; padding:10px 12px; border-radius:10px; background:var(--card); border:1.5px solid #8B5CF6; font-size:0.82rem; line-height:1.45;"></div>
+        <!-- TÜM BİLDİRİMLER & SİLİNEN/DÜZENLENEN KAYITLAR ÇEKMECESİ -->
+        <div id="sim-patron-live-drawer" style="display:none; margin-top:10px; padding:12px; border-radius:10px; background:var(--card); border:1px dashed var(--border); max-height:260px; overflow-y:auto; font-size:0.8rem;"></div>
+      </div>
+
       <!-- CANLI KASA DURUMU & ERGONOMİK BÜYÜK HIZLI İŞLEM BUTONLARI -->
       <div id="pos-cash-status-bar" class="card" style="margin-bottom:10px; padding:11px 14px; border:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
         <div id="pos-cash-status-text" style="font-size:0.85rem; color:var(--text-muted);">⏳ Kasa durumu kontrol ediliyor...</div>
@@ -2887,29 +2952,7 @@
       </div>
     </div>
 
-    <!-- TAB 6: 100% YALITILMIŞ SİMÜLASYON & ÇALIŞAN AKIŞ TEST LABORATUVARI (PATRON ÖZEL) -->
-    <div id="tab-simulation" class="tab-content">
-      <div class="card" style="border:2px solid #8B5CF6; margin-bottom:14px;">
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
-          <div>
-            <h2 style="margin:0; font-size:1.18rem; color:#8B5CF6;">🧪 Kasa & Satış Simülasyon Laboratuvarı (%100 Yalıtılmış)</h2>
-            <div style="font-size:0.8rem; color:var(--text-muted); margin-top:3px;">
-              🛡️ Buradaki işlemler <b>tamamen geçici bellektedir</b>; gerçek SQLite veritabanınızı ve <b>Firebase bulut verilerinizi kesinlikle değiştirmez!</b>
-            </div>
-          </div>
-          <div style="display:flex; gap:8px; flex-wrap:wrap;">
-            <button type="button" id="sim-toggle-view-btn" class="btn" style="width:auto; padding:8px 14px; font-size:0.82rem; font-weight:800; background:#2563EB; color:#fff;" onclick="toggleSimViewRole()">👤 Görünüm: Çalışan (Ciro Gizli)</button>
-            <button type="button" class="btn btn-secondary" style="width:auto; padding:8px 14px; font-size:0.82rem; font-weight:800;" onclick="resetSimulationSandbox()">🔄 Simülasyonu Sıfırla</button>
-          </div>
-        </div>
-      </div>
-
-      <!-- SİMÜLE EDİLEN PATRON BİLDİRİMLERİ KUTUSU -->
-      <div id="sim-patron-push-feed" class="card" style="margin-bottom:14px; border:1px dashed #EC4899; background:var(--card-subtle);"></div>
-
-      <!-- ADIM ADIM SİMÜLASYON PANELİ -->
-      <div id="sim-workspace-container"></div>
-    </div>
+    <!-- Simülasyon artık doğrudan çalışan satış ekranı (#tab-pos) üzerinde birebir çalışır -->
 
   </main>
 
@@ -2935,7 +2978,7 @@
       <span>Web Siparişleri</span>
       <span id="nav-web-orders-pending-pill" style="display:none; background:#ef4444; color:#fff; font-size:0.65rem; padding:1px 5px; border-radius:999px; position:absolute; top:2px; right:6px; font-weight:800;">0</span>
     </button>
-    <button class="nav-item admin-only" id="nav-btn-simulation" onclick="switchTab('simulation', this)">
+    <button class="nav-item admin-only" id="nav-btn-simulation" onclick="enterSimulationMode()">
       <span class="icon">🧪</span>
       <span>Simülasyon</span>
     </button>
@@ -2970,6 +3013,9 @@
     let lastScanTime = 0;
 
     async function fetchWithAuth(url, options = {}) {
+      if (window._simModeActive && String(url).startsWith('/api/')) {
+        return await handleSimulatedApiFetch(url, options);
+      }
       const token = localStorage.getItem('stok_auth_token') || sessionStorage.getItem('stok_auth_token');
       const gateToken = sessionStorage.getItem('stok_gate_token');
       options.headers = options.headers || {};
@@ -3034,6 +3080,7 @@
     document.addEventListener('touchstart', initAudio, { once: true });
 
     function isEmployeeBlindMode() {
+      if (window._simModeActive) return true;
       return (sessionStorage.getItem('user_role') !== 'admin') || (window.currentUserRole === 'calisan');
     }
 
@@ -5134,15 +5181,17 @@
     async function loadRecentPOSSales(providedSales = null) {
       if (Array.isArray(providedSales)) {
         _recentPOSSalesCache = providedSales.slice(0, 5);
-        try {
-          localStorage.setItem(RECENT_SALES_CACHE_KEY, JSON.stringify(_recentPOSSalesCache));
-        } catch (e) {}
+        if (!window._simModeActive) {
+          try {
+            localStorage.setItem(RECENT_SALES_CACHE_KEY, JSON.stringify(_recentPOSSalesCache));
+          } catch (e) {}
+        }
         renderRecentPOSSalesList();
         return;
       }
 
-      // Önce yerel önbellekten hızlıca göster
-      if (!_recentPOSSalesCache || _recentPOSSalesCache.length === 0) {
+      // Önce yerel önbellekten hızlıca göster (Simülasyonda gerçek önbellek okunmaz)
+      if (!window._simModeActive && (!_recentPOSSalesCache || _recentPOSSalesCache.length === 0)) {
         try {
           const cached = localStorage.getItem(RECENT_SALES_CACHE_KEY);
           if (cached) {
@@ -5159,9 +5208,11 @@
           const json = await res.json();
           if (json.ok && Array.isArray(json.sales)) {
             _recentPOSSalesCache = json.sales.slice(0, 5);
-            try {
-              localStorage.setItem(RECENT_SALES_CACHE_KEY, JSON.stringify(_recentPOSSalesCache));
-            } catch (e) {}
+            if (!window._simModeActive) {
+              try {
+                localStorage.setItem(RECENT_SALES_CACHE_KEY, JSON.stringify(_recentPOSSalesCache));
+              } catch (e) {}
+            }
             updatePOSConnectionPill('online', json.has_firebase ? '🟢 Sunucu & Bulut Aktif' : '🟢 Sunucu Aktif');
           }
         }
@@ -9437,11 +9488,19 @@
     }
 
     // ════════════════════════════════════════════════════════════════════
-    // 🔒 GÜN SONU KAPANIŞ, KÖR SAYIM KONTROLÜ & ÜST/ALT ÇEKMECE YÖNLENDİRMESİ
+    // 🔒 GÜN SONU KAPANIŞ: TEK BUTONLU OTO-KONTROL -> PARA AYRIMI & ALT ÇEKMECE
     // ════════════════════════════════════════════════════════════════════
     let _dcPendingExpenses = [];
     let _dcLastReconciliation = null;
     let _dcSelectedDate = null;
+    let _dcMismatchWarnedSig = null;
+
+    function resetSingleCheckButtonUI() {
+      const btn = document.getElementById('btn-dc-single-check');
+      if (!btn) return;
+      btn.innerHTML = '✅ ONAYLA VE KONTROL ET';
+      btn.style.background = 'linear-gradient(135deg, #059669, #10B981)';
+    }
 
     function openDayCloseModal(focusExpense = false, customDate = null) {
       if (focusExpense) {
@@ -9449,8 +9508,17 @@
         return;
       }
       _dcPendingExpenses = [];
+      _dcMismatchWarnedSig = null;
+
       const m = document.getElementById('day-close-modal-overlay');
       if (m) m.style.display = 'flex';
+
+      const step1 = document.getElementById('dc-step-1-count');
+      const step2 = document.getElementById('dc-step-2-drawer-split');
+      if (step1) step1.style.display = 'block';
+      if (step2) step2.style.display = 'none';
+      resetSingleCheckButtonUI();
+
       const s = window._todayCashSummary;
       const blind = isEmployeeBlindMode();
       const todayDate = s?.business_date || new Date().toISOString().slice(0, 10);
@@ -9465,16 +9533,24 @@
       const openWrap = document.getElementById('dc-opening-cash-wrap');
       if (openWrap) openWrap.style.display = (!blind) ? 'block' : 'none';
 
+      const noteWrap = document.getElementById('dc-insist-note-wrap');
+      if (noteWrap) noteWrap.style.display = (!blind) ? 'block' : 'none';
+
       const noteEl = document.getElementById('dc-closing-note');
       if (noteEl) noteEl.value = '';
+      const verdictBox = document.getElementById('dc-autocheck-verdict');
+      if (verdictBox) verdictBox.innerHTML = '';
+
       const openEl = document.getElementById('dc-opening-cash');
       const cashEl = document.getElementById('dc-counted-cash');
       const posEl = document.getElementById('dc-pos-total');
+      const lowerEl = document.getElementById('dc-lower-drawer-cash');
       const upperEl = document.getElementById('dc-upper-drawer-cash');
+      if (lowerEl) lowerEl.value = (s?.day?.lower_drawer_cash != null) ? Number(s.day.lower_drawer_cash) : '';
       if (upperEl) upperEl.value = (s?.day?.upper_drawer_cash != null) ? Number(s.day.upper_drawer_cash) : '';
 
-      if (_dcSelectedDate === todayDate && s) {
-        if (openEl) openEl.value = (!blind && s.opening_amount != null) ? Number(s.opening_amount) : '';
+      if (_dcSelectedDate === todayDate && s && !blind) {
+        if (openEl) openEl.value = (s.opening_amount != null) ? Number(s.opening_amount) : '';
         if (cashEl) cashEl.value = (s.day && s.day.counted_cash != null) ? Number(s.day.counted_cash) : '';
         if (posEl) posEl.value = (s.day && s.day.entered_pos_total != null) ? Number(s.day.entered_pos_total) : '';
       } else {
@@ -9482,47 +9558,26 @@
         if (cashEl) cashEl.value = '';
         if (posEl) posEl.value = '';
       }
-      updateDrawerSplitInstruction();
+
       refreshDayClosePreview(true);
       setTimeout(() => { document.getElementById('dc-counted-cash')?.focus(); }, 150);
     }
 
     function onDayCloseInputsTyped() {
-      updateDrawerSplitInstruction();
+      _dcMismatchWarnedSig = null;
+      resetSingleCheckButtonUI();
+      const verdictBox = document.getElementById('dc-autocheck-verdict');
+      if (verdictBox && isEmployeeBlindMode()) verdictBox.innerHTML = '';
       if (!isEmployeeBlindMode()) {
         refreshDayClosePreview(false);
       }
     }
 
-    function updateDrawerSplitInstruction() {
-      const box = document.getElementById('dc-drawer-split-instruction');
-      if (!box) return;
-      const cashVal = parseFloat(document.getElementById('dc-counted-cash')?.value || '');
-      const upperVal = parseFloat(document.getElementById('dc-upper-drawer-cash')?.value || '');
-      if (isNaN(cashVal) || cashVal < 0) {
-        box.innerHTML = 'ℹ️ Önce kasadaki toplam nakit parayı yazınız, ardından ayırdığınız bozuk para tutarını giriniz.';
-        return;
-      }
-      if (isNaN(upperVal) || upperVal < 0) {
-        box.innerHTML = `ℹ️ Kasadaki toplam <b>${cashVal.toFixed(2)} ₺</b> içinden üst çekmecede bırakacağınız bozuk para tutarını yukarıya yazınız.`;
-        return;
-      }
-      if (upperVal > cashVal + 0.01) {
-        box.innerHTML = `<span style="color:var(--danger);">⚠️ Bozuk para tutarı (${upperVal.toFixed(2)} ₺) toplam nakitten (${cashVal.toFixed(2)} ₺) büyük olamaz!</span>`;
-        return;
-      }
-      const lowerVal = Math.max(0, Number((cashVal - upperVal).toFixed(2)));
-      box.innerHTML = `
-        📦 <b>Çekmece Yönlendirmesi:</b> Lütfen bütün kağıt paraları (<b style="color:#4F46E5;">${lowerVal.toFixed(2)} ₺</b>) <b>ALT ÇEKMECEYE</b> koyunuz;
-        ayırdığınız <b style="color:#059669;">${upperVal.toFixed(2)} ₺</b> bozuk parayı yarın sabah için <b>ÜST ÇEKMECEDE</b> bırakınız.
-      `;
-    }
-
-    async function runBlindDayCloseCheck() {
+    async function handleSingleDayCloseCheck() {
       const cashRaw = document.getElementById('dc-counted-cash')?.value;
       const posRaw = document.getElementById('dc-pos-total')?.value;
       if (cashRaw === '' || cashRaw === undefined) {
-        showToast("⚠️ Lütfen kasanızdaki toplam nakit tutarını giriniz!");
+        showToast("⚠️ Lütfen kasanızda kaç TL nakit olduğunu giriniz!");
         document.getElementById('dc-counted-cash')?.focus();
         return;
       }
@@ -9531,38 +9586,249 @@
         document.getElementById('dc-pos-total')?.focus();
         return;
       }
+
+      const cCash = parseFloat(cashRaw);
+      const ePos = parseFloat(posRaw);
+      if (isNaN(cCash) || cCash < 0 || isNaN(ePos) || ePos < 0) {
+        showToast("⚠️ Girilen tutarlar negatif veya geçersiz olamaz!");
+        return;
+      }
+
+      const sig = `${cCash.toFixed(2)}_${ePos.toFixed(2)}`;
+      const isInsisting = (_dcMismatchWarnedSig === sig);
+
       try {
         const res = await fetchWithAuth('/api/cash-day/check-blind', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             business_date: _dcSelectedDate || undefined,
-            counted_cash: parseFloat(cashRaw),
-            entered_pos_total: parseFloat(posRaw)
+            counted_cash: cCash,
+            entered_pos_total: ePos,
+            insist: isInsisting
           })
         });
         const json = await res.json();
+        if (!json.ok) {
+          showToast("⚠️ " + (json.message || "Kontrol yapılamadı."));
+          return;
+        }
+
+        const hasDiff = !!json.has_difference;
         const verdictBox = document.getElementById('dc-autocheck-verdict');
-        if (json.ok && verdictBox) {
-          const isDiff = !!json.has_difference;
-          verdictBox.innerHTML = `
-            <div style="padding:13px 15px; border-radius:12px; background:${isDiff ? 'rgba(239,68,68,0.16)' : 'rgba(16,185,129,0.16)'}; border:2px solid ${isDiff ? '#EF4444' : '#10B981'}; color:${isDiff ? '#EF4444' : '#059669'}; font-weight:900; font-size:0.88rem; line-height:1.5;">
-              ${json.employee_message}
-            </div>
-          `;
-          const noteLbl = document.getElementById('dc-closing-note-label');
-          if (noteLbl) {
-            noteLbl.innerHTML = isDiff
-              ? `<span style="color:var(--danger);">⚠️ Fark tespit edildi — Kapanış Açıklama Notu ZORUNLU *</span>`
-              : `Açıklama Notu (Opsiyonel)`;
+
+        // 1) Hiç açık/fazlalık yoksa doğrudan 2. adıma (Bütün Para & Bozuk Para Ayrımı) geç!
+        if (!hasDiff) {
+          showToast("✅ Tutarlar doğrulandı! Lütfen bütün parayı ve bozuk parayı ayırınız.", 3500);
+          showDayCloseStep2(false, cCash, ePos);
+          return;
+        }
+
+        // 2) Fark varsa ve İLK kez basıldıysa: Çalışanı uyar, tekrar sayıp kontrol etmesini iste!
+        if (!isInsisting) {
+          _dcMismatchWarnedSig = sig;
+          if (verdictBox) {
+            verdictBox.innerHTML = `
+              <div style="padding:14px 16px; border-radius:12px; background:rgba(239,68,68,0.16); border:2px solid #EF4444; color:#EF4444; font-weight:900; font-size:0.9rem; line-height:1.5;">
+                ${json.employee_message}
+                <div style="margin-top:6px; font-size:0.8rem; font-weight:700; color:var(--text);">
+                  🔎 Lütfen kasadaki paranızı ve POS toplamınızı tekrar sayıp kontrol ediniz. Tekrar kontrol ettiğiniz halde tutarlar yine aynıysa aşağıdaki butona tekrar basarak <b>Patrona bildirilerek onaylanmasını</b> sağlayabilirsiniz.
+                </div>
+              </div>
+            `;
+          }
+          const noteWrap = document.getElementById('dc-insist-note-wrap');
+          if (noteWrap) noteWrap.style.display = 'block';
+          const btn = document.getElementById('btn-dc-single-check');
+          if (btn) {
+            btn.innerHTML = '📲 Yine Aynı Tutar — Patrona Bildirilerek Yolla';
+            btn.style.background = 'linear-gradient(135deg, #D97706, #F59E0B)';
           }
           showToast(json.employee_message, 4200);
+          if (!isEmployeeBlindMode()) await refreshDayClosePreview(false);
+          return;
         }
-        if (!isEmployeeBlindMode()) {
-          await refreshDayClosePreview(false);
-        }
+
+        // 3) Çalışan ısrarla aynı tutarları onayladı -> "Patrona bildirilerek yollanıyor" deyip 2. adıma geç!
+        showToast("📲 Patrona bildirilerek yollanıyor... Lütfen bozuk para ve bütün parayı ayırınız!", 4200);
+        showDayCloseStep2(true, cCash, ePos);
       } catch (e) {
-        showToast("⚠️ Kontrol yapılamadı.");
+        showToast("⚠️ Gün sonu kontrolü sırasında bağlantı hatası oluştu.");
+      }
+    }
+
+    function showDayCloseStep2(insistedWithDiff, countedCash, enteredPos) {
+      const step1 = document.getElementById('dc-step-1-count');
+      const step2 = document.getElementById('dc-step-2-drawer-split');
+      const statusBanner = document.getElementById('dc-step2-status-banner');
+      if (step1) step1.style.display = 'none';
+      if (step2) step2.style.display = 'block';
+
+      if (statusBanner) {
+        if (insistedWithDiff) {
+          statusBanner.style.background = 'rgba(245,158,11,0.18)';
+          statusBanner.style.border = '2px solid #F59E0B';
+          statusBanner.style.color = '#D97706';
+          statusBanner.innerHTML = `📲 <b>Durum Patrona Bildirilerek Yollanıyor!</b><br><span style="font-size:0.8rem; color:var(--text);">Sayılan Toplam Nakit: <b>${countedCash.toFixed(2)} ₺</b> · POS: <b>${enteredPos.toFixed(2)} ₺</b> — Lütfen şimdi kasadaki bütün parayı ve bozuk parayı ayırınız.</span>`;
+        } else {
+          statusBanner.style.background = 'rgba(16,185,129,0.16)';
+          statusBanner.style.border = '2px solid #10B981';
+          statusBanner.style.color = '#059669';
+          statusBanner.innerHTML = `✅ <b>Nakit ve POS Tutarları Doğrulandı!</b><br><span style="font-size:0.8rem; color:var(--text);">Sayılan Toplam Nakit: <b>${countedCash.toFixed(2)} ₺</b> · POS: <b>${enteredPos.toFixed(2)} ₺</b> — Lütfen şimdi bütün parayı ve bozuk parayı ayırınız.</span>`;
+        }
+      }
+
+      const lowerEl = document.getElementById('dc-lower-drawer-cash');
+      const upperEl = document.getElementById('dc-upper-drawer-cash');
+      if (lowerEl) lowerEl.value = '';
+      if (upperEl) upperEl.value = '';
+      onDrawerSplitTyped('init');
+      setTimeout(() => lowerEl?.focus(), 120);
+    }
+
+    function backToDayCloseStep1() {
+      const step1 = document.getElementById('dc-step-1-count');
+      const step2 = document.getElementById('dc-step-2-drawer-split');
+      if (step2) step2.style.display = 'none';
+      if (step1) step1.style.display = 'block';
+    }
+
+    function fillDrawerRemainder(target) {
+      const totalCash = parseFloat(document.getElementById('dc-counted-cash')?.value || '0') || 0;
+      const lowerEl = document.getElementById('dc-lower-drawer-cash');
+      const upperEl = document.getElementById('dc-upper-drawer-cash');
+      if (target === 'upper' && lowerEl && upperEl) {
+        const low = parseFloat(lowerEl.value || '0') || 0;
+        upperEl.value = Math.max(0, Number((totalCash - low).toFixed(2)));
+      } else if (target === 'lower' && lowerEl && upperEl) {
+        const up = parseFloat(upperEl.value || '0') || 0;
+        lowerEl.value = Math.max(0, Number((totalCash - up).toFixed(2)));
+      }
+      onDrawerSplitTyped('fill');
+    }
+
+    function onDrawerSplitTyped(source) {
+      const totalCash = parseFloat(document.getElementById('dc-counted-cash')?.value || '0') || 0;
+      const lowRaw = document.getElementById('dc-lower-drawer-cash')?.value;
+      const upRaw = document.getElementById('dc-upper-drawer-cash')?.value;
+      const helperEl = document.getElementById('dc-step2-sum-helper');
+      const amountsEl = document.getElementById('dc-step2-drawer-amounts');
+
+      const hasLow = (lowRaw !== '' && lowRaw !== undefined && !isNaN(parseFloat(lowRaw)));
+      const hasUp = (upRaw !== '' && upRaw !== undefined && !isNaN(parseFloat(upRaw)));
+      const lowVal = hasLow ? parseFloat(lowRaw) : 0;
+      const upVal = hasUp ? parseFloat(upRaw) : 0;
+
+      if (helperEl) {
+        if (hasLow && !hasUp && lowVal <= totalCash) {
+          const rem = Math.max(0, Number((totalCash - lowVal).toFixed(2)));
+          helperEl.innerHTML = `Kasadaki Toplam Nakit: <b>${totalCash.toFixed(2)} ₺</b> · Kalan Bozuk Para: <b>${rem.toFixed(2)} ₺</b> <button type="button" class="btn btn-secondary" style="width:auto; padding:2px 8px; font-size:0.74rem; margin-left:6px; color:#059669; border-color:#059669;" onclick="fillDrawerRemainder('upper')">⚡ ${rem.toFixed(2)} ₺ Bozuk Yaz</button>`;
+        } else if (hasUp && !hasLow && upVal <= totalCash) {
+          const rem = Math.max(0, Number((totalCash - upVal).toFixed(2)));
+          helperEl.innerHTML = `Kasadaki Toplam Nakit: <b>${totalCash.toFixed(2)} ₺</b> · Kalan Bütün Para: <b>${rem.toFixed(2)} ₺</b> <button type="button" class="btn btn-secondary" style="width:auto; padding:2px 8px; font-size:0.74rem; margin-left:6px; color:#4F46E5; border-color:#4F46E5;" onclick="fillDrawerRemainder('lower')">⚡ ${rem.toFixed(2)} ₺ Bütün Yaz</button>`;
+        } else if (hasLow && hasUp) {
+          const sum = Number((lowVal + upVal).toFixed(2));
+          const diff = Number((sum - totalCash).toFixed(2));
+          if (Math.abs(diff) <= 0.05) {
+            helperEl.innerHTML = `<span style="color:#059669;">✅ Bütün Para (${lowVal.toFixed(2)} ₺) + Bozuk Para (${upVal.toFixed(2)} ₺) = <b>${totalCash.toFixed(2)} ₺</b> (Toplam nakitle tam eşleşiyor)</span>`;
+          } else {
+            helperEl.innerHTML = `<span style="color:var(--danger);">⚠️ Girilen toplam (${sum.toFixed(2)} ₺), kasadaki toplam nakit tutarına (${totalCash.toFixed(2)} ₺) eşit olmalıdır!</span>`;
+          }
+        } else {
+          helperEl.innerHTML = `Sayılan toplam nakit: <b>${totalCash.toFixed(2)} ₺</b> — Lütfen bütün para ve bozuk para tutarlarını ayrı ayrı giriniz.`;
+        }
+      }
+
+      if (amountsEl) {
+        if (hasLow && hasUp && Math.abs((lowVal + upVal) - totalCash) <= 0.05) {
+          amountsEl.innerHTML = `💵 <b style="color:#4F46E5; font-size:1.1rem;">${lowVal.toFixed(2)} ₺</b> bütün parayı <b>ALT ÇEKMECEYE</b> koyunuz · 🪙 <b style="color:#059669; font-size:1.1rem;">${upVal.toFixed(2)} ₺</b> bozuk parayı yarın sabah için <b>ÜST ÇEKMECEDE</b> bırakınız.`;
+        } else {
+          amountsEl.innerHTML = `Bozuk paraları ise yarın sabah için <b>ÜST ÇEKMECEDE</b> bırakınız.`;
+        }
+      }
+    }
+
+    async function submitFinalDrawerSplitAndClose() {
+      const openRaw = document.getElementById('dc-opening-cash')?.value;
+      const cashRaw = document.getElementById('dc-counted-cash')?.value;
+      const posRaw = document.getElementById('dc-pos-total')?.value;
+      const lowRaw = document.getElementById('dc-lower-drawer-cash')?.value;
+      const upRaw = document.getElementById('dc-upper-drawer-cash')?.value;
+      const closing_note = (document.getElementById('dc-closing-note')?.value || '').trim();
+
+      if (lowRaw === '' || lowRaw === undefined) {
+        showToast("⚠️ Lütfen bütün para (kağıt para) tutarını yazınız!");
+        document.getElementById('dc-lower-drawer-cash')?.focus();
+        return;
+      }
+      if (upRaw === '' || upRaw === undefined) {
+        showToast("⚠️ Lütfen bozuk para tutarını yazınız!");
+        document.getElementById('dc-upper-drawer-cash')?.focus();
+        return;
+      }
+
+      const cCash = parseFloat(cashRaw || '0');
+      const ePos = parseFloat(posRaw || '0');
+      const lCash = parseFloat(lowRaw);
+      const uCash = parseFloat(upRaw);
+
+      if (isNaN(lCash) || lCash < 0 || isNaN(uCash) || uCash < 0) {
+        showToast("⚠️ Bütün para ve bozuk para tutarları geçerli olmalıdır!");
+        return;
+      }
+      if (Math.abs((lCash + uCash) - cCash) > 0.05) {
+        showToast(`⚠️ Bütün para (${lCash.toFixed(2)} ₺) ile bozuk para (${uCash.toFixed(2)} ₺) toplamı, kasadaki nakit tutarına (${cCash.toFixed(2)} ₺) eşit olmalıdır!`, 4500);
+        return;
+      }
+
+      const sendClose = async (confirmHigh = false) => {
+        const r = await fetchWithAuth('/api/cash-day/close', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            business_date: _dcSelectedDate || undefined,
+            opening_amount: (!isEmployeeBlindMode() && openRaw !== '' && openRaw !== undefined) ? parseFloat(openRaw) : null,
+            counted_cash: cCash,
+            entered_pos_total: ePos,
+            lower_drawer_cash: lCash,
+            upper_drawer_cash: uCash,
+            closing_note,
+            confirm_insist: true,
+            confirm_high_amount: confirmHigh
+          })
+        });
+        return { res: r, json: await r.json() };
+      };
+
+      try {
+        let { res, json } = await sendClose(false);
+        if (res.status === 409 && json.requires_confirmation) {
+          if (!confirm(json.message)) return;
+          ({ res, json } = await sendClose(true));
+        }
+        if (!json.ok) {
+          showToast("⚠️ " + (json.message || "Gün sonu tamamlanamadı!"), 4200);
+          return;
+        }
+
+        closeDayCloseModal();
+        await loadTodayCashSummary();
+        if (!isEmployeeBlindMode() && typeof loadDiscrepancyReport === 'function') loadDiscrepancyReport();
+
+        await askUniversalConfirm(
+          '✅ Gün Sonu Tamamlandı & Patrona Bildirildi',
+          `<div style="margin:6px 0; padding:18px 14px; border-radius:14px; background:rgba(245,158,11,0.18); border:3px solid #F59E0B; text-align:center;">
+            <div style="font-size:1.4rem; font-weight:900; color:#D97706; line-height:1.35; text-transform:uppercase;">
+              ⬇️ BÜTÜN PARAYI (${lCash.toFixed(2)} ₺) LÜTFEN ALT ÇEKMECEYE KOYUNUZ!
+            </div>
+            <div style="margin-top:10px; font-size:0.95rem; font-weight:800; color:var(--text);">
+              🪙 Bozuk paraları (<b>${uCash.toFixed(2)} ₺</b>) yarın sabah için <b>ÜST ÇEKMECEDE</b> bırakınız.
+            </div>
+          </div>`,
+          '✅ Tamam, Alt Çekmeceye Koydum'
+        );
+      } catch (err) {
+        showToast("⚠️ Gün sonu kapanışı kaydedilemedi.");
       }
     }
 
@@ -9570,6 +9836,8 @@
       if (!newDate) return;
       _dcSelectedDate = newDate;
       _dcPendingExpenses = [];
+      _dcMismatchWarnedSig = null;
+      resetSingleCheckButtonUI();
       const openEl = document.getElementById('dc-opening-cash');
       const cashEl = document.getElementById('dc-counted-cash');
       const posEl = document.getElementById('dc-pos-total');
@@ -9630,7 +9898,7 @@
       const breakBox = document.getElementById('dc-breakdown-list');
       const expBox = document.getElementById('dc-expenses-list');
 
-      // Çalışan modunda ciro ve sistemin beklediği kasa tutarları tamamen gizlenir!
+      // Çalışan ve Simülasyon modunda ciro ve sistemin beklediği kasa tutarları tamamen gizlenir!
       if (banner) banner.style.display = blind ? 'none' : 'block';
       if (quickStrip) quickStrip.style.display = blind ? 'none' : 'grid';
       if (patronDetails) patronDetails.style.display = blind ? 'none' : 'block';
@@ -9640,7 +9908,7 @@
           ? Number(r.comparison.cash.entered).toFixed(2)
           : Number(r.expected_cash).toFixed(2);
         const drawerLine = (r.day?.upper_drawer_cash != null)
-          ? `<div style="font-size:0.75rem; color:#059669; font-weight:800; margin-top:4px;">📦 Alt Çekmece: ${Number(r.day.lower_drawer_cash || 0).toFixed(2)} ₺ · Üst Çekmece Bozuk: ${Number(r.day.upper_drawer_cash).toFixed(2)} ₺</div>`
+          ? `<div style="font-size:0.75rem; color:#059669; font-weight:800; margin-top:4px;">📦 Alt Çekmece (Bütün Para): ${Number(r.day.lower_drawer_cash || 0).toFixed(2)} ₺ · Üst Çekmece (Bozuk): ${Number(r.day.upper_drawer_cash).toFixed(2)} ₺</div>`
           : '';
         banner.innerHTML = `
           <div style="font-size:1rem; font-weight:900; color:var(--text);">
@@ -9692,26 +9960,24 @@
             ? `<button type="button" class="btn" style="flex:1.4; background:#F59E0B; color:#fff; font-weight:800;" onclick="promptReopenCashDay('${r.business_date}')">🔓 Günü Yeniden Aç (Patron)</button>`
             : '';
           footerSec.innerHTML = `
-            <div style="display:flex; gap:10px;">
-              <button type="button" class="btn btn-secondary" style="flex:1;" onclick="closeDayCloseModal()">Kapat</button>
-              ${reopenHtml}
-            </div>
+            <button type="button" class="btn btn-secondary" style="flex:1;" onclick="closeDayCloseModal()">Kapat</button>
+            ${reopenHtml}
           `;
         } else {
-          const prevNote = document.getElementById('dc-closing-note')?.value || '';
           footerSec.innerHTML = `
-            <div style="margin-bottom:10px;">
-              <label for="dc-closing-note" id="dc-closing-note-label" style="display:block; font-size:0.8rem; font-weight:700; margin-bottom:4px;">Açıklama Notu (Fark varsa zorunludur)</label>
-              <textarea id="dc-closing-note" rows="2" placeholder="Varsa kasa/POS fark açıklaması..." style="width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:var(--card-subtle); color:var(--text); font-size:0.84rem;"></textarea>
-            </div>
-            <div style="display:flex; gap:8px; flex-wrap:wrap;">
-              <button type="button" class="btn btn-secondary" style="flex:0.8; min-width:85px;" onclick="closeDayCloseModal()">Kapat</button>
-              ${!blind ? `<button type="button" id="btn-save-cash-values" class="btn" style="flex:1.1; min-width:130px; background:#0EA5E9; color:#fff; font-weight:700;" onclick="saveCashDayValuesOnly()">💾 Değerleri Kaydet</button>` : ''}
-              <button type="button" id="btn-confirm-day-close" class="btn" style="flex:1.5; min-width:165px; background:linear-gradient(135deg, #4F46E5, #6366F1); color:#fff; font-weight:900; padding:12px;" onclick="submitCloseCashDay()">🔒 Gün Sonunu Onayla & Kapat</button>
-            </div>
+            <button type="button" class="btn btn-secondary" style="flex:0.6; min-width:85px;" onclick="closeDayCloseModal()">Vazgeç</button>
+            ${!blind ? `<button type="button" id="btn-save-cash-values" class="btn" style="flex:0.9; min-width:120px; background:#0EA5E9; color:#fff; font-weight:700;" onclick="saveCashDayValuesOnly()">💾 Kaydet</button>` : ''}
+            <button type="button" id="btn-dc-single-check" class="btn" style="flex:1.8; min-width:200px; padding:14px; font-size:1rem; font-weight:900; background:linear-gradient(135deg, #059669, #10B981); color:#fff;" onclick="handleSingleDayCloseCheck()">
+              ✅ ONAYLA VE KONTROL ET
+            </button>
           `;
-          const newNoteEl = document.getElementById('dc-closing-note');
-          if (newNoteEl && prevNote) newNoteEl.value = prevNote;
+          if (_dcMismatchWarnedSig) {
+            const btn = document.getElementById('btn-dc-single-check');
+            if (btn) {
+              btn.innerHTML = '📲 Yine Aynı Tutar — Patrona Bildirilerek Yolla';
+              btn.style.background = 'linear-gradient(135deg, #D97706, #F59E0B)';
+            }
+          }
         }
       }
 
@@ -9781,101 +10047,6 @@
         }
       } catch (err) {
         showToast("⚠️ Kasa değerleri kaydedilemedi.");
-      }
-    }
-
-    async function submitCloseCashDay() {
-      const openRaw = document.getElementById('dc-opening-cash')?.value;
-      const cashRaw = document.getElementById('dc-counted-cash')?.value;
-      const posRaw = document.getElementById('dc-pos-total')?.value;
-      const upperRaw = document.getElementById('dc-upper-drawer-cash')?.value;
-      const closing_note = (document.getElementById('dc-closing-note')?.value || '').trim();
-
-      if (cashRaw === '' || cashRaw === undefined) {
-        showToast("⚠️ Lütfen kasanızdaki toplam nakiti giriniz!");
-        document.getElementById('dc-counted-cash')?.focus();
-        return;
-      }
-      if (posRaw === '' || posRaw === undefined) {
-        showToast("⚠️ Lütfen POS gün sonu toplamını giriniz!");
-        document.getElementById('dc-pos-total')?.focus();
-        return;
-      }
-      if (upperRaw === '' || upperRaw === undefined) {
-        showToast("⚠️ Lütfen üst çekmecede bırakılan bozuk para tutarını giriniz!");
-        document.getElementById('dc-upper-drawer-cash')?.focus();
-        return;
-      }
-
-      const cCash = parseFloat(cashRaw);
-      const ePos = parseFloat(posRaw);
-      const uCash = parseFloat(upperRaw);
-      if (uCash > cCash + 0.01) {
-        showToast("⚠️ Bozuk para tutarı toplam nakitten büyük olamaz!");
-        return;
-      }
-      const lCash = Math.max(0, Number((cCash - uCash).toFixed(2)));
-
-      // Önce açık/fazlalık kontrolünü çalıştır
-      try {
-        const chkRes = await fetchWithAuth('/api/cash-day/check-blind', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ business_date: _dcSelectedDate || undefined, counted_cash: cCash, entered_pos_total: ePos })
-        });
-        const chkJson = await chkRes.json();
-        if (chkJson.ok && chkJson.has_difference && closing_note.length < 3) {
-          const verdictBox = document.getElementById('dc-autocheck-verdict');
-          if (verdictBox) {
-            verdictBox.innerHTML = `<div style="padding:13px 15px; border-radius:12px; background:rgba(239,68,68,0.16); border:2px solid #EF4444; color:#EF4444; font-weight:900; font-size:0.88rem;">${chkJson.employee_message}<br><span style="font-size:0.78rem;">Devam etmek için aşağıya açıklama notu yazmanız zorunludur (Patrona bildirim iletildi).</span></div>`;
-          }
-          showToast(chkJson.employee_message, 4500);
-          document.getElementById('dc-closing-note')?.focus();
-          return;
-        }
-      } catch (e) {}
-
-      const ok = await askUniversalConfirm(
-        '🔒 Gün Sonu Kapanış & Çekmece Onayı',
-        `Toplam Nakit: <b>${cCash.toFixed(2)} ₺</b> · POS: <b>${ePos.toFixed(2)} ₺</b><br><br>` +
-        `📦 <b>Lütfen onaylamadan önce:</b><br>` +
-        `• Bütün kağıt paraları (<b style="color:#4F46E5;">${lCash.toFixed(2)} ₺</b>) <b>ALT ÇEKMECEYE</b> koyunuz.<br>` +
-        `• Ayırdığınız <b style="color:#059669;">${uCash.toFixed(2)} ₺</b> bozuk parayı <b>ÜST ÇEKMECEDE</b> bırakınız.`,
-        '✅ Onayla & Günü Kapat'
-      );
-      if (!ok) return;
-
-      const sendClose = async (confirmHigh = false) => {
-        const r = await fetchWithAuth('/api/cash-day/close', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            business_date: _dcSelectedDate || undefined,
-            opening_amount: (!isEmployeeBlindMode() && openRaw !== '' && openRaw !== undefined) ? parseFloat(openRaw) : null,
-            counted_cash: cCash,
-            entered_pos_total: ePos,
-            upper_drawer_cash: uCash,
-            closing_note,
-            confirm_high_amount: confirmHigh
-          })
-        });
-        return { res: r, json: await r.json() };
-      };
-
-      try {
-        let { res, json } = await sendClose(false);
-        if (res.status === 409 && json.requires_confirmation) {
-          if (!confirm(json.message)) return;
-          ({ res, json } = await sendClose(true));
-        }
-        showToast(json.message || "Gün sonu başarıyla tamamlandı!", 4500);
-        if (json.ok) {
-          closeDayCloseModal();
-          loadTodayCashSummary();
-          if (!isEmployeeBlindMode() && typeof loadDiscrepancyReport === 'function') loadDiscrepancyReport();
-        }
-      } catch (err) {
-        showToast("⚠️ Gün sonu kapanışı kaydedilemedi.");
       }
     }
 
@@ -10515,477 +10686,737 @@
     }
 
     // ════════════════════════════════════════════════════════════════════
-    // 🧪 %100 YALITILMIŞ SİMÜLASYON LABORATUVARI (SQLite & Firebase'e DOKUNMAZ!)
+    // 🧪 BİREBİR ÇALIŞAN SATIŞ EKRANI SİMÜLASYONU (%100 BELLEK İÇİ — SQLite & Firebase'e DOKUNMAZ!)
     // ════════════════════════════════════════════════════════════════════
-    function createInitialSimState() {
+    window._simModeActive = false;
+    window._simDb = null;
+    window._realSimBackups = null;
+
+    function buildFreshSimDb(seedProducts = [], seedCustomers = [], carryoverCoin = 270.0, dayNum = 1) {
+      const prods = (Array.isArray(seedProducts) && seedProducts.length > 0)
+        ? JSON.parse(JSON.stringify(seedProducts))
+        : [
+            { id: 9001, name: "Yumurta (30'lu Koli)", barcode: '8690001', sale_price: 180.0, purchase_price: 130.0, stock_quantity: 50, unit: 'adet', category_name: 'Kahvaltılık' },
+            { id: 9002, name: 'Köy Peyniri', barcode: '8690002', sale_price: 250.0, purchase_price: 190.0, stock_quantity: 25, unit: 'kg', category_name: 'Süt Ürünleri' },
+            { id: 9003, name: 'Günlük Süt (1L)', barcode: '8690003', sale_price: 60.0, purchase_price: 42.0, stock_quantity: 40, unit: 'adet', category_name: 'Süt Ürünleri' },
+            { id: 9004, name: 'Tereyağı (500g)', barcode: '8690004', sale_price: 320.0, purchase_price: 240.0, stock_quantity: 20, unit: 'adet', category_name: 'Süt Ürünleri' }
+          ];
+
+      const custs = (Array.isArray(seedCustomers) && seedCustomers.length > 0)
+        ? JSON.parse(JSON.stringify(seedCustomers)).map((c, idx) => ({
+            id: Number(c.id) || (idx + 1),
+            name: c.name,
+            phone: c.phone || '',
+            balance: Number(c.balance || 0)
+          }))
+        : [
+            { id: 1, name: 'Nesrin Abla', phone: '', balance: 3000.0 },
+            { id: 2, name: 'Ahmet Yılmaz', phone: '', balance: 360.0 }
+          ];
+
       return {
-        dayNumber: 1,
-        viewRole: 'employee', // 'employee' (ciro gizli) veya 'patron' (tüm arka plan görünür)
-        carryoverUpperCash: 270.0, // Önceki akşam üst çekmecede bırakılan bozuk para
-        morningWarned: false,
-        dayStatus: 'not_open', // 'not_open' | 'open' | 'closed'
-        openingCash: 0.0,
-        nextId: 1,
-        sales: [], // {id, type:'sale'|'collection', item, qty, amount, pm, customer, disc, status:'active'|'cancelled'}
-        expenses: [], // {id, amount, note, pm, status:'active'|'cancelled'}
+        dayNumber: dayNum,
+        businessDate: `Simülasyon-Gün-${dayNum}`,
+        previousDate: dayNum > 1 ? `Simülasyon-Gün-${dayNum - 1}` : 'Dün Akşam',
+        carryoverUpperCash: Number(carryoverCoin),
+        day: null, // { status:'open'|'closed', opening_amount, opened_by, opened_at, counted_cash, entered_pos_total, upper_drawer_cash, lower_drawer_cash, closing_note }
+        nextId: 101,
+        sales: [],
+        collections: [],
+        expenses: [],
         patronWithdrawals: 0.0,
-        customers: [
-          { name: 'Nesrin Abla', debt: 3000.0 },
-          { name: 'Ahmet Yılmaz', debt: 360.0 }
-        ],
-        lastCloseResult: null,
-        pushFeed: [
-          { time: 'Başlangıç', title: '🧪 Simülasyon Hazır', body: 'Önceki akşamdan üst çekmecede 270.00 ₺ bozuk para bırakıldı. Sabah kasa testiyle başlayabilirsiniz (Örn: 250 yazıp uyarıyı görün, sonra 270 yazıp açın).' }
-        ],
-        auditFeed: []
+        movements: [],
+        products: prods,
+        customers: custs,
+        pushNotifications: [],
+        auditLogs: []
       };
     }
-    window._simState = createInitialSimState();
 
-    function resetSimulationSandbox() {
-      window._simState = createInitialSimState();
-      showToast("🔄 Simülasyon sıfırlandı. Gerçek verileriniz korundu.");
-      renderSimulationSandbox();
+    function simNowTime() {
+      return new Date().toTimeString().slice(0, 8);
     }
 
-    function toggleSimViewRole() {
-      const st = window._simState;
-      st.viewRole = (st.viewRole === 'employee') ? 'patron' : 'employee';
-      const btn = document.getElementById('sim-toggle-view-btn');
-      if (btn) {
-        btn.innerText = st.viewRole === 'employee'
-          ? '👤 Görünüm: Çalışan (Ciro Gizli)'
-          : '👑 Görünüm: Patron (Arka Plan Hesapları Açık)';
-        btn.style.background = st.viewRole === 'employee' ? '#2563EB' : '#8B5CF6';
+    function simAddPatronPush(title, body) {
+      if (!window._simDb) return;
+      const item = { time: simNowTime(), title, body };
+      window._simDb.pushNotifications.unshift(item);
+      updateSimTopBarUI(item);
+    }
+
+    function simAddAuditEntry(text) {
+      if (!window._simDb) return;
+      const entry = { time: simNowTime(), text };
+      window._simDb.auditLogs.unshift(entry);
+      updateSimTopBarUI({ time: entry.time, title: '📝 İşlem Kaydedildi', body: text });
+    }
+
+    function updateSimTopBarUI(latestBannerItem = null) {
+      const db = window._simDb;
+      if (!db) return;
+      const dayPill = document.getElementById('sim-day-pill');
+      if (dayPill) dayPill.innerText = `Gün #${db.dayNumber}`;
+
+      const infoLine = document.getElementById('sim-carryover-info-line');
+      if (infoLine) {
+        const stTxt = !db.day
+          ? `🌅 Sabah açılışı bekleniyor (Önceki akşam üst çekmecede bırakılan bozuk para: <b>${db.carryoverUpperCash.toFixed(2)} ₺</b> — yanlış veya doğru girip test edebilirsiniz)`
+          : (db.day.status === 'closed'
+              ? `🔒 Gün kapatıldı (Üst çekmecede yarına bırakılan bozuk: <b>${Number(db.day.upper_drawer_cash || 0).toFixed(2)} ₺</b> · Alt çekmece bütün para: <b>${Number(db.day.lower_drawer_cash || 0).toFixed(2)} ₺</b>)`
+              : `🟢 Gün açık (Sabah kasa: <b>${Number(db.day.opening_amount || 0).toFixed(2)} ₺</b> — Çalışandan gizlidir, aşağıdaki ekran çalışanın gördüğü ekranın birebir aynısıdır)`);
+        infoLine.innerHTML = `🛡️ Gerçek verilere dokunulmaz · ${stTxt}`;
       }
-      renderSimulationSandbox();
+
+      const cntBadge = document.getElementById('sim-push-count-badge');
+      if (cntBadge) cntBadge.innerText = String(db.pushNotifications.length + db.auditLogs.length);
+
+      const banner = document.getElementById('sim-latest-push-banner');
+      if (banner && latestBannerItem) {
+        banner.style.display = 'block';
+        banner.innerHTML = `<b style="color:#EC4899;">[${latestBannerItem.time}] ${latestBannerItem.title}:</b> <span>${latestBannerItem.body}</span>`;
+      }
+
+      const drawer = document.getElementById('sim-patron-live-drawer');
+      if (drawer) {
+        const s = simBuildCashSummary();
+        const pushHtml = db.pushNotifications.length
+          ? db.pushNotifications.map(p => `<div style="padding:5px 0; border-bottom:1px dashed var(--border);"><b style="color:#EC4899;">[${p.time}] ${p.title}:</b> ${p.body}</div>`).join('')
+          : '<div style="color:var(--text-muted); padding:4px 0;">Henüz Patron telefon bildirimi oluşmadı.</div>';
+        const auditHtml = db.auditLogs.length
+          ? db.auditLogs.map(a => `<div style="padding:4px 0; border-bottom:1px dashed var(--border);"><b>[${a.time}]</b> ${a.text}</div>`).join('')
+          : '<div style="color:var(--text-muted); padding:4px 0;">Henüz düzenleme/silme denetim kaydı yok.</div>';
+        drawer.innerHTML = `
+          <div style="padding:8px 10px; border-radius:8px; background:rgba(139,92,246,0.12); margin-bottom:8px; font-weight:800;">
+            👑 Patron Arka Plan Hesabı (Çalışan Görmez): Sabah: <b>${Number(s.opening_amount || 0).toFixed(2)} ₺</b> · Beklenen Nakit: <b style="color:#10B981;">${Number(s.expected_cash || 0).toFixed(2)} ₺</b> · Beklenen POS: <b style="color:#3B82F6;">${Number(s.expected_pos || 0).toFixed(2)} ₺</b> · Toplam İş (Ciro): <b style="color:var(--accent);">${Number(s.total_revenue || 0).toFixed(2)} ₺</b>
+          </div>
+          <div style="font-weight:900; color:#EC4899; margin-bottom:4px;">📱 Patrona Giden Bildirimler</div>
+          ${pushHtml}
+          <div style="font-weight:900; color:#8B5CF6; margin:10px 0 4px;">📝 Patron Ekranına Düşen İşlem / Silme / Düzeltme Kayıtları</div>
+          ${auditHtml}
+        `;
+      }
     }
 
-    function simComputeTotals() {
-      const st = window._simState;
-      let cashSales = 0, posSales = 0, creditSales = 0, cashCol = 0, posCol = 0, cashExp = 0, cardExp = 0;
-      st.sales.forEach(s => {
+    function toggleSimPatronDrawer() {
+      const drawer = document.getElementById('sim-patron-live-drawer');
+      if (!drawer) return;
+      updateSimTopBarUI();
+      drawer.style.display = (drawer.style.display === 'none') ? 'block' : 'none';
+    }
+
+    async function enterSimulationMode() {
+      if (window._simModeActive) {
+        executeSwitchTab('pos', document.getElementById('nav-btn-pos'));
+        return;
+      }
+
+      // Gerçek verileri yedekle (Simülasyondan çıkınca eksiksiz geri yüklenecek)
+      let realCusts = [];
+      try {
+        const cRes = await fetchWithAuth('/api/credit/customers');
+        if (cRes.ok) {
+          const cJson = await cRes.json();
+          if (Array.isArray(cJson.customers) && cJson.customers.length > 0) realCusts = cJson.customers;
+        }
+      } catch (e) {}
+
+      window._realSimBackups = {
+        products: JSON.parse(JSON.stringify(_allProductsCache || [])),
+        recentSales: JSON.parse(JSON.stringify(_recentPOSSalesCache || [])),
+        todaySummary: JSON.parse(JSON.stringify(window._todayCashSummary || null)),
+        cart: JSON.parse(JSON.stringify(posCart || []))
+      };
+
+      window._simDb = buildFreshSimDb(window._realSimBackups.products, realCusts, 270.0, 1);
+      window._simModeActive = true;
+
+      // Ekranı birebir çalışanın gördüğü satış moduna geçir (Patron sekmeleri ve ciro gizlenir)
+      posCart = [];
+      posCustomTotal = null;
+      if (typeof renderPOSCart === 'function') renderPOSCart();
+
+      document.body.classList.remove('role-admin');
+      document.body.classList.add('role-personnel');
+      const simBar = document.getElementById('sim-floating-control-bar');
+      if (simBar) simBar.style.display = 'block';
+      const latestBanner = document.getElementById('sim-latest-push-banner');
+      if (latestBanner) latestBanner.style.display = 'none';
+
+      _allProductsCache = window._simDb.products;
+      rebuildPOSProductPickerFromCache(_allProductsCache);
+      executeSwitchTab('pos', document.getElementById('nav-btn-pos'));
+
+      updateSimTopBarUI({
+        time: simNowTime(),
+        title: '🧪 Simülasyon Başladı',
+        body: 'Çalışan satış ekranındasınız. Önce sabah kasasını açarak başlayın (Dünden üst çekmecede 270.00 ₺ bırakıldı).'
+      });
+
+      await loadRecentPOSSales([]);
+      await loadTodayCashSummary();
+      openCashDayModal();
+    }
+
+    async function resetSimulationSandbox() {
+      if (!window._simModeActive) return;
+      const seedProds = window._realSimBackups?.products || [];
+      window._simDb = buildFreshSimDb(seedProds, [], 270.0, 1);
+      posCart = [];
+      posCustomTotal = null;
+      if (typeof renderPOSCart === 'function') renderPOSCart();
+      _allProductsCache = window._simDb.products;
+      rebuildPOSProductPickerFromCache(_allProductsCache);
+      await loadRecentPOSSales([]);
+      await loadTodayCashSummary();
+      updateSimTopBarUI({
+        time: simNowTime(),
+        title: '🔄 Simülasyon Sıfırlandı',
+        body: 'Gün #1 sabah açılışına dönüldü (Dünden üst çekmecede 270.00 ₺ bozuk para var).'
+      });
+      openCashDayModal();
+    }
+
+    async function simNextMorningDay() {
+      if (!window._simModeActive || !window._simDb) return;
+      const prevDb = window._simDb;
+      const nextCoin = (prevDb.day && prevDb.day.upper_drawer_cash != null)
+        ? Number(prevDb.day.upper_drawer_cash)
+        : prevDb.carryoverUpperCash;
+      const nextDayNum = prevDb.dayNumber + 1;
+
+      prevDb.dayNumber = nextDayNum;
+      prevDb.previousDate = `Simülasyon-Gün-${nextDayNum - 1}`;
+      prevDb.businessDate = `Simülasyon-Gün-${nextDayNum}`;
+      prevDb.carryoverUpperCash = Number(nextCoin);
+      prevDb.day = null;
+      prevDb.sales = [];
+      prevDb.collections = [];
+      prevDb.expenses = [];
+      prevDb.patronWithdrawals = 0.0;
+      prevDb.movements = [];
+
+      posCart = [];
+      posCustomTotal = null;
+      if (typeof renderPOSCart === 'function') renderPOSCart();
+      await loadRecentPOSSales([]);
+      await loadTodayCashSummary();
+      updateSimTopBarUI({
+        time: simNowTime(),
+        title: `🌅 Gün #${nextDayNum} Sabahı`,
+        body: `Önceki akşam üst çekmecede ${nextCoin.toFixed(2)} ₺ bozuk para bırakıldı. Sabah kasa kontrolünü test edebilirsiniz.`
+      });
+      openCashDayModal();
+    }
+
+    async function exitSimulationMode() {
+      window._simModeActive = false;
+      window._simDb = null;
+
+      const simBar = document.getElementById('sim-floating-control-bar');
+      if (simBar) simBar.style.display = 'none';
+      closeCashDayModal();
+      closeDayCloseModal();
+
+      // Gerçek Patron görünümünü ve gerçek önbellekleri geri yükle
+      setWebRole('admin');
+      if (window._realSimBackups) {
+        _allProductsCache = window._realSimBackups.products || [];
+        _recentPOSSalesCache = window._realSimBackups.recentSales || [];
+        window._todayCashSummary = window._realSimBackups.todaySummary || null;
+        posCart = window._realSimBackups.cart || [];
+        rebuildPOSProductPickerFromCache(_allProductsCache);
+        if (typeof renderPOSCart === 'function') renderPOSCart();
+      }
+      window._realSimBackups = null;
+
+      await loadProducts();
+      await loadRecentPOSSales();
+      await loadTodayCashSummary();
+      showToast("✅ Simülasyondan çıkıldı. Gerçek verileriniz korundu.");
+    }
+
+    function simGetRecent5() {
+      const db = window._simDb;
+      if (!db) return [];
+      const activeSales = db.sales.filter(s => s.status !== 'cancelled').map(s => ({ ...s, entry_type: 'sale' }));
+      const activeCols = db.collections.filter(c => c.status !== 'cancelled').map(c => ({
+        id: c.id,
+        entry_type: 'collection',
+        channel: 'tahsilat',
+        payment_method: c.payment_method,
+        customer_name: c.customer_name,
+        total_amount: c.amount,
+        sold_at: c.created_at,
+        note: c.note,
+        items: [{ product_name: `Veresiye Ödemesi — ${c.customer_name}${c.discount > 0 ? ` (+${c.discount.toFixed(2)} ₺ silindi)` : ''}`, quantity: 1, unit: 'adet' }]
+      }));
+      return [...activeSales, ...activeCols]
+        .sort((a, b) => (b.orderSeq || b.id) - (a.orderSeq || a.id))
+        .slice(0, 5);
+    }
+
+    function simBuildCashSummary(countedCashArg = null, enteredPosArg = null) {
+      const db = window._simDb;
+      const isOpen = !!(db.day && db.day.status === 'open');
+      const isClosed = !!(db.day && db.day.status === 'closed');
+      const opening = db.day ? Number(db.day.opening_amount || 0) : 0;
+
+      let cashSales = 0, posSales = 0, creditSales = 0;
+      db.sales.forEach(s => {
         if (s.status === 'cancelled') return;
-        if (s.type === 'collection') {
-          if (s.pm === 'kart') posCol += s.amount;
-          else cashCol += s.amount;
-        } else {
-          if (s.pm === 'nakit') cashSales += s.amount;
-          else if (s.pm === 'kart') posSales += s.amount;
-          else if (s.pm === 'veresiye') creditSales += s.amount;
-        }
+        const pm = String(s.payment_method || 'nakit').toLowerCase();
+        if (pm === 'kart' || pm === 'pos') posSales += Number(s.total_amount || 0);
+        else if (pm === 'veresiye') creditSales += Number(s.total_amount || 0);
+        else cashSales += Number(s.total_amount || 0);
       });
-      st.expenses.forEach(e => {
+
+      let cashCol = 0, posCol = 0;
+      db.collections.forEach(c => {
+        if (c.status === 'cancelled') return;
+        if (c.payment_method === 'kart') posCol += Number(c.amount || 0);
+        else cashCol += Number(c.amount || 0);
+      });
+
+      let cashExp = 0, cardExp = 0;
+      db.expenses.forEach(e => {
         if (e.status === 'cancelled') return;
-        if (e.pm === 'kart') cardExp += e.amount;
-        else cashExp += e.amount;
+        if (e.payment_method === 'kart') cardExp += Number(e.amount || 0);
+        else cashExp += Number(e.amount || 0);
       });
-      const expectedCash = Number((st.openingCash + cashSales + cashCol - cashExp - st.patronWithdrawals).toFixed(2));
+
+      const expectedCash = Number((opening + cashSales + cashCol - cashExp - db.patronWithdrawals).toFixed(2));
       const expectedPos = Number((posSales + posCol).toFixed(2));
+      const totalExpenses = Number((cashExp + cardExp).toFixed(2));
       const totalRevenue = Number((cashSales + posSales + creditSales).toFixed(2));
-      return { cashSales, posSales, creditSales, cashCol, posCol, cashExp, cardExp, expectedCash, expectedPos, totalRevenue };
+
+      const effCash = countedCashArg != null ? Number(countedCashArg) : (db.day?.counted_cash != null ? Number(db.day.counted_cash) : null);
+      const effPos = enteredPosArg != null ? Number(enteredPosArg) : (db.day?.entered_pos_total != null ? Number(db.day.entered_pos_total) : null);
+
+      const buildCmp = (sys, ent) => {
+        if (ent == null || isNaN(ent)) return { system: sys, entered: null, diff: 0, status: 'pending', label: 'Bekleniyor' };
+        const diff = Number((ent - sys).toFixed(2));
+        if (Math.abs(diff) < 0.01) return { system: sys, entered: ent, diff: 0, status: 'match', label: 'Tam Denk' };
+        return {
+          system: sys,
+          entered: ent,
+          diff,
+          status: diff < 0 ? 'shortage' : 'surplus',
+          label: diff < 0 ? `${diff.toFixed(2)} ₺ (Eksik)` : `+${diff.toFixed(2)} ₺ (Fazla)`
+        };
+      };
+
+      const cashCmp = buildCmp(expectedCash, effCash);
+      const posCmp = buildCmp(expectedPos, effPos);
+      const expCmp = { system: totalExpenses, entered: totalExpenses, diff: 0, status: 'match', label: 'Tutuyor' };
+      const hasDiff = (cashCmp.status === 'shortage' || cashCmp.status === 'surplus' || posCmp.status === 'shortage' || posCmp.status === 'surplus');
+
+      return {
+        business_date: db.businessDate,
+        is_open: isOpen,
+        is_closed: isClosed,
+        day: db.day,
+        opening_amount: opening,
+        cash_sales: Number(cashSales.toFixed(2)),
+        pos_sales: Number(posSales.toFixed(2)),
+        credit_sales: Number(creditSales.toFixed(2)),
+        cash_expenses: Number(cashExp.toFixed(2)),
+        card_expenses: Number(cardExp.toFixed(2)),
+        total_expenses: totalExpenses,
+        patron_withdrawals: db.patronWithdrawals,
+        credit_collections_cash: Number(cashCol.toFixed(2)),
+        credit_collections_pos: Number(posCol.toFixed(2)),
+        expected_cash: expectedCash,
+        expected_pos: expectedPos,
+        total_revenue: totalRevenue,
+        comparison: { cash: cashCmp, pos: posCmp, expenses: expCmp },
+        has_difference: hasDiff,
+        expenses: db.expenses,
+        movements: db.movements,
+        upper_drawer_cash: db.day?.upper_drawer_cash ?? null,
+        lower_drawer_cash: db.day?.lower_drawer_cash ?? null,
+        carryover: {
+          has_previous_closed_day: true,
+          previous_date: db.previousDate,
+          expected_morning_cash: db.carryoverUpperCash
+        },
+        cash_formula_items: [],
+        value_history: []
+      };
     }
 
-    function simPushNotify(title, body) {
-      const now = new Date().toTimeString().slice(0, 8);
-      window._simState.pushFeed.unshift({ time: now, title, body });
-    }
-
-    async function simOpenMorning() {
-      const st = window._simState;
-      const val = parseFloat(document.getElementById('sim-morning-input')?.value || '');
-      if (isNaN(val) || val < 0) { showToast("⚠️ Sayılan sabah kasa tutarını giriniz!"); return; }
-      if (st.carryoverUpperCash != null && Math.abs(val - st.carryoverUpperCash) >= 0.01 && !st.morningWarned) {
-        st.morningWarned = true;
-        showToast("⚠️ Önceki akşam bırakılan tutarla uyuşmuyor! Yanlış girdiniz, tekrar deneyin.", 4000);
-        renderSimulationSandbox("⚠️ UYARI: Girdiğiniz tutar (" + val.toFixed(2) + " ₺) önceki akşam üst çekmecede bırakılan tutarla uyuşmuyor! Lütfen tekrar sayıp deneyiniz (veya aynıysa tekrar basarak Patrona bildirip açınız).");
-        return;
-      }
-      if (st.carryoverUpperCash != null && Math.abs(val - st.carryoverUpperCash) >= 0.01) {
-        simPushNotify('🚨 Sabah Kasa Uyuşmazlığı (Simülasyon)', `Önceki akşam ${st.carryoverUpperCash.toFixed(2)} ₺ bırakıldı, sabah ${val.toFixed(2)} ₺ girildi!`);
-        st.auditFeed.unshift(`Sabah Kasa Farklı Açıldı: Beklenen ${st.carryoverUpperCash.toFixed(2)} ₺ → Girilen ${val.toFixed(2)} ₺`);
-      }
-      st.openingCash = val;
-      st.dayStatus = 'open';
-      showToast(`✅ Simülasyon Gün #${st.dayNumber} açıldı!`);
-      renderSimulationSandbox();
-    }
-
-    async function simStartSale() {
-      const st = window._simState;
-      const prod = (document.getElementById('sim-sale-prod')?.value || 'Yumurta (30\'lu Koli)').trim();
-      const qty = parseFloat(document.getElementById('sim-sale-qty')?.value || '2') || 1;
-      const total = parseFloat(document.getElementById('sim-sale-total')?.value || '360') || 0;
-      const pm = document.getElementById('sim-sale-pm')?.value || 'kart';
-      const cust = (document.getElementById('sim-sale-cust')?.value || '').trim();
-      if (total <= 0) { showToast("⚠️ Satış tutarı giriniz!"); return; }
-      if (pm === 'veresiye' && !cust) { showToast("⚠️ Veresiye satış için müşteri seçin veya ad yazın!"); return; }
-      const pmLbl = pm === 'kart' ? 'POS' : (pm === 'veresiye' ? `VERESİYE (${cust})` : 'NAKİT');
-      const ok = await askUniversalConfirm(
-        '🛒 Simülasyon Satış Onayı',
-        `<b>${qty} adet ${prod}</b> ürününü <b>${total.toFixed(2)} ₺</b> karşılığında <b>${pmLbl}</b> satışı olarak onaylıyor musunuz?`
-      );
-      if (!ok) return;
-      if (pm === 'veresiye') {
-        let cObj = st.customers.find(c => c.name.toLowerCase() === cust.toLowerCase());
-        if (!cObj) { cObj = { name: cust, debt: 0 }; st.customers.push(cObj); }
-        cObj.debt = Number((cObj.debt + total).toFixed(2));
-      }
-      st.sales.unshift({ id: st.nextId++, type: 'sale', item: prod, qty, amount: total, pm, customer: cust, status: 'active' });
-      showToast("✅ Simülasyon satışı eklendi!");
-      renderSimulationSandbox();
-    }
-
-    async function simEditSale(id) {
-      const st = window._simState;
-      const s = st.sales.find(x => x.id === id);
-      if (!s) return;
-      const newAmtStr = prompt(`Fiş #${id} yeni tutarı (₺):`, s.amount);
-      if (newAmtStr === null) return;
-      const newAmt = parseFloat(newAmtStr);
-      if (isNaN(newAmt) || newAmt < 0) return;
-      const newPm = prompt(`Ödeme türü (nakit / kart / veresiye):`, s.pm) || s.pm;
-      const oldDesc = `${s.pm} ${s.amount.toFixed(2)} ₺`;
-      if (s.pm === 'veresiye' && s.customer) {
-        const cObj = st.customers.find(c => c.name === s.customer);
-        if (cObj) cObj.debt = Math.max(0, Number((cObj.debt - s.amount).toFixed(2)));
-      }
-      s.amount = newAmt;
-      s.pm = ['nakit', 'kart', 'veresiye'].includes(newPm) ? newPm : s.pm;
-      if (s.pm === 'veresiye') {
-        const cName = s.customer || prompt('Veresiye müşteri adı:', 'Ahmet Yılmaz') || 'Müşteri';
-        s.customer = cName;
-        let cObj = st.customers.find(c => c.name === cName);
-        if (!cObj) { cObj = { name: cName, debt: 0 }; st.customers.push(cObj); }
-        cObj.debt = Number((cObj.debt + newAmt).toFixed(2));
-      }
-      st.auditFeed.unshift(`✏️ Satış #${id} Düzenlendi: ${oldDesc} → ${s.pm} ${s.amount.toFixed(2)} ₺`);
-      renderSimulationSandbox();
-    }
-
-    async function simCancelItem(id) {
-      const st = window._simState;
-      const s = st.sales.find(x => x.id === id);
-      if (!s) return;
-      const ok = await askUniversalConfirm('🗑️ Simülasyon İptal Onayı', `#${id} (${s.amount.toFixed(2)} ₺) işlemini iptal etmek istiyor musunuz?`, '🗑️ İptal Et');
-      if (!ok) return;
-      s.status = 'cancelled';
-      if (s.type === 'sale' && s.pm === 'veresiye' && s.customer) {
-        const cObj = st.customers.find(c => c.name === s.customer);
-        if (cObj) cObj.debt = Math.max(0, Number((cObj.debt - s.amount).toFixed(2)));
-      } else if (s.type === 'collection' && s.customer) {
-        const cObj = st.customers.find(c => c.name === s.customer);
-        if (cObj) cObj.debt = Number((cObj.debt + s.amount + (s.disc || 0)).toFixed(2));
-      }
-      st.auditFeed.unshift(`🗑️ İşlem #${id} İptal Edildi: ${s.amount.toFixed(2)} ₺ (${s.item})`);
-      renderSimulationSandbox();
-    }
-
-    async function simCollectCredit() {
-      const st = window._simState;
-      const custName = document.getElementById('sim-col-cust')?.value;
-      const amt = parseFloat(document.getElementById('sim-col-amt')?.value || '0');
-      const pm = document.getElementById('sim-col-pm')?.value || 'nakit';
-      const clearRem = !!document.getElementById('sim-col-clear')?.checked;
-      const cObj = st.customers.find(c => c.name === custName);
-      if (!cObj || isNaN(amt) || amt <= 0) { showToast("⚠️ Müşteri ve tutar seçiniz!"); return; }
-      const rem = Math.max(0, Number((cObj.debt - amt).toFixed(2)));
-      const disc = (clearRem && rem > 0) ? rem : 0;
-      const ok = await askUniversalConfirm(
-        '💵 Simülasyon Veresiye Ödeme Onayı',
-        `<b>${cObj.name}</b> (Borç: ${cObj.debt.toFixed(2)} ₺) müşterisinden <b>${amt.toFixed(2)} ₺ ${pm === 'kart' ? 'POS' : 'NAKİT'}</b> ödeme almayı${disc > 0 ? ` ve kalan <b>${disc.toFixed(2)} ₺ farkı silerek borcu SIFIRLAMAYI</b>` : ''} onaylıyor musunuz?`
-      );
-      if (!ok) return;
-      cObj.debt = Math.max(0, Number((cObj.debt - amt - disc).toFixed(2)));
-      st.sales.unshift({
-        id: st.nextId++,
-        type: 'collection',
-        item: `Veresiye Ödemesi — ${cObj.name}${disc > 0 ? ` (+${disc.toFixed(2)} ₺ sıfırlandı)` : ''}`,
-        qty: 1,
-        amount: amt,
-        disc,
-        pm,
-        customer: cObj.name,
-        status: 'active'
+    function simJsonResponse(obj, status = 200) {
+      return new Response(JSON.stringify(obj), {
+        status,
+        headers: { 'Content-Type': 'application/json' }
       });
-      renderSimulationSandbox();
     }
 
-    async function simAddExpense() {
-      const st = window._simState;
-      const amt = parseFloat(document.getElementById('sim-exp-amt')?.value || '0');
-      const note = (document.getElementById('sim-exp-note')?.value || '').trim();
-      const pm = document.getElementById('sim-exp-pm')?.value || 'nakit';
-      if (isNaN(amt) || amt <= 0 || !note) { showToast("⚠️ Gider tutarı ve neye gittiği (not) zorunludur!"); return; }
-      const ok = await askUniversalConfirm('🧾 Simülasyon Gider Onayı', `<b>${amt.toFixed(2)} ₺</b> tutarını <b>"${note}"</b> için kullandınız. Onaylıyor musunuz?`);
-      if (!ok) return;
-      st.expenses.unshift({ id: st.nextId++, amount: amt, note, pm, status: 'active' });
-      renderSimulationSandbox();
-    }
+    async function handleSimulatedApiFetch(url, options = {}) {
+      const db = window._simDb;
+      const method = String(options.method || 'GET').toUpperCase();
+      const u = new URL(url, window.location.origin);
+      const path = u.pathname;
+      let body = {};
+      if (options.body && typeof options.body === 'string') {
+        try { body = JSON.parse(options.body); } catch (e) {}
+      }
 
-    async function simEditExpense(id) {
-      const st = window._simState;
-      const e = st.expenses.find(x => x.id === id);
-      if (!e) return;
-      const nAmt = parseFloat(prompt('Yeni gider tutarı (₺):', e.amount) || '');
-      if (isNaN(nAmt) || nAmt <= 0) return;
-      const nNote = prompt('Gider açıklaması / notu:', e.note) || e.note;
-      const ok = await askUniversalConfirm('✏️ Gider Güncelleme Onayı', `Gideri <b>${e.amount.toFixed(2)} ₺ → ${nAmt.toFixed(2)} ₺ ("${nNote}")</b> olarak güncellemeyi onaylıyor musunuz?`);
-      if (!ok) return;
-      st.auditFeed.unshift(`✏️ Gider #${id} Düzenlendi: ${e.amount.toFixed(2)} ₺ (${e.note}) → ${nAmt.toFixed(2)} ₺ (${nNote})`);
-      e.amount = nAmt;
-      e.note = nNote;
-      renderSimulationSandbox();
-    }
+      // 1) Ürünler & Barkod Arama
+      if (path === '/api/products' && method === 'GET') {
+        const q = (u.searchParams.get('search') || '').trim().toLowerCase();
+        const list = !q
+          ? db.products
+          : db.products.filter(p => p.name.toLowerCase().includes(q) || String(p.barcode || '').toLowerCase().includes(q));
+        return simJsonResponse(list);
+      }
+      if (path.startsWith('/api/products/barcode/') && method === 'GET') {
+        const code = decodeURIComponent(path.replace('/api/products/barcode/', '')).trim();
+        const prod = db.products.find(p => String(p.barcode || '') === code);
+        return prod ? simJsonResponse(prod) : simJsonResponse({ error: 'Ürün bulunamadı' }, 404);
+      }
 
-    async function simDeleteExpense(id) {
-      const st = window._simState;
-      const e = st.expenses.find(x => x.id === id);
-      if (!e) return;
-      const ok = await askUniversalConfirm('🗑️ Gider Silme Onayı', `<b>${e.amount.toFixed(2)} ₺ — "${e.note}"</b> giderini silmeyi onaylıyor musunuz?`, '🗑️ Sil');
-      if (!ok) return;
-      e.status = 'cancelled';
-      st.auditFeed.unshift(`🗑️ Gider #${id} Silindi: ${e.amount.toFixed(2)} ₺ (${e.note})`);
-      renderSimulationSandbox();
-    }
-
-    async function simPatronTakeCash() {
-      const st = window._simState;
-      const amt = parseFloat(document.getElementById('sim-pw-amt')?.value || '0');
-      if (isNaN(amt) || amt <= 0) { showToast("⚠️ Tutar giriniz!"); return; }
-      const ok = await askUniversalConfirm('💸 Patron Nakit Çekimi', `Kasadan <b>${amt.toFixed(2)} ₺</b> Patron Nakit Çekimi yapılsın mı?`);
-      if (!ok) return;
-      st.patronWithdrawals = Number((st.patronWithdrawals + amt).toFixed(2));
-      st.auditFeed.unshift(`💸 Patron Kasadan Nakit Aldı: ${amt.toFixed(2)} ₺`);
-      renderSimulationSandbox();
-    }
-
-    async function simRunCloseCheck(finalize = false) {
-      const st = window._simState;
-      const tot = simComputeTotals();
-      const cCash = parseFloat(document.getElementById('sim-close-cash')?.value || '');
-      const ePos = parseFloat(document.getElementById('sim-close-pos')?.value || '');
-      const uCash = parseFloat(document.getElementById('sim-close-upper')?.value || '');
-      if (isNaN(cCash) || isNaN(ePos)) { showToast("⚠️ Sayılan nakit ve POS toplamını giriniz!"); return; }
-      const cashDiff = Number((cCash - tot.expectedCash).toFixed(2));
-      const posDiff = Number((ePos - tot.expectedPos).toFixed(2));
-      const hasDiff = (Math.abs(cashDiff) >= 0.01 || Math.abs(posDiff) >= 0.01);
-
-      if (!finalize) {
-        if (hasDiff) {
-          const msg = `⚠️ Girdiğiniz değerlerde fark var! (Nakit Farkı: ${cashDiff > 0 ? '+' : ''}${cashDiff.toFixed(2)} ₺, POS Farkı: ${posDiff > 0 ? '+' : ''}${posDiff.toFixed(2)} ₺). Lütfen kontrol sağlayınız!`;
-          simPushNotify('🚨 Gün Sonu Sayım Uyarısı (Simülasyon)', msg);
-          st.lastCloseResult = { ok: false, msg };
-        } else {
-          st.lastCloseResult = { ok: true, msg: '✅ Girdiğiniz nakit ve POS değerleri tam tutuyor! Bozuk parayı ayırıp günü kapatabilirsiniz.' };
+      // 2) Kasa Durumu & Sabah Açılışı
+      if (path === '/api/cash-day/summary' && method === 'GET') {
+        return simJsonResponse({ ok: true, summary: simBuildCashSummary(), role: 'calisan' });
+      }
+      if (path === '/api/cash-day/reconciliation' && method === 'POST') {
+        return simJsonResponse({
+          ok: true,
+          reconciliation: simBuildCashSummary(body.counted_cash, body.entered_pos_total),
+          role: 'calisan'
+        });
+      }
+      if (path === '/api/cash-day/open' && method === 'POST') {
+        const amt = Number(body.opening_amount || 0);
+        const expMorning = db.carryoverUpperCash;
+        if (body.check_carryover && expMorning != null && Math.abs(amt - expMorning) >= 0.01 && !body.confirm_mismatch) {
+          return simJsonResponse({
+            ok: false,
+            carryover_mismatch: true,
+            expected_morning_cash: expMorning,
+            message: `⚠️ Önceki akşam kasada bırakılan tutarla uyuşmuyor! Yanlış girdiniz, lütfen tekrar sayıp deneyiniz.`
+          }, 409);
         }
-        renderSimulationSandbox();
-        return;
+        if (expMorning != null && Math.abs(amt - expMorning) >= 0.01) {
+          simAddPatronPush(
+            '🚨 Sabah Kasa Uyuşmazlığı!',
+            `Önceki akşam üst çekmecede ${expMorning.toFixed(2)} ₺ bırakıldı, sabah çalışan ${amt.toFixed(2)} ₺ (${(amt - expMorning) >= 0 ? '+' : ''}${(amt - expMorning).toFixed(2)} ₺ fark) girerek günü açtı.`
+          );
+          simAddAuditEntry(`Sabah kasa uyuşmazlığı: Beklenen ${expMorning.toFixed(2)} ₺ → Girilen ${amt.toFixed(2)} ₺`);
+        } else {
+          simAddAuditEntry(`🌅 Sabah kasası tam denk açıldı: ${amt.toFixed(2)} ₺`);
+        }
+        db.day = {
+          status: 'open',
+          business_date: db.businessDate,
+          opening_amount: amt,
+          opened_by: 'Çalışan (Simülasyon)',
+          opened_at: `${db.businessDate} ${simNowTime()}`
+        };
+        updateSimTopBarUI();
+        return simJsonResponse({ ok: true, message: '✅ Sabah kasası onaylandı ve gün açıldı!', day: db.day });
       }
 
-      if (isNaN(uCash) || uCash < 0 || uCash > cCash) {
-        showToast("⚠️ Üst çekmecede bırakılacak geçerli bozuk para tutarını giriniz!");
-        return;
+      // 3) Satış Oluşturma & Son 5 İşlem
+      if (path === '/api/sales/recent' && method === 'GET') {
+        return simJsonResponse({ ok: true, sales: simGetRecent5(), has_firebase: true });
       }
-      const lCash = Number((cCash - uCash).toFixed(2));
-      const ok = await askUniversalConfirm(
-        '🔒 Simülasyon Gün Sonu Kapanışı',
-        `📦 <b>Çekmece Yönlendirmesi:</b><br>• Bütün paraları (<b>${lCash.toFixed(2)} ₺</b>) <b>ALT ÇEKMECEYE</b> koyunuz.<br>• Bozuk paraları (<b>${uCash.toFixed(2)} ₺</b>) <b>ÜST ÇEKMECEDE</b> bırakınız.`
-      );
-      if (!ok) return;
-      st.dayStatus = 'closed';
-      st.carryoverUpperCash = uCash;
-      simPushNotify(
-        hasDiff ? `🚨 Gün #${st.dayNumber} Farklı Kapatıldı! (Ciro: ${tot.totalRevenue.toFixed(2)} ₺)` : `📊 Gün #${st.dayNumber} Kapatıldı — Ciro: ${tot.totalRevenue.toFixed(2)} ₺`,
-        `Nakit Fark: ${cashDiff.toFixed(2)} ₺ · POS Fark: ${posDiff.toFixed(2)} ₺ · Alt Çekmece: ${lCash.toFixed(2)} ₺ · Üst Bozuk: ${uCash.toFixed(2)} ₺`
-      );
-      st.lastCloseResult = { ok: !hasDiff, msg: `🔒 Gün #${st.dayNumber} kapatıldı! Alt çekmeceye ${lCash.toFixed(2)} ₺ kaldırıldı, üst çekmecede yarına ${uCash.toFixed(2)} ₺ bırakıldı.` };
-      renderSimulationSandbox();
-    }
-
-    function simNextMorning() {
-      const st = window._simState;
-      st.dayNumber += 1;
-      st.dayStatus = 'not_open';
-      st.morningWarned = false;
-      st.openingCash = 0;
-      st.sales = [];
-      st.expenses = [];
-      st.patronWithdrawals = 0;
-      st.lastCloseResult = null;
-      renderSimulationSandbox();
-    }
-
-    function renderSimulationSandbox(morningAlertMsg = '') {
-      const feedEl = document.getElementById('sim-patron-push-feed');
-      const box = document.getElementById('sim-workspace-container');
-      if (!box || !feedEl) return;
-      const st = window._simState;
-      const tot = simComputeTotals();
-      const isEmp = (st.viewRole === 'employee');
-
-      feedEl.innerHTML = `
-        <div style="font-size:0.84rem; font-weight:900; color:#EC4899; margin-bottom:6px;">📱 Patrona Giden Canlı Bildirim Simülasyonu</div>
-        ${st.pushFeed.slice(0, 4).map(p => `<div style="font-size:0.78rem; padding:4px 0; border-bottom:1px dashed var(--border);"><b>[${p.time}] ${p.title}:</b> ${p.body}</div>`).join('')}
-      `;
-
-      const patronSecretBar = !isEmp ? `
-        <div class="card" style="margin-bottom:12px; background:rgba(139,92,246,0.1); border:1px solid #8B5CF6;">
-          <div style="font-size:0.84rem; font-weight:900; color:#8B5CF6; margin-bottom:6px;">👑 Patron Arka Plan Özeti (Çalışan Gözünde Bu Kutu Gizlidir!)</div>
-          <div style="display:flex; gap:14px; flex-wrap:wrap; font-size:0.82rem;">
-            <span>Sabah Kasa: <b>${st.openingCash.toFixed(2)} ₺</b></span>
-            <span>Beklenen Kasa: <b style="color:#10B981;">${tot.expectedCash.toFixed(2)} ₺</b></span>
-            <span>Beklenen POS: <b style="color:#3B82F6;">${tot.expectedPos.toFixed(2)} ₺</b></span>
-            <span>Patron Çekimi: <b>−${st.patronWithdrawals.toFixed(2)} ₺</b></span>
-            <span>Toplam Ciro: <b style="color:var(--accent);">${tot.totalRevenue.toFixed(2)} ₺</b></span>
-          </div>
-          ${st.auditFeed.length ? `<div style="margin-top:8px; padding-top:6px; border-top:1px dashed var(--border); font-size:0.75rem;"><b>📝 Silinen & Düzenlenen Kayıt İzleri:</b><br>${st.auditFeed.slice(0, 6).join('<br>')}</div>` : ''}
-        </div>
-      ` : `
-        <div class="card" style="margin-bottom:12px; padding:10px 14px; border:1px solid rgba(16,185,129,0.4);">
-          <b style="color:#10B981;">👤 Çalışan Ekranı (Gün #${st.dayNumber})</b> — <span style="font-size:0.78rem; color:var(--text-muted);">Kasadaki beklenen para ve günlük ciro çalışandan gizlenmiştir.</span>
-        </div>
-      `;
-
-      if (st.dayStatus === 'not_open') {
-        box.innerHTML = patronSecretBar + `
-          <div class="card" style="border:2px solid #10B981;">
-            <h3 style="margin:0 0 8px; color:#10B981;">🌅 Adım 1: Sabah Gün Başını Al (Gün #${st.dayNumber})</h3>
-            <div style="font-size:0.82rem; color:var(--text-muted); margin-bottom:10px;">
-              ${!isEmp ? `👑 Patron İpucu: Önceki akşam üst çekmecede bırakılan bozuk para <b>${st.carryoverUpperCash.toFixed(2)} ₺</b>.` : `Üst çekmecedeki bozuk parayı sayıp giriniz.`}
-            </div>
-            ${morningAlertMsg ? `<div style="padding:10px; border-radius:10px; background:rgba(239,68,68,0.16); border:1.5px solid #EF4444; color:#EF4444; font-weight:800; font-size:0.82rem; margin-bottom:10px;">${morningAlertMsg}</div>` : ''}
-            <div style="display:flex; gap:8px; flex-wrap:wrap;">
-              <input type="number" id="sim-morning-input" placeholder="Sayılan kasa tutarı (Örn: önce 250, sonra ${st.carryoverUpperCash})" style="flex:1; min-width:200px; padding:11px; font-weight:800;">
-              <button type="button" class="btn" style="width:auto; padding:11px 20px; background:#10B981; color:#fff; font-weight:900;" onclick="simOpenMorning()">🔓 Sabah Kasasını Onayla & Aç</button>
-            </div>
-          </div>
-        `;
-        return;
+      if ((path === '/api/sales' || path === '/api/sales/online') && method === 'POST') {
+        if (!db.day || db.day.status !== 'open') {
+          if (db.day?.status === 'closed') {
+            return simJsonResponse({ ok: false, day_closed: true, message: '🔒 Gün kapatılmıştır! Satış girilemez.' }, 409);
+          }
+          return simJsonResponse({ ok: false, day_not_open: true, message: '⚠️ Önce sabah kasasını girerek günü açınız!' }, 409);
+        }
+        const pm = String(body.payment_method || (path.endsWith('/online') ? 'kart' : 'nakit')).toLowerCase();
+        const total = Number(body.total_amount || 0);
+        let custName = (body.customer_name || '').trim();
+        if (body.customer_id) {
+          const foundC = db.customers.find(c => Number(c.id) === Number(body.customer_id));
+          if (foundC) custName = foundC.name;
+        }
+        if (pm === 'veresiye') {
+          let cObj = db.customers.find(c => c.name.toLowerCase() === custName.toLowerCase());
+          if (!cObj) {
+            cObj = { id: db.nextId++, name: custName || 'Veresiye Müşteri', phone: '', balance: 0 };
+            db.customers.push(cObj);
+          }
+          cObj.balance = Number((cObj.balance + total).toFixed(2));
+          custName = cObj.name;
+        }
+        const items = Array.isArray(body.items) ? body.items : [];
+        items.forEach(it => {
+          const p = db.products.find(x => Number(x.id) === Number(it.product_id));
+          if (p) p.stock_quantity = Math.max(0, Number((Number(p.stock_quantity || 0) - Number(it.quantity || 1)).toFixed(3)));
+        });
+        const saleId = db.nextId++;
+        const saleRec = {
+          id: saleId,
+          orderSeq: saleId,
+          sold_at: `${db.businessDate} ${simNowTime()}`,
+          channel: path.endsWith('/online') ? 'internet' : 'magaza',
+          payment_method: pm,
+          customer_name: custName || null,
+          total_amount: total,
+          items,
+          status: 'active'
+        };
+        db.sales.unshift(saleRec);
+        rebuildPOSProductPickerFromCache(db.products);
+        simAddAuditEntry(`🛒 Satış #${saleId}: ${total.toFixed(2)} ₺ (${pm.toUpperCase()}${custName ? ' - ' + custName : ''})`);
+        return simJsonResponse({ ok: true, message: '✅ Satış tamamlandı!', sale_id: saleId, recent_sales: simGetRecent5(), has_firebase: true });
       }
 
-      if (st.dayStatus === 'closed') {
-        box.innerHTML = patronSecretBar + `
-          <div class="card" style="border:2px solid #6366F1; text-align:center; padding:22px;">
-            <h3 style="margin:0 0 8px; color:#6366F1;">${st.lastCloseResult?.msg || 'Gün kapatıldı.'}</h3>
-            <p style="font-size:0.84rem; color:var(--text-muted);">Şimdi ertesi sabaha geçerek üst çekmecede bırakılan <b>${st.carryoverUpperCash.toFixed(2)} ₺</b> bozuk paranın sabah kontrolünü test edebilirsiniz!</p>
-            <button type="button" class="btn" style="width:auto; padding:12px 24px; background:linear-gradient(135deg, #10B981, #059669); color:#fff; font-weight:900;" onclick="simNextMorning()">⏭️ Ertesi Sabaha Geç (Sabah Kasa Devrini Test Et)</button>
-          </div>
-        `;
-        return;
+      // 4) Son 5 İşlemden Satış Düzenleme & İptal Etme
+      if (path.startsWith('/api/pos/recent-sales/') && path.endsWith('/update') && method === 'POST') {
+        const saleId = parseInt(path.split('/')[4]);
+        const s = db.sales.find(x => x.id === saleId && x.status !== 'cancelled');
+        if (!s) return simJsonResponse({ ok: false, message: 'Satış bulunamadı!' }, 404);
+        const oldSummary = `${s.payment_method.toUpperCase()} ${Number(s.total_amount).toFixed(2)} ₺`;
+        if (s.payment_method === 'veresiye' && s.customer_name) {
+          const oldC = db.customers.find(c => c.name === s.customer_name);
+          if (oldC) oldC.balance = Math.max(0, Number((oldC.balance - Number(s.total_amount)).toFixed(2)));
+        }
+        s.total_amount = Number(body.total_amount ?? s.total_amount);
+        s.payment_method = String(body.payment_method || s.payment_method).toLowerCase();
+        if (s.payment_method === 'veresiye') {
+          const cName = (body.customer_name || s.customer_name || 'Müşteri').trim();
+          s.customer_name = cName;
+          let newC = db.customers.find(c => c.name.toLowerCase() === cName.toLowerCase());
+          if (!newC) { newC = { id: db.nextId++, name: cName, phone: '', balance: 0 }; db.customers.push(newC); }
+          newC.balance = Number((newC.balance + s.total_amount).toFixed(2));
+        } else if (body.customer_name !== undefined) {
+          s.customer_name = body.customer_name || null;
+        }
+        simAddAuditEntry(`✏️ Satış #${saleId} Düzenlendi: ${oldSummary} → ${s.payment_method.toUpperCase()} ${s.total_amount.toFixed(2)} ₺`);
+        return simJsonResponse({ ok: true, message: '✅ Satış fişi güncellendi.', recent_sales: simGetRecent5() });
+      }
+      if (path.startsWith('/api/pos/recent-sales/') && path.endsWith('/cancel') && method === 'POST') {
+        const saleId = parseInt(path.split('/')[4]);
+        const s = db.sales.find(x => x.id === saleId && x.status !== 'cancelled');
+        if (!s) return simJsonResponse({ ok: false, message: 'Satış bulunamadı!' }, 404);
+        s.status = 'cancelled';
+        if (s.payment_method === 'veresiye' && s.customer_name) {
+          const cObj = db.customers.find(c => c.name === s.customer_name);
+          if (cObj) cObj.balance = Math.max(0, Number((cObj.balance - Number(s.total_amount)).toFixed(2)));
+        }
+        (s.items || []).forEach(it => {
+          const p = db.products.find(x => Number(x.id) === Number(it.product_id));
+          if (p) p.stock_quantity = Number((Number(p.stock_quantity || 0) + Number(it.quantity || 1)).toFixed(3));
+        });
+        rebuildPOSProductPickerFromCache(db.products);
+        simAddAuditEntry(`🗑️ Satış #${saleId} İptal Edildi: ${Number(s.total_amount).toFixed(2)} ₺ (${s.payment_method.toUpperCase()})`);
+        return simJsonResponse({ ok: true, message: '🗑️ Satış iptal edildi ve stok/bakiye geri alındı.', recent_sales: simGetRecent5() });
+      }
+      if (path.startsWith('/api/pos/recent-collections/') && path.endsWith('/cancel') && method === 'POST') {
+        const colId = parseInt(path.split('/')[4]);
+        const col = db.collections.find(x => x.id === colId && x.status !== 'cancelled');
+        if (!col) return simJsonResponse({ ok: false, message: 'Tahsilat bulunamadı!' }, 404);
+        col.status = 'cancelled';
+        const cObj = db.customers.find(c => Number(c.id) === Number(col.customer_id));
+        if (cObj) cObj.balance = Number((cObj.balance + col.amount + (col.discount || 0)).toFixed(2));
+        simAddAuditEntry(`🗑️ Veresiye Tahsilatı #${colId} İptal Edildi: ${col.customer_name} (${col.amount.toFixed(2)} ₺)`);
+        return simJsonResponse({ ok: true, message: '🗑️ Veresiye tahsilatı iptal edildi.', recent_sales: simGetRecent5() });
       }
 
-      const activeRecent = st.sales.filter(s => s.status !== 'cancelled').slice(0, 5);
-      const activeExps = st.expenses.filter(e => e.status !== 'cancelled');
+      // 5) Veresiye Müşterileri & Ödeme Alma (+ Kalan Borcu Sıfırlama)
+      if (path === '/api/credit/customers' && method === 'GET') {
+        const sorted = [...db.customers].sort((a, b) => b.balance - a.balance);
+        const totalDebt = sorted.reduce((acc, c) => acc + Math.max(0, c.balance), 0);
+        return simJsonResponse({ ok: true, customers: sorted, total_debt: totalDebt, total_credit: 0 });
+      }
+      if (path === '/api/credit/customers' && method === 'POST') {
+        const name = String(body.name || '').trim();
+        if (!name) return simJsonResponse({ ok: false, message: 'Müşteri adı zorunludur!' }, 400);
+        let cObj = db.customers.find(c => c.name.toLowerCase() === name.toLowerCase());
+        if (!cObj) {
+          cObj = { id: db.nextId++, name, phone: body.phone || '', balance: 0 };
+          db.customers.push(cObj);
+        }
+        return simJsonResponse({ ok: true, message: 'Müşteri eklendi.', customer: cObj });
+      }
+      if (path === '/api/credit/collections' && method === 'POST') {
+        if (!db.day || db.day.status !== 'open') {
+          return simJsonResponse({ ok: false, day_not_open: true, message: '⚠️ Önce sabah kasasını girerek günü açınız!' }, 409);
+        }
+        const cObj = db.customers.find(c => Number(c.id) === Number(body.customer_id));
+        if (!cObj) return simJsonResponse({ ok: false, message: 'Müşteri bulunamadı!' }, 404);
+        const amt = Number(body.amount || 0);
+        const pm = body.payment_method === 'kart' ? 'kart' : 'nakit';
+        const rem = Math.max(0, Number((cObj.balance - amt).toFixed(2)));
+        const disc = (body.clear_remaining_debt && rem > 0) ? rem : 0;
+        cObj.balance = Math.max(0, Number((cObj.balance - amt - disc).toFixed(2)));
+        const colId = db.nextId++;
+        db.collections.unshift({
+          id: colId,
+          orderSeq: colId,
+          customer_id: cObj.id,
+          customer_name: cObj.name,
+          amount: amt,
+          discount: disc,
+          payment_method: pm,
+          note: body.note || '',
+          created_at: `${db.businessDate} ${simNowTime()}`,
+          status: 'active'
+        });
+        simAddAuditEntry(`💵 Veresiye Ödemesi Alındı: ${cObj.name} — ${amt.toFixed(2)} ₺ (${pm === 'kart' ? 'POS' : 'Nakit'})${disc > 0 ? ` + ${disc.toFixed(2)} ₺ fark silinip borç sıfırlandı` : ''}`);
+        return simJsonResponse({
+          ok: true,
+          message: disc > 0
+            ? `✅ ${amt.toFixed(2)} ₺ tahsil edildi, kalan ${disc.toFixed(2)} ₺ silinerek ${cObj.name} borcu sıfırlandı!`
+            : `✅ ${cObj.name} müşterisinden ${amt.toFixed(2)} ₺ tahsilat alındı.`,
+          recent_sales: simGetRecent5()
+        });
+      }
 
-      box.innerHTML = patronSecretBar + `
-        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:12px;">
-          <!-- SATIŞ EKLE -->
-          <div class="card">
-            <h3 style="margin:0 0 10px; font-size:1rem;">🛒 1) Satış Yap (Onay Pencereli)</h3>
-            <div style="display:flex; flex-direction:column; gap:8px;">
-              <input type="text" id="sim-sale-prod" value="Yumurta (30'lu)" placeholder="Ürün adı" style="padding:9px;">
-              <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-                <input type="number" id="sim-sale-qty" value="2" min="1" placeholder="Adet" style="padding:9px; font-weight:700;">
-                <input type="number" id="sim-sale-total" value="360" step="0.01" placeholder="Toplam ₺" style="padding:9px; font-weight:800;">
-              </div>
-              <select id="sim-sale-pm" onchange="document.getElementById('sim-sale-cust').style.display=(this.value==='veresiye'?'block':'none')" style="padding:9px; border-radius:8px; border:1px solid var(--border); background:var(--card-subtle); color:var(--text); font-weight:800;">
-                <option value="kart">💳 POS (Kart)</option>
-                <option value="nakit">💵 Nakit</option>
-                <option value="veresiye">📒 Veresiye</option>
-              </select>
-              <input type="text" id="sim-sale-cust" placeholder="Müşteri adı (Örn: Nesrin Abla)" style="display:none; padding:9px;">
-              <button type="button" class="btn" style="background:#10B981; color:#fff; font-weight:900; padding:12px;" onclick="simStartSale()">✅ SATIŞI TAMAMLA</button>
-            </div>
-          </div>
+      // 6) Gider Ekle / Düzenle / Sil & Patron Hızlı Nakit Çekimi
+      if (path === '/api/cash-day/update-values' && method === 'POST') {
+        const newExps = Array.isArray(body.new_expenses) ? body.new_expenses : [];
+        newExps.forEach(ex => {
+          const eid = db.nextId++;
+          db.expenses.unshift({
+            id: eid,
+            title: ex.title,
+            amount: Number(ex.amount || 0),
+            payment_method: ex.payment_method === 'kart' ? 'kart' : 'nakit',
+            status: 'active'
+          });
+          simAddAuditEntry(`🧾 Gider Eklendi (#${eid}): ${Number(ex.amount).toFixed(2)} ₺ — "${ex.title}"`);
+        });
+        return simJsonResponse({ ok: true, message: '✅ Gider kaydedildi.', summary: simBuildCashSummary() });
+      }
+      if (path.startsWith('/api/pos/expenses/') && path.endsWith('/update') && method === 'POST') {
+        const expId = parseInt(path.split('/')[4]);
+        const ex = db.expenses.find(x => x.id === expId && x.status !== 'cancelled');
+        if (!ex) return simJsonResponse({ ok: false, message: 'Gider bulunamadı!' }, 404);
+        const oldTxt = `${ex.amount.toFixed(2)} ₺ ("${ex.title}")`;
+        ex.amount = Number(body.amount ?? ex.amount);
+        ex.title = String(body.title || ex.title).trim();
+        ex.payment_method = body.payment_method === 'kart' ? 'kart' : 'nakit';
+        simAddAuditEntry(`✏️ Gider #${expId} Düzenlendi: ${oldTxt} → ${ex.amount.toFixed(2)} ₺ ("${ex.title}")`);
+        return simJsonResponse({ ok: true, message: '✅ Gider güncellendi.' });
+      }
+      if (path.startsWith('/api/pos/expenses/') && path.endsWith('/cancel') && method === 'POST') {
+        const expId = parseInt(path.split('/')[4]);
+        const ex = db.expenses.find(x => x.id === expId && x.status !== 'cancelled');
+        if (!ex) return simJsonResponse({ ok: false, message: 'Gider bulunamadı!' }, 404);
+        ex.status = 'cancelled';
+        simAddAuditEntry(`🗑️ Gider #${expId} Silindi: ${ex.amount.toFixed(2)} ₺ ("${ex.title}")`);
+        return simJsonResponse({ ok: true, message: '🗑️ Gider silindi (Patron denetim ekranına işlendi).' });
+      }
+      if (path === '/api/pos/patron-withdraw' && method === 'POST') {
+        const amt = Number(body.amount || 0);
+        db.patronWithdrawals = Number((db.patronWithdrawals + amt).toFixed(2));
+        db.movements.unshift({
+          id: db.nextId++,
+          movement_type: 'kasa_cikis',
+          category: 'patron_cekis',
+          amount: amt,
+          description: 'Patron kasadan nakit aldı',
+          created_by: 'Patron',
+          movement_date: `${db.businessDate} ${simNowTime()}`,
+          status: 'active'
+        });
+        simAddAuditEntry(`💸 Patron Nakit Aldı: −${amt.toFixed(2)} ₺ (Kasa beklentisinden düşüldü, çalışandan gizli)`);
+        return simJsonResponse({ ok: true, message: `💸 ${amt.toFixed(2)} ₺ Patron nakit çekimi kaydedildi.` });
+      }
 
-          <!-- SON 5 İŞLEM -->
-          <div class="card">
-            <h3 style="margin:0 0 10px; font-size:1rem;">🕒 Son 5 İşlem (Düzenle & İptal)</h3>
-            ${!activeRecent.length ? '<div style="font-size:0.8rem; color:var(--text-muted);">Henüz işlem yok.</div>' : activeRecent.map(s => `
-              <div style="display:flex; justify-content:space-between; align-items:center; padding:6px 0; border-bottom:1px dashed var(--border); font-size:0.8rem;">
-                <div><b>#${s.id}</b> ${s.qty}x ${s.item} (${s.pm.toUpperCase()}) — <b>${s.amount.toFixed(2)} ₺</b></div>
-                <div style="display:flex; gap:4px;">
-                  ${s.type === 'sale' ? `<button type="button" class="btn btn-secondary" style="width:auto; padding:3px 7px; font-size:0.7rem; color:#3B82F6;" onclick="simEditSale(${s.id})">✏️</button>` : ''}
-                  <button type="button" class="btn btn-secondary" style="width:auto; padding:3px 7px; font-size:0.7rem; color:var(--danger);" onclick="simCancelItem(${s.id})">🗑️</button>
-                </div>
-              </div>
-            `).join('')}
-          </div>
+      // 7) Gün Sonu Tek Butonlu Kör Kontrol & Kapanış (+ Her Durumda Patron Bildirimi!)
+      if (path === '/api/cash-day/check-blind' && method === 'POST') {
+        const cCash = Number(body.counted_cash || 0);
+        const ePos = Number(body.entered_pos_total || 0);
+        const insist = !!body.insist;
+        const s = simBuildCashSummary(cCash, ePos);
+        const cCmp = s.comparison.cash;
+        const pCmp = s.comparison.pos;
+        const hasDiff = !!s.has_difference;
 
-          <!-- VERESİYE ÖDEMESİ AL (+ BORÇ SIFIRLAMA) -->
-          <div class="card">
-            <h3 style="margin:0 0 10px; font-size:1rem; color:#059669;">💵 2) Veresiye Ödemesi Al</h3>
-            <div style="display:flex; flex-direction:column; gap:8px;">
-              <select id="sim-col-cust" style="padding:9px; border-radius:8px; border:1px solid var(--border); background:var(--card-subtle); color:var(--text); font-weight:700;">
-                ${st.customers.map(c => `<option value="${c.name}">${c.name} — Borç: ${c.debt.toFixed(2)} ₺</option>`).join('')}
-              </select>
-              <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-                <input type="number" id="sim-col-amt" placeholder="Örn: 2000 veya 350" style="padding:9px; font-weight:800;">
-                <select id="sim-col-pm" style="padding:9px; border-radius:8px; border:1px solid var(--border); background:var(--card-subtle); color:var(--text); font-weight:700;">
-                  <option value="nakit">💵 Nakit</option>
-                  <option value="kart">💳 POS</option>
-                </select>
-              </div>
-              <label style="font-size:0.78rem; font-weight:800; color:#059669; display:flex; align-items:center; gap:6px; cursor:pointer;">
-                <input type="checkbox" id="sim-col-clear" style="width:16px; height:16px;"> Kalan küçük farkı sil ve borcunu sıfırla (Örn: 360 borca 350 alındı)
-              </label>
-              <button type="button" class="btn" style="background:#059669; color:#fff; font-weight:900; padding:11px;" onclick="simCollectCredit()">💵 Veresiye Ödemesi Al</button>
-            </div>
-          </div>
+        const warnings = [];
+        if (cCmp.status === 'shortage') warnings.push(`Nakit kasada ${Math.abs(cCmp.diff).toFixed(2)} ₺ AÇIK (eksik) var`);
+        else if (cCmp.status === 'surplus') warnings.push(`Nakit kasada +${cCmp.diff.toFixed(2)} ₺ FAZLALIK var`);
+        if (pCmp.status === 'shortage') warnings.push(`POS toplamında ${Math.abs(pCmp.diff).toFixed(2)} ₺ AÇIK (eksik) var`);
+        else if (pCmp.status === 'surplus') warnings.push(`POS toplamında +${pCmp.diff.toFixed(2)} ₺ FAZLALIK var`);
 
-          <!-- GİDER EKLE/DÜZENLE/SİL & PATRON NAKİT ALDI -->
-          <div class="card">
-            <h3 style="margin:0 0 10px; font-size:1rem; color:#D97706;">🧾 3) Gider Ekle/Düzenle & 💸 Patron Nakit Aldı</h3>
-            <div style="display:flex; gap:6px; margin-bottom:8px; flex-wrap:wrap;">
-              <input type="number" id="sim-exp-amt" placeholder="Tutar (Örn: 500)" style="flex:0.7; min-width:90px; padding:8px; font-weight:800;">
-              <input type="text" id="sim-exp-note" placeholder="Neye gitti? (Örn: Ekmek)" style="flex:1.2; min-width:120px; padding:8px;">
-              <select id="sim-exp-pm" style="padding:8px; border-radius:8px; border:1px solid var(--border); background:var(--card-subtle); color:var(--text);">
-                <option value="nakit">💵 Nakit</option>
-                <option value="kart">💳 Kart</option>
-              </select>
-              <button type="button" class="btn" style="width:auto; padding:8px 12px; background:#F59E0B; color:#fff; font-weight:800;" onclick="simAddExpense()">➕ Gider</button>
-            </div>
-            ${activeExps.map(e => `
-              <div style="display:flex; justify-content:space-between; align-items:center; padding:4px 0; border-bottom:1px dashed var(--border); font-size:0.78rem;">
-                <span><b>${e.amount.toFixed(2)} ₺</b> — ${e.note} (${e.pm})</span>
-                <div style="display:flex; gap:4px;">
-                  <button type="button" class="btn btn-secondary" style="width:auto; padding:2px 7px; font-size:0.7rem; color:#3B82F6;" onclick="simEditExpense(${e.id})">✏️ Düzenle</button>
-                  <button type="button" class="btn btn-secondary" style="width:auto; padding:2px 7px; font-size:0.7rem; color:var(--danger);" onclick="simDeleteExpense(${e.id})">🗑️ Sil</button>
-                </div>
-              </div>
-            `).join('')}
-            <div style="margin-top:10px; padding-top:8px; border-top:1px solid var(--border); display:flex; gap:6px;">
-              <input type="number" id="sim-pw-amt" placeholder="Patron aldı ₺ (Örn: 1000)" style="flex:1; padding:8px; font-weight:800;">
-              <button type="button" class="btn" style="width:auto; padding:8px 12px; background:#8B5CF6; color:#fff; font-weight:800;" onclick="simPatronTakeCash()">💸 Patron Aldı</button>
-            </div>
-          </div>
-        </div>
+        let empMsg = '✅ Girdiğiniz nakit ve POS değerleri tam tutuyor! Lütfen bütün parayı ve bozuk parayı ayırınız.';
+        if (hasDiff) {
+          empMsg = insist
+            ? '📲 Girdiğiniz değerler patrona bildirilerek yollanıyor. Lütfen bozuk para ve bütün parayı ayırınız!'
+            : `⚠️ Girdiğiniz değerlerde fark tespit edildi: ${warnings.join(', ')}. Lütfen tekrar kontrol sağlayınız!`;
+          if (insist) {
+            simAddPatronPush(
+              '🚨 Çalışan Farklı Sayımı Onayladı!',
+              `Sistem ile çalışanın girdiği tutar arasında Nakit: ${cCmp.diff >= 0 ? '+' : ''}${cCmp.diff.toFixed(2)} ₺, POS: ${pCmp.diff >= 0 ? '+' : ''}${pCmp.diff.toFixed(2)} ₺ fark var.`
+            );
+          }
+        }
+        return simJsonResponse({
+          ok: true,
+          has_difference: hasDiff,
+          insisted: insist,
+          cash_status: cCmp.status,
+          cash_diff: cCmp.diff,
+          pos_status: pCmp.status,
+          pos_diff: pCmp.diff,
+          employee_message: empMsg
+        });
+      }
 
-        <!-- GÜN SONU AL & ALT/ÜST ÇEKMECE AYRIMI -->
-        <div class="card" style="margin-top:12px; border:2px solid #6366F1;">
-          <h3 style="margin:0 0 10px; font-size:1.02rem; color:#6366F1;">📊 4) Gün Sonu Al (Kör Sayım & Alt/Üst Çekmece Yönlendirmesi)</h3>
-          <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:10px; margin-bottom:10px;">
-            <div>
-              <label style="font-size:0.76rem; font-weight:800;">💵 Kasadaki Toplam Nakit (₺)</label>
-              <input type="number" id="sim-close-cash" placeholder="Bozuklar dahil tüm kasa" style="width:100%; padding:10px; font-weight:900;">
-            </div>
-            <div>
-              <label style="font-size:0.76rem; font-weight:800;">💳 POS Gün Sonu Toplamı (₺)</label>
-              <input type="number" id="sim-close-pos" placeholder="POS Z raporu" style="width:100%; padding:10px; font-weight:900;">
-            </div>
-            <div>
-              <label style="font-size:0.76rem; font-weight:800; color:#059669;">🪙 Üst Çekmecede Bırakılan Bozuk (₺)</label>
-              <input type="number" id="sim-close-upper" value="270" placeholder="Örn: 270" style="width:100%; padding:10px; font-weight:900;">
-            </div>
-          </div>
-          ${st.lastCloseResult ? `<div style="padding:10px 12px; border-radius:10px; margin-bottom:10px; font-weight:800; font-size:0.84rem; background:${st.lastCloseResult.ok ? 'rgba(16,185,129,0.16)' : 'rgba(239,68,68,0.16)'}; color:${st.lastCloseResult.ok ? '#059669' : '#EF4444'};">${st.lastCloseResult.msg}</div>` : ''}
-          <div style="display:flex; gap:10px; flex-wrap:wrap;">
-            <button type="button" class="btn" style="flex:1; background:#0EA5E9; color:#fff; font-weight:900; padding:12px;" onclick="simRunCloseCheck(false)">🔍 Açık / Fazlalık Kontrol Et</button>
-            <button type="button" class="btn" style="flex:1.3; background:linear-gradient(135deg, #4F46E5, #6366F1); color:#fff; font-weight:900; padding:12px;" onclick="simRunCloseCheck(true)">🔒 Gün Sonunu Tamamla & Çekmeceye Ayır</button>
-          </div>
-        </div>
-      `;
+      if (path === '/api/cash-day/close' && method === 'POST') {
+        const cCash = Number(body.counted_cash || 0);
+        const ePos = Number(body.entered_pos_total || 0);
+        const uCash = Number(body.upper_drawer_cash || 0);
+        const lCash = Number(body.lower_drawer_cash ?? Math.max(0, cCash - uCash));
+        if (Math.abs((lCash + uCash) - cCash) > 0.05) {
+          return simJsonResponse({
+            ok: false,
+            message: `Bütün para (${lCash.toFixed(2)} ₺) ile bozuk para (${uCash.toFixed(2)} ₺) toplamı, kasadaki nakit tutarına (${cCash.toFixed(2)} ₺) eşit olmalıdır!`
+          }, 400);
+        }
+
+        const pre = simBuildCashSummary(cCash, ePos);
+        const cDiff = pre.comparison.cash.diff;
+        const pDiff = pre.comparison.pos.diff;
+        const hasDiff = pre.has_difference;
+        const totRev = pre.total_revenue;
+
+        db.day.status = 'closed';
+        db.day.closed_by = 'Çalışan (Simülasyon)';
+        db.day.closed_at = `${db.businessDate} ${simNowTime()}`;
+        db.day.counted_cash = cCash;
+        db.day.entered_pos_total = ePos;
+        db.day.upper_drawer_cash = uCash;
+        db.day.lower_drawer_cash = lCash;
+        db.day.closing_note = body.closing_note || '';
+        db.carryoverUpperCash = uCash;
+
+        let pushTitle = '';
+        let pushBody = '';
+        if (hasDiff) {
+          const parts = [];
+          if (Math.abs(cDiff) >= 0.01) {
+            parts.push(`${cDiff >= 0 ? '+' : ''}${cDiff.toFixed(2)} ₺ fark var (${cDiff < 0 ? 'Nakit eksik' : 'Sistem eksik / Kasada fazla'})`);
+          }
+          if (Math.abs(pDiff) >= 0.01) {
+            parts.push(`POS ${pDiff >= 0 ? '+' : ''}${pDiff.toFixed(2)} ₺ fark var (${pDiff < 0 ? 'POS eksik' : 'Sistem eksik / POS fazla'})`);
+          }
+          pushTitle = `🚨 Gün Sonu Bildirimi — ${totRev.toFixed(2)} ₺ İş (Fark Var)`;
+          pushBody = `Bugün ${totRev.toFixed(2)} ₺ tutarlık iş oldu; ancak sistem ile çalışanın parası arasında ${parts.join(' ve ')}. Alt Çekmece (Bütün Para): ${lCash.toFixed(2)} ₺ · Üst Çekmece (Bozuk Para): ${uCash.toFixed(2)} ₺.`;
+        } else {
+          pushTitle = `📊 Gün Sonu Bildirimi — ${totRev.toFixed(2)} ₺ İş (Tam Denk)`;
+          pushBody = `Bugün ${totRev.toFixed(2)} ₺ tutarlık iş oldu. Sistem ile çalışanın parası arasında 0.00 ₺ fark var (Tam denk). Alt Çekmece (Bütün Para): ${lCash.toFixed(2)} ₺ · Üst Çekmece (Bozuk Para): ${uCash.toFixed(2)} ₺.`;
+        }
+
+        simAddPatronPush(pushTitle, pushBody);
+        const finalSummary = simBuildCashSummary(cCash, ePos);
+        return simJsonResponse({
+          ok: true,
+          message: '✅ Gün sonu başarıyla tamamlandı ve Patrona bildirildi!',
+          reconciliation: finalSummary,
+          patron_notification: { title: pushTitle, body: pushBody }
+        });
+      }
+
+      return simJsonResponse({ ok: true });
     }
 
     async function loadAuditLogs() {

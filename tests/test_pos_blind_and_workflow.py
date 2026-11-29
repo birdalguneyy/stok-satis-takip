@@ -255,6 +255,63 @@ class TestPosBlindAndWorkflow(unittest.TestCase):
         self.assertIn("EXPENSE_UPDATE", mod_actions)
         self.assertIn("SALE_POS_UPDATE", mod_actions)
 
+    def test_single_button_insist_drawer_split_and_patron_notifications(self):
+        """Tek buton kontrol + ısrar + bütün/bozuk para toplam doğrulaması + eksi/artı/denk Patron bildirim metinleri."""
+        self.client.post("/api/cash-day/open", headers=self.staff_headers, json={"opening_amount": 300.0})
+        self.client.post(
+            "/api/sales",
+            headers=self.staff_headers,
+            json={
+                "items": [{"product_id": 801, "product_name": "Yumurta 30lu", "barcode": "8690801", "unit_price": 700.0, "quantity": 1, "subtotal": 700.0}],
+                "total_amount": 700.0,
+                "payment_method": "nakit",
+                "idempotency_key": "sale_700_insist",
+            },
+        )
+        # Beklenen nakit = 300 + 700 = 1000 TL, Ciro = 700 TL.
+        # Çalışan ısrarla 950 TL onaylarsa 'patrona bildirilerek yollanıyor' mesajı dönmeli:
+        r_ins = self.client.post(
+            "/api/cash-day/check-blind",
+            headers=self.staff_headers,
+            json={"counted_cash": 950.0, "entered_pos_total": 0.0, "insist": True},
+        ).get_json()
+        self.assertTrue(r_ins["has_difference"])
+        self.assertTrue(r_ins["insisted"])
+        self.assertIn("patrona bildirilerek yollanıyor", r_ins["employee_message"])
+
+        # Bütün para (700) + Bozuk para (200) = 900 != 950 ise reddetmeli:
+        r_bad_split = self.client.post(
+            "/api/cash-day/close",
+            headers=self.staff_headers,
+            json={
+                "counted_cash": 950.0,
+                "entered_pos_total": 0.0,
+                "lower_drawer_cash": 700.0,
+                "upper_drawer_cash": 200.0,
+                "confirm_insist": True,
+            },
+        )
+        self.assertEqual(r_bad_split.status_code, 400)
+
+        # Doğru ayrım: Bütün para (700) + Bozuk para (250) = 950 -> notsuz confirm_insist ile kapanmalı ve -50 (Nakit eksik) bildirimi üretmeli!
+        r_close = self.client.post(
+            "/api/cash-day/close",
+            headers=self.staff_headers,
+            json={
+                "counted_cash": 950.0,
+                "entered_pos_total": 0.0,
+                "lower_drawer_cash": 700.0,
+                "upper_drawer_cash": 250.0,
+                "confirm_insist": True,
+            },
+        )
+        self.assertEqual(r_close.status_code, 200)
+        cj = r_close.get_json()
+        self.assertIn("700.00 ₺ tutarlık iş oldu", cj["patron_notification"]["body"])
+        self.assertIn("-50.00 ₺ fark var (Nakit eksik)", cj["patron_notification"]["body"])
+        self.assertIn("Alt Çekmece (Bütün Para): 700.00 ₺", cj["patron_notification"]["body"])
+        self.assertIn("Üst Çekmece (Bozuk Para): 250.00 ₺", cj["patron_notification"]["body"])
+
 
 if __name__ == "__main__":
     unittest.main()

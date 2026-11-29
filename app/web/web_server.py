@@ -2221,14 +2221,25 @@ def check_blind_cash_day_route():
     elif pos_cmp["status"] == "surplus":
         warnings.append(f"POS toplamında +{float(pos_cmp['diff']):.2f} ₺ FAZLALIK var")
 
+    insist = bool(data.get("insist", False))
     if has_diff:
-        emp_msg = f"⚠️ Girdiğiniz değerlerde fark tespit edildi: {', '.join(warnings)}. Lütfen tekrar kontrol sağlayınız!"
+        if insist:
+            emp_msg = "📲 Girdiğiniz değerler patrona bildirilerek yollanıyor. Lütfen bozuk para ve bütün parayı ayırınız!"
+        else:
+            emp_msg = f"⚠️ Girdiğiniz değerlerde fark tespit edildi: {', '.join(warnings)}. Lütfen tekrar kontrol sağlayınız!"
         try:
+            c_diff = float(cash_cmp["diff"])
+            p_diff = float(pos_cmp["diff"])
+            diff_parts = []
+            if abs(c_diff) >= 0.01:
+                diff_parts.append(f"{c_diff:+.2f} ₺ ({'Nakit eksik' if c_diff < 0 else 'Sistem eksik / Kasada fazla'})")
+            if abs(p_diff) >= 0.01:
+                diff_parts.append(f"POS {p_diff:+.2f} ₺ ({'POS eksik' if p_diff < 0 else 'Sistem eksik / POS fazla'})")
             threading.Thread(
                 target=send_push_to_all,
                 kwargs={
-                    "title": "🚨 Gün Sonu Sayımda FARK Tespit Edildi!",
-                    "body": f"{actor['name']}: {', '.join(warnings)} (Girilen Nakit: {c_cash:.2f} ₺, POS: {e_pos:.2f} ₺).",
+                    "title": "🚨 Gün Sonu Sayımda Fark Uyarısı!" if not insist else "🚨 Çalışan Farklı Sayımı Onayladı!",
+                    "body": f"{actor['name']}: Sistem ile girilen tutar arasında {', '.join(diff_parts)} fark var (Girilen Nakit: {c_cash:.2f} ₺, POS: {e_pos:.2f} ₺).",
                     "url": "/",
                     "tag": f"day-check-diff-{b_date}",
                     "user_id": user_id,
@@ -2238,11 +2249,12 @@ def check_blind_cash_day_route():
         except Exception:
             pass
     else:
-        emp_msg = "✅ Girdiğiniz nakit ve POS değerleri tam tutuyor! Şimdi bozuk paraları ayırıp tam paraları alt çekmeceye kaldırabilirsiniz."
+        emp_msg = "✅ Girdiğiniz nakit ve POS değerleri tam tutuyor! Lütfen bütün parayı ve bozuk parayı ayırınız."
 
     return jsonify({
         "ok": True,
         "has_difference": has_diff,
+        "insisted": insist,
         "cash_status": cash_cmp["status"],
         "cash_diff": cash_cmp["diff"],
         "pos_status": pos_cmp["status"],
@@ -2336,6 +2348,23 @@ def close_cash_day_route():
             }), (409 if up_chk["requires_confirmation"] else 400)
         upper_val = up_chk["value"]
 
+    raw_lower = data.get("lower_drawer_cash")
+    lower_val = None
+    if raw_lower is not None and str(raw_lower).strip() != "":
+        low_chk = validate_monetary_amount(
+            raw_lower,
+            field_label="Alt çekmece bütün para",
+            allow_zero=True,
+            confirm_high_amount=confirm_high,
+        )
+        if not low_chk["ok"]:
+            return jsonify({
+                "ok": False,
+                "message": low_chk["message"],
+                "requires_confirmation": low_chk["requires_confirmation"],
+            }), (409 if low_chk["requires_confirmation"] else 400)
+        lower_val = low_chk["value"]
+
     # Kapanışta sabah kasa da düzenlendiyse önce saatli değişiklik kaydını işle
     raw_open = data.get("opening_amount")
     if raw_open is not None and str(raw_open).strip() != "":
@@ -2360,32 +2389,52 @@ def close_cash_day_route():
         business_date=b_date,
         closing_note=str(data.get("closing_note") or "").strip(),
         upper_drawer_cash=upper_val,
+        lower_drawer_cash=lower_val,
+        confirm_insist=bool(data.get("confirm_insist", False)),
         new_expenses=data.get("new_expenses") or [],
         entered_expenses_total=ent_exp_val,
         user_id=user_id,
         actor=actor,
     )
+    patron_notification = None
     if ok:
         notify_data_change(user_id)
         try:
             s = summary or {}
             tot_rev = float(s.get("total_revenue") or 0.0)
             has_diff = bool(s.get("has_difference"))
-            c_lbl = s.get("comparison", {}).get("cash", {}).get("label") or "Tutuyor"
-            p_lbl = s.get("comparison", {}).get("pos", {}).get("label") or "Tutuyor"
+            c_diff = float(s.get("comparison", {}).get("cash", {}).get("diff") or 0.0)
+            p_diff = float(s.get("comparison", {}).get("pos", {}).get("diff") or 0.0)
             drawer_txt = ""
             if s.get("upper_drawer_cash") is not None:
-                drawer_txt = f" · Alt Çekmece: {float(s.get('lower_drawer_cash') or 0):.2f} ₺ · Üst Bozuk: {float(s['upper_drawer_cash']):.2f} ₺"
-            push_title = (
-                f"🚨 Gün Sonu FARKLI Kapatıldı! (Ciro: {tot_rev:.2f} ₺)"
-                if has_diff
-                else f"📊 Gün Sonu Alındı — Bugünkü Ciro: {tot_rev:.2f} ₺"
-            )
-            push_body = (
-                f"Nakit Satış: {float(s.get('cash_sales') or 0):.2f} ₺ · POS: {float(s.get('pos_sales') or 0):.2f} ₺ · "
-                f"Veresiye: {float(s.get('credit_sales') or 0):.2f} ₺ · Gider: {float(s.get('total_expenses') or 0):.2f} ₺ | "
-                f"Kasa: {c_lbl} · POS: {p_lbl}{drawer_txt}"
-            )
+                drawer_txt = (
+                    f" Alt Çekmece (Bütün Para): {float(s.get('lower_drawer_cash') or 0):.2f} ₺ · "
+                    f"Üst Çekmece (Bozuk Para): {float(s['upper_drawer_cash']):.2f} ₺."
+                )
+            if has_diff:
+                diff_parts = []
+                if abs(c_diff) >= 0.01:
+                    diff_parts.append(
+                        f"{c_diff:+.2f} ₺ fark var ({'Nakit eksik' if c_diff < 0 else 'Sistem eksik / Kasada fazla'})"
+                    )
+                if abs(p_diff) >= 0.01:
+                    diff_parts.append(
+                        f"POS {p_diff:+.2f} ₺ fark var ({'POS eksik' if p_diff < 0 else 'Sistem eksik / POS fazla'})"
+                    )
+                if not diff_parts:
+                    diff_parts.append("gider mutabakat farkı var")
+                push_title = f"🚨 Gün Sonu Bildirimi — {tot_rev:.2f} ₺ İş (Fark Var)"
+                push_body = (
+                    f"Bugün {tot_rev:.2f} ₺ tutarlık iş oldu; ancak sistem ile çalışanın parası arasında "
+                    f"{' ve '.join(diff_parts)}.{drawer_txt}"
+                )
+            else:
+                push_title = f"📊 Gün Sonu Bildirimi — {tot_rev:.2f} ₺ İş (Tam Denk)"
+                push_body = (
+                    f"Bugün {tot_rev:.2f} ₺ tutarlık iş oldu. Sistem ile çalışanın parası arasında "
+                    f"0.00 ₺ fark var (Tam denk).{drawer_txt}"
+                )
+            patron_notification = {"title": push_title, "body": push_body}
             threading.Thread(
                 target=send_push_to_all,
                 kwargs={
@@ -2399,7 +2448,12 @@ def close_cash_day_route():
             ).start()
         except Exception:
             pass
-    return jsonify({"ok": ok, "message": msg, "reconciliation": summary}), (200 if ok else 400)
+    return jsonify({
+        "ok": ok,
+        "message": msg,
+        "reconciliation": summary,
+        "patron_notification": patron_notification,
+    }), (200 if ok else 400)
 
 
 @app.route("/api/day/reopen", methods=["POST"])

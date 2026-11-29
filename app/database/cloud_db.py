@@ -4761,6 +4761,8 @@ class CloudDatabase:
         business_date: Optional[str] = None,
         closing_note: str = "",
         upper_drawer_cash: Optional[float] = None,
+        lower_drawer_cash: Optional[float] = None,
+        confirm_insist: bool = False,
         new_expenses: Optional[List[Dict[str, Any]]] = None,
         entered_expenses_total: Optional[float] = None,
         user_id: Optional[int] = None,
@@ -4771,6 +4773,15 @@ class CloudDatabase:
             return False, "Sayılan nakit ve POS toplamı negatif olamaz!", None
         if upper_drawer_cash is not None and (float(upper_drawer_cash) < 0 or float(upper_drawer_cash) > float(counted_cash) + 0.01):
             return False, "Üst çekmecede bırakılan bozuk para negatif olamaz ve toplam sayılan nakiti aşamaz!", None
+        if lower_drawer_cash is not None and (float(lower_drawer_cash) < 0 or float(lower_drawer_cash) > float(counted_cash) + 0.01):
+            return False, "Alt çekmeceye konulan bütün para negatif olamaz ve toplam sayılan nakiti aşamaz!", None
+        if upper_drawer_cash is not None and lower_drawer_cash is not None:
+            if abs((float(upper_drawer_cash) + float(lower_drawer_cash)) - float(counted_cash)) > 0.05:
+                return (
+                    False,
+                    f"Bütün para ({float(lower_drawer_cash):.2f} ₺) ile bozuk para ({float(upper_drawer_cash):.2f} ₺) toplamı, kasadaki toplam nakit tutarına ({float(counted_cash):.2f} ₺) eşit olmalıdır!",
+                    None,
+                )
 
         uid = self._resolve_user_id(user_id)
         b_date = (business_date or get_turkey_now_str("%Y-%m-%d")).strip()[:10]
@@ -4813,7 +4824,10 @@ class CloudDatabase:
             pending_expenses=cleaned_new_expenses,
         )
         if preview["has_difference"] and len(clean_note) < 3:
-            return False, "⚠️ Kasa, POS veya gider mutabakatında fark bulunduğu için açıklama notu girilmesi zorunludur!", preview
+            if confirm_insist:
+                clean_note = "Çalışan tekrar sayım sonrası aynı tutarları ısrarla onayladı"
+            else:
+                return False, "⚠️ Kasa, POS veya gider mutabakatında fark bulunduğu için açıklama notu girilmesi zorunludur!", preview
 
         # Kalem kalem giderleri kaydet
         for ex in cleaned_new_expenses:
@@ -4841,8 +4855,18 @@ class CloudDatabase:
         comp = final_summary["comparison"]
         now = get_turkey_now_str()
         clean_counted = round(float(counted_cash), 2)
-        clean_upper = round(float(upper_drawer_cash), 2) if upper_drawer_cash is not None else None
-        clean_lower = max(0.0, round(clean_counted - clean_upper, 2)) if clean_upper is not None else None
+        if upper_drawer_cash is not None and lower_drawer_cash is not None:
+            clean_upper = round(float(upper_drawer_cash), 2)
+            clean_lower = round(float(lower_drawer_cash), 2)
+        elif upper_drawer_cash is not None:
+            clean_upper = round(float(upper_drawer_cash), 2)
+            clean_lower = max(0.0, round(clean_counted - clean_upper, 2))
+        elif lower_drawer_cash is not None:
+            clean_lower = round(float(lower_drawer_cash), 2)
+            clean_upper = max(0.0, round(clean_counted - clean_lower, 2))
+        else:
+            clean_upper = None
+            clean_lower = None
 
         with self.db.get_connection() as conn:
             conn.execute(

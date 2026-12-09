@@ -31,6 +31,16 @@ from app.config import (
 from app.database.cloud_db import CloudDatabase
 from app.services.ai_package_service import AIPackageService
 from app.services.forecast_service import ForecastService
+from app.services.printer_service import (
+    is_windows as is_printer_supported,
+    list_printers,
+    load_printer_settings,
+    print_sale_receipt,
+    print_sale_receipt_async,
+    print_test_receipt,
+    resolve_printer_name,
+    save_printer_settings,
+)
 from app.services.push_service import (
     get_vapid_keys,
     remove_subscription,
@@ -1318,6 +1328,25 @@ def record_sale():
                 customer_name=customer_name,
                 user_id=user_id,
             )
+            try:
+                latest_sale = recent_sales[0] if recent_sales else {}
+                calc_tot = sum(
+                    float(it.get("subtotal", float(it.get("unit_price", 0)) * float(it.get("quantity", 1))))
+                    for it in items
+                )
+                print_sale_receipt_async(
+                    {
+                        "sale_id": latest_sale.get("id"),
+                        "sold_at": latest_sale.get("sold_at") or sold_at,
+                        "channel": channel,
+                        "customer_name": customer_name,
+                        "note": note,
+                        "total_amount": total_override if total_override is not None else round(calc_tot, 2),
+                        "items": latest_sale.get("items") or items,
+                    }
+                )
+            except Exception as e_prt:
+                logger.warning("80mm fiş yazdırma tetikleme uyarısı: %s", e_prt)
         resp_data = {
             "ok": ok,
             "server_saved": bool(ok),
@@ -1438,6 +1467,21 @@ def record_online_sale():
                 customer_name=platform,
                 user_id=user_id,
             )
+            try:
+                latest_sale = recent_sales[0] if recent_sales else {}
+                print_sale_receipt_async(
+                    {
+                        "sale_id": latest_sale.get("id"),
+                        "sold_at": latest_sale.get("sold_at") or sold_at,
+                        "channel": "internet",
+                        "customer_name": platform,
+                        "note": f"İnternet ({platform})",
+                        "total_amount": round(unit_price * qty, 2),
+                        "items": latest_sale.get("items") or cart_items,
+                    }
+                )
+            except Exception as e_prt:
+                logger.warning("İnternet satışı 80mm fiş yazdırma uyarısı: %s", e_prt)
         resp_data = {
             "ok": ok,
             "message": f"🌐 {qty} adet '{prod['name']}' internet satışı başarıyla kaydedildi." if ok else msg,
@@ -1453,6 +1497,75 @@ def record_online_sale():
             _sale_idempotency_cache.pop(cache_key, None)
         logger.error("İnternet satışı sırasında hata: %s", exc, exc_info=True)
         return jsonify({"ok": False, "message": f"Satış kaydedilirken hata oluştu: {str(exc)}"}), 500
+
+
+@app.route("/api/printer/settings", methods=["GET", "POST"])
+def printer_settings_route():
+    user_id = get_current_user_id()
+    if user_id is None:
+        return jsonify({"ok": False, "authenticated": False, "message": "Lütfen önce giriş yapınız!"}), 401
+
+    if request.method == "POST":
+        data = request.json or {}
+        saved = save_printer_settings(data)
+        return jsonify({
+            "ok": True,
+            "message": "Yazıcı ayarları kaydedildi.",
+            "available": is_printer_supported(),
+            "printers": list_printers(),
+            "resolved_printer": resolve_printer_name(saved),
+            "settings": saved,
+        })
+
+    settings = load_printer_settings()
+    return jsonify({
+        "ok": True,
+        "available": is_printer_supported(),
+        "printers": list_printers(),
+        "resolved_printer": resolve_printer_name(settings),
+        "settings": settings,
+    })
+
+
+@app.route("/api/printer/test", methods=["POST"])
+def printer_test_route():
+    user_id = get_current_user_id()
+    if user_id is None:
+        return jsonify({"ok": False, "authenticated": False, "message": "Lütfen önce giriş yapınız!"}), 401
+
+    data = request.json or {}
+    ok, msg = print_test_receipt(
+        printer_name=data.get("printer_name"),
+        store_name=data.get("store_name"),
+        auto_cut=data.get("auto_cut"),
+    )
+    return jsonify({"ok": ok, "message": msg}), (200 if ok else 400)
+
+
+@app.route("/api/printer/reprint/<int:sale_id>", methods=["POST"])
+def printer_reprint_route(sale_id: int):
+    user_id = get_current_user_id()
+    if user_id is None:
+        return jsonify({"ok": False, "authenticated": False, "message": "Lütfen önce giriş yapınız!"}), 401
+
+    with cloud_db.db.get_connection() as conn:
+        sale_row = conn.execute("SELECT * FROM sales WHERE id = ?", (sale_id,)).fetchone()
+        if not sale_row:
+            return jsonify({"ok": False, "message": f"#{sale_id} numaralı satış bulunamadı."}), 404
+        item_rows = conn.execute("SELECT * FROM sale_items WHERE sale_id = ?", (sale_id,)).fetchall()
+
+    sale_dict = dict(sale_row)
+    sale_data = {
+        "sale_id": sale_dict.get("id"),
+        "sold_at": sale_dict.get("sold_at"),
+        "channel": sale_dict.get("channel") or "magaza",
+        "customer_name": sale_dict.get("customer_name"),
+        "note": sale_dict.get("note"),
+        "total_amount": float(sale_dict.get("total_amount") or 0),
+        "items": [dict(r) for r in item_rows],
+    }
+    ok, msg = print_sale_receipt(sale_data, force=True)
+    return jsonify({"ok": ok, "message": msg}), (200 if ok else 400)
 
 
 @app.route("/api/sales/forecast", methods=["GET"])

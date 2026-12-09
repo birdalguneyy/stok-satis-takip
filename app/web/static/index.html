@@ -2269,6 +2269,7 @@
           <input type="text" id="pos-customer-name" placeholder="Müşteri veya firma adı yazın (Örn: Ahmet Yılmaz)..." style="width:100%; padding:10px 12px; background:var(--card-subtle); border:1px solid var(--border); color:var(--text); border-radius:10px; font-size:0.9rem;">
         </div>
 
+
         <div id="pos-cart-list" style="margin-top: 14px;">
           <!-- Cart items render here -->
         </div>
@@ -2308,9 +2309,14 @@
             </h3>
             <div style="font-size:0.73rem; color:var(--text-muted); margin-top:2px;">Anlık satış takibi & çevrimdışı koruma</div>
           </div>
-          <button type="button" class="btn btn-secondary" style="width:auto; padding:6px 10px; font-size:0.78rem; border-radius:8px;" onclick="loadRecentPOSSales()" title="Son 5 işlemi yenile">
-            🔄 Yenile
-          </button>
+          <div style="display:flex; align-items:center; gap:6px;">
+            <button type="button" class="btn btn-secondary" style="width:auto; padding:6px 10px; font-size:0.78rem; border-radius:8px;" onclick="openPrinterSettingsModal()" title="80mm Termal Yazıcı Ayarları">
+              🖨️ Yazıcı
+            </button>
+            <button type="button" class="btn btn-secondary" style="width:auto; padding:6px 10px; font-size:0.78rem; border-radius:8px;" onclick="loadRecentPOSSales()" title="Son 5 işlemi yenile">
+              🔄 Yenile
+            </button>
+          </div>
         </div>
 
         <!-- Çevrimdışı Bekleyen Satış Kuyruğu Uyarısı -->
@@ -5168,6 +5174,7 @@
       }));
 
       const combined = [...queuedEntries, ...(_recentPOSSalesCache || [])].slice(0, 5);
+      window._lastRenderedRecentSales = combined;
 
       if (combined.length === 0) {
         listEl.innerHTML = `
@@ -5178,7 +5185,7 @@
         return;
       }
 
-      listEl.innerHTML = combined.map((sale) => {
+      listEl.innerHTML = combined.map((sale, idx) => {
         const isQueued = !!sale.is_queued;
         const isCollection = (sale.entry_type === 'collection' || sale.channel === 'tahsilat');
         const isInternet = (sale.channel === 'internet');
@@ -5208,14 +5215,16 @@
           pmBadge = `<span style="font-size:0.68rem; font-weight:800; padding:2px 6px; border-radius:6px; background:rgba(245,158,11,0.18); color:#D97706;">📒 Veresiye</span>`;
         }
 
+        const reprintBtn = `<button type="button" class="btn btn-secondary" style="width:auto; padding:4px 8px; font-size:0.72rem; border-radius:6px; font-weight:700;" onclick="reprintRecentSale(${idx})" title="80mm Sipariş Bilgi Fişini Tekrar Yazdır">🖨️ Tekrar Yazdır</button>`;
         let actionBtns = '';
         if (isQueued) {
-          actionBtns = `<button type="button" class="btn btn-secondary" style="width:auto; padding:4px 8px; font-size:0.72rem; color:var(--danger); border-radius:6px;" onclick="removeOfflineQueuedSale('${sale.idempotency_key}')">✖ İptal</button>`;
+          actionBtns = `<div style="display:flex; gap:4px; flex-wrap:wrap;">${reprintBtn}<button type="button" class="btn btn-secondary" style="width:auto; padding:4px 8px; font-size:0.72rem; color:var(--danger); border-radius:6px;" onclick="removeOfflineQueuedSale('${sale.idempotency_key}')">✖ İptal</button></div>`;
         } else if (isCollection) {
-          actionBtns = `<button type="button" class="btn btn-secondary" style="width:auto; padding:4px 8px; font-size:0.72rem; color:var(--danger); border-radius:6px; font-weight:700;" onclick="cancelRecentPOSItem('collection', ${sale.id}, ${Number(sale.total_amount || 0)})">🗑️ İptal Et</button>`;
+          actionBtns = `<div style="display:flex; gap:4px; flex-wrap:wrap;">${reprintBtn}<button type="button" class="btn btn-secondary" style="width:auto; padding:4px 8px; font-size:0.72rem; color:var(--danger); border-radius:6px; font-weight:700;" onclick="cancelRecentPOSItem('collection', ${sale.id}, ${Number(sale.total_amount || 0)})">🗑️ İptal Et</button></div>`;
         } else {
           actionBtns = `
-            <div style="display:flex; gap:4px;">
+            <div style="display:flex; gap:4px; flex-wrap:wrap;">
+              ${reprintBtn}
               <button type="button" class="btn btn-secondary" style="width:auto; padding:4px 8px; font-size:0.72rem; color:#3B82F6; border-radius:6px; font-weight:700;" onclick="openEditRecentSaleModal(${sale.id})">✏️ Düzenle</button>
               <button type="button" class="btn btn-secondary" style="width:auto; padding:4px 8px; font-size:0.72rem; color:var(--danger); border-radius:6px; font-weight:700;" onclick="cancelRecentPOSItem('sale', ${sale.id}, ${Number(sale.total_amount || 0)})">🗑️ İptal</button>
             </div>
@@ -5573,11 +5582,12 @@
         setTimeout(() => inlineCreditInput?.focus(), 100);
         return;
       }
+      const saleNote = 'Mobil POS Satış';
 
       try {
         const salePayload = {
           items: cartSnapshot,
-          note: 'Mobil POS Satış',
+          note: saleNote,
           channel: 'magaza',
           total_amount: finalTotal,
           payment_method: paymentMethod,
@@ -5639,6 +5649,19 @@
           if (window.currentUserRole === 'calisan') {
             loadStaffTodaySales();
           }
+          const latestSale = (Array.isArray(json.recent_sales) && json.recent_sales[0]) ? json.recent_sales[0] : null;
+          const resolvedCustName = effectiveCustomerName || (latestSale && latestSale.customer_name) || null;
+          printReceiptSmart({
+            id: latestSale ? latestSale.id : null,
+            sold_at: (latestSale && latestSale.sold_at) || soldAtNow,
+            channel: 'magaza',
+            payment_method: paymentMethod,
+            customer_name: resolvedCustName,
+            note: (latestSale && latestSale.note) || saleNote,
+            is_veresiye: (paymentMethod === 'veresiye' || needsCreditCustomer),
+            total_amount: finalTotal,
+            items: (latestSale && Array.isArray(latestSale.items) && latestSale.items.length > 0) ? latestSale.items : cartSnapshot,
+          }, { force: false });
           if (!json.queued_offline) {
             loadProducts();
             if (window.currentUserRole !== 'calisan') {
@@ -5880,6 +5903,16 @@
           } else {
             loadRecentPOSSales();
           }
+          const latestNetSale = (Array.isArray(json.recent_sales) && json.recent_sales[0]) ? json.recent_sales[0] : null;
+          printReceiptSmart({
+            id: latestNetSale ? latestNetSale.id : null,
+            sold_at: (latestNetSale && latestNetSale.sold_at) || soldAtNow,
+            channel: 'internet',
+            customer_name: customerName || platform || null,
+            note: note,
+            total_amount: finalTotal,
+            items: (latestNetSale && Array.isArray(latestNetSale.items) && latestNetSale.items.length > 0) ? latestNetSale.items : cartSnapshot,
+          }, { force: false });
           if (!json.queued_offline) {
             loadProducts();
             loadSalesHistory();
@@ -8146,6 +8179,18 @@
           } else {
             loadRecentPOSSales();
           }
+          const latestOnlineSale = (Array.isArray(json.recent_sales) && json.recent_sales[0]) ? json.recent_sales[0] : null;
+          printReceiptSmart({
+            id: latestOnlineSale ? latestOnlineSale.id : null,
+            sold_at: (latestOnlineSale && latestOnlineSale.sold_at) || soldAtNow,
+            channel: 'internet',
+            customer_name: platform || null,
+            note: note ? `${platform} - ${note}` : platform,
+            total_amount: Math.round(unitPrice * qty * 100) / 100,
+            items: (latestOnlineSale && Array.isArray(latestOnlineSale.items) && latestOnlineSale.items.length > 0)
+              ? latestOnlineSale.items
+              : [{ product_name: json.product_name || 'Ürün', quantity: qty, unit: 'adet', unit_price: unitPrice, subtotal: Math.round(unitPrice * qty * 100) / 100 }],
+          }, { force: false });
           loadProducts();
           loadSalesHistory();
         } else {
@@ -13072,7 +13117,459 @@
       if (m) m.style.display = 'none';
     }
 
+    // =========================================================================
+    // 80MM TERMAL FİŞ YAZICI (RENDER TARAYICI + YEREL WINDOWS POS-80) & VERESİYE
+    // =========================================================================
+    const PRINTER_PREFS_KEY = 'stok_printer_prefs_v1';
+    let _serverPrinterAvailable = null; // null = bilinmiyor, true = yerel Windows, false = Render/Bulut
+
+    function getLocalPrinterPrefs() {
+      try {
+        const raw = localStorage.getItem(PRINTER_PREFS_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          return {
+            enabled: parsed.enabled !== false,
+            store_name: (parsed.store_name || 'SİPARİŞ BİLGİ FİŞİ').trim() || 'SİPARİŞ BİLGİ FİŞİ',
+          };
+        }
+      } catch (e) {}
+      return { enabled: true, store_name: 'SİPARİŞ BİLGİ FİŞİ' };
+    }
+
+    function saveLocalPrinterPrefs(prefs) {
+      try {
+        localStorage.setItem(PRINTER_PREFS_KEY, JSON.stringify({
+          enabled: prefs.enabled !== false,
+          store_name: (prefs.store_name || 'SİPARİŞ BİLGİ FİŞİ').trim() || 'SİPARİŞ BİLGİ FİŞİ',
+        }));
+      } catch (e) {}
+    }
+
+    async function ensureServerPrinterAvailability() {
+      if (_serverPrinterAvailable !== null) return _serverPrinterAvailable;
+      try {
+        const res = await fetchWithAuth('/api/printer/settings');
+        if (res.ok) {
+          const data = await res.json();
+          _serverPrinterAvailable = !!(data && data.available);
+          return _serverPrinterAvailable;
+        }
+      } catch (e) {}
+      _serverPrinterAvailable = false;
+      return false;
+    }
+
+    function isSaleVeresiye(sale) {
+      if (!sale) return false;
+      if (sale.is_veresiye) return true;
+      const pm = String(sale.payment_method || '').toLowerCase();
+      if (pm === 'veresiye') return true;
+      const fields = [sale.channel, sale.note, sale.customer_name];
+      for (const f of fields) {
+        const norm = String(f || '').replace(/İ/g, 'i').replace(/I/g, 'ı').toLowerCase();
+        if (norm.includes('veresiye') && sale.entry_type !== 'collection' && sale.channel !== 'tahsilat') return true;
+      }
+      return false;
+    }
+
+    function updateVeresiyeToggleStyle() {
+      const chk = document.getElementById('pos-veresiye-chk');
+      const lbl = document.getElementById('pos-veresiye-label');
+      const hint = document.getElementById('pos-veresiye-hint');
+      if (!chk || !lbl) return;
+      if (chk.checked) {
+        lbl.style.borderColor = '#ef4444';
+        lbl.style.background = 'rgba(239, 68, 68, 0.16)';
+        if (hint) {
+          hint.textContent = 'AKTİF — Fişte dev VERESİYE yazacak!';
+          hint.style.color = '#f87171';
+        }
+      } else {
+        lbl.style.borderColor = 'var(--border)';
+        lbl.style.background = 'var(--card-subtle)';
+        if (hint) {
+          hint.textContent = 'Fişte büyük VERESİYE yazar';
+          hint.style.color = 'var(--text-muted)';
+        }
+      }
+    }
+
+    function _escHtmlReceipt(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function _fmtMoneyTr(val) {
+      const num = Number(val || 0);
+      return num.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' ₺';
+    }
+
+    function _fmtQtyTr(val) {
+      const num = Number(val || 0);
+      if (Number.isInteger(num)) return String(num);
+      return num.toFixed(2).replace(/\.?0+$/, '').replace('.', ',');
+    }
+
+    function _fmtReceiptDate(raw) {
+      if (!raw) return new Date().toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+      const s = String(raw).trim().replace('T', ' ');
+      const m = s.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})/);
+      if (m) return `${m[3]}.${m[2]}.${m[1]} ${m[4]}:${m[5]}`;
+      return s.substring(0, 16);
+    }
+
+    function printReceiptViaBrowser80mm(saleData, storeNameOverride = null) {
+      const prefs = getLocalPrinterPrefs();
+      const title = (storeNameOverride || prefs.store_name || 'SİPARİŞ BİLGİ FİŞİ').toUpperCase();
+      const isVeresiye = isSaleVeresiye(saleData);
+      const isCollection = (saleData.entry_type === 'collection' || String(saleData.channel || '').toLowerCase() === 'tahsilat');
+      const isInternet = String(saleData.channel || '').toLowerCase() === 'internet';
+      const pm = String(saleData.payment_method || '').toLowerCase();
+      let channelText = 'MAĞAZA SATIŞI (NAKİT)';
+      if (isCollection) {
+        channelText = `VERESİYE TAHSİLAT (${pm === 'kart' || pm === 'pos' ? 'POS' : 'NAKİT'})`;
+      } else if (isInternet) {
+        channelText = 'İNTERNET SATIŞI';
+      } else if (isVeresiye || pm === 'veresiye') {
+        channelText = 'MAĞAZA - VERESİYE SATIŞ';
+      } else if (pm === 'kart' || pm === 'pos') {
+        channelText = 'MAĞAZA SATIŞI (POS / KART)';
+      } else if (pm === 'karma') {
+        channelText = 'MAĞAZA SATIŞI (KARMA ÖDEME)';
+      }
+
+      const saleId = saleData.sale_id || saleData.id;
+      const dateStr = _fmtReceiptDate(saleData.sold_at);
+      const customerName = String(saleData.customer_name || '').trim();
+      const rawNote = String(saleData.note || '').trim();
+      const genericNotes = new Set(['mobil satış', 'mobil pos satış', 'mobil/pc satış', 'mağaza satışı', 'internet satışı', 'veresiye', '']);
+      const normNote = rawNote.replace(/İ/g, 'i').replace(/I/g, 'ı').toLowerCase();
+      const noteText = (genericNotes.has(normNote) || (customerName && rawNote.toLowerCase() === customerName.toLowerCase())) ? '' : rawNote;
+
+      const items = Array.isArray(saleData.items) ? saleData.items : [];
+      let calcTotal = 0;
+      let totalQty = 0;
+      const itemsHtml = items.map(it => {
+        const qty = Number(it.quantity || 1);
+        const unitPrice = Number(it.unit_price || 0);
+        const sub = Number(it.subtotal != null ? it.subtotal : Math.round(qty * unitPrice * 100) / 100);
+        const unit = String(it.unit || 'adet').trim() || 'adet';
+        const name = String(it.product_name || 'Ürün').trim() || 'Ürün';
+        calcTotal += sub;
+        totalQty += qty;
+        return `
+          <div class="item">
+            <div class="item-name">${_escHtmlReceipt(name)}</div>
+            <div class="item-row">
+              <span>${_fmtQtyTr(qty)} ${_escHtmlReceipt(unit)} x ${_fmtMoneyTr(unitPrice)}</span>
+              <b>${_fmtMoneyTr(sub)}</b>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      const totalAmount = Number(saleData.total_amount != null ? saleData.total_amount : calcTotal);
+      const hasDiff = items.length > 0 && Math.abs(calcTotal - totalAmount) >= 0.01;
+      const diff = totalAmount - calcTotal;
+
+      const veresiyeBannerHtml = isVeresiye
+        ? `<div class="veresiye-banner">VERESİYE</div>`
+        : '';
+
+      const html = `<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Sipariş Bilgi Fişi</title>
+<style>
+  @page { size: 80mm auto; margin: 0; }
+  * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+  html, body {
+    margin: 0; padding: 0; width: 72mm; background: #fff; color: #000;
+    font-family: 'Segoe UI', Arial, Helvetica, sans-serif;
+    font-size: 12px; line-height: 1.3;
+  }
+  .slip { width: 72mm; padding: 2mm 1mm 4mm 1mm; }
+  .veresiye-banner {
+    background: #000; color: #fff; text-align: center;
+    font-size: 32px; font-weight: 900; letter-spacing: 3px;
+    padding: 7px 4px; margin-bottom: 6px; border: 3px solid #000;
+  }
+  .title { text-align: center; font-size: 16px; font-weight: 900; margin-bottom: 5px; }
+  .channel-badge {
+    background: #000; color: #fff; text-align: center;
+    font-size: 13px; font-weight: 800; padding: 4px 4px; margin-bottom: 6px;
+  }
+  .row { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
+  .meta { font-size: 11.5px; margin-bottom: 3px; }
+  .hr-solid { border-top: 2px solid #000; margin: 6px 0; }
+  .hr-dashed { border-top: 1px dashed #000; margin: 5px 0; }
+  .col-hdr { font-size: 11px; font-weight: 800; }
+  .item { margin-bottom: 5px; }
+  .item-name { font-size: 12px; font-weight: 800; word-break: break-word; }
+  .item-row { display: flex; justify-content: space-between; font-size: 11.5px; padding-left: 6px; }
+  .total-row { font-size: 16px; font-weight: 900; margin-top: 4px; }
+  .footer { text-align: center; font-size: 10.5px; margin-top: 6px; }
+</style>
+</head>
+<body>
+  <div class="slip">
+    ${veresiyeBannerHtml}
+    <div class="title">${_escHtmlReceipt(title)}</div>
+    <div class="channel-badge">${_escHtmlReceipt(channelText)}</div>
+    <div class="row meta">
+      <b>${saleId ? 'Fiş No: #' + _escHtmlReceipt(saleId) : 'Sipariş Fişi'}</b>
+      <span>${_escHtmlReceipt(dateStr)}</span>
+    </div>
+    ${customerName ? `<div class="meta"><b>Müşteri:</b> ${_escHtmlReceipt(customerName)}</div>` : ''}
+    ${noteText ? `<div class="meta"><b>Not:</b> ${_escHtmlReceipt(noteText)}</div>` : ''}
+    <div class="hr-solid"></div>
+    <div class="row col-hdr"><span>ÜRÜN</span><span>TUTAR</span></div>
+    <div class="hr-dashed"></div>
+    ${itemsHtml || '<div class="meta">Ürün detayı yok</div>'}
+    <div class="hr-solid"></div>
+    <div class="meta">Toplam Kalem: ${items.length} (${_fmtQtyTr(totalQty)} birim)</div>
+    ${hasDiff ? `<div class="row meta"><span>Ara Toplam:</span><span>${_fmtMoneyTr(calcTotal)}</span></div>
+    <div class="row meta"><span>${diff < 0 ? 'İndirim:' : 'Fark:'}</span><span>${_fmtMoneyTr(diff)}</span></div>` : ''}
+    <div class="row total-row">
+      <span>GENEL TOPLAM</span>
+      <span>${_fmtMoneyTr(totalAmount)}</span>
+    </div>
+    <div class="hr-dashed"></div>
+    <div class="footer">Bilgi fişidir, mali değeri yoktur.</div>
+  </div>
+</body>
+</html>`;
+
+      let iframe = document.getElementById('receipt-print-frame');
+      if (iframe) iframe.remove();
+      iframe = document.createElement('iframe');
+      iframe.id = 'receipt-print-frame';
+      iframe.style.position = 'fixed';
+      iframe.style.right = '0';
+      iframe.style.bottom = '0';
+      iframe.style.width = '0';
+      iframe.style.height = '0';
+      iframe.style.border = '0';
+      iframe.style.visibility = 'hidden';
+      document.body.appendChild(iframe);
+
+      const doc = iframe.contentWindow.document;
+      doc.open();
+      doc.write(html);
+      doc.close();
+
+      setTimeout(() => {
+        try {
+          iframe.contentWindow.focus();
+          iframe.contentWindow.print();
+        } catch (err) {
+          console.error('Tarayıcı 80mm yazdırma hatası:', err);
+          showToast('Yazdırma penceresi açılamadı.', 'error');
+        }
+      }, 150);
+    }
+
+    async function printReceiptSmart(saleData, { force = false } = {}) {
+      if (!saleData) return;
+      const prefs = getLocalPrinterPrefs();
+      if (!force && !prefs.enabled) return;
+
+      const hasLocalServerPrinter = await ensureServerPrinterAvailability();
+      if (hasLocalServerPrinter) {
+        if (!force) {
+          // Yerel Windows sunucusunda /api/sales zaten arka planda POS-80'e yazdırdı
+          return;
+        }
+        if (saleData.id) {
+          try {
+            const res = await fetchWithAuth(`/api/printer/reprint/${encodeURIComponent(saleData.id)}`, { method: 'POST' });
+            const data = await res.json();
+            if (data.ok) {
+              showToast(data.message || `Fiş #${saleData.id} yazdırıldı.`, 'success');
+              return;
+            }
+          } catch (e) {}
+        }
+      }
+      // Render (bulut) veya sunucu yazıcısı yoksa tarayıcıdan 80mm fiş yazdır
+      printReceiptViaBrowser80mm(saleData);
+    }
+
+    function reprintRecentSale(idx) {
+      const list = window._lastRenderedRecentSales || [];
+      const sale = list[idx];
+      if (!sale) {
+        showToast('Yazdırılacak işlem bulunamadı.', 'error');
+        return;
+      }
+      printReceiptSmart(sale, { force: true });
+    }
+
+    async function openPrinterSettingsModal() {
+      const m = document.getElementById('printer-settings-modal');
+      if (!m) return;
+      m.style.display = 'flex';
+      const statusEl = document.getElementById('printer-status-text');
+      const selectWrap = document.getElementById('printer-name-select-wrap');
+      const selectEl = document.getElementById('printer-name-select');
+      const autocutWrap = document.getElementById('printer-autocut-wrap');
+      const enabledEl = document.getElementById('printer-enabled-chk');
+      const autocutEl = document.getElementById('printer-autocut-chk');
+      const storeEl = document.getElementById('printer-store-name');
+
+      const localPrefs = getLocalPrinterPrefs();
+      if (enabledEl) enabledEl.checked = localPrefs.enabled;
+      if (storeEl) storeEl.value = localPrefs.store_name;
+      if (statusEl) statusEl.textContent = 'Yazıcı durumu kontrol ediliyor...';
+
+      try {
+        const res = await fetchWithAuth('/api/printer/settings');
+        const data = await res.json();
+        _serverPrinterAvailable = !!(data && data.available);
+        if (data && data.ok && data.available) {
+          const s = data.settings || {};
+          if (enabledEl) enabledEl.checked = s.enabled !== false;
+          if (autocutEl) autocutEl.checked = s.auto_cut !== false;
+          if (storeEl) storeEl.value = s.store_name || localPrefs.store_name;
+          if (selectWrap) selectWrap.style.display = 'block';
+          if (autocutWrap) autocutWrap.style.display = 'flex';
+          if (selectEl) {
+            const resolved = data.resolved_printer || 'Bulunamadı';
+            let opts = `<option value="">Otomatik (${resolved})</option>`;
+            (data.printers || []).forEach(p => {
+              const sel = (s.printer_name === p) ? 'selected' : '';
+              opts += `<option value="${p.replace(/"/g, '&quot;')}" ${sel}>${p}</option>`;
+            });
+            selectEl.innerHTML = opts;
+          }
+          if (statusEl) statusEl.textContent = `Yerel Windows POS Yazıcı Aktif: ${data.resolved_printer || 'POS-80'}`;
+        } else {
+          if (selectWrap) selectWrap.style.display = 'none';
+          if (autocutWrap) autocutWrap.style.display = 'none';
+          if (statusEl) {
+            statusEl.innerHTML = '<b>Render (Web) Modu:</b> Satış bitince tarayıcı otomatik 80mm fiş çıktısı açar. Windows\'ta <b>POS-80</b> yazıcısını varsayılan yapın; Chrome/Edge kısayoluna <code>--kiosk-printing</code> eklerseniz onay sormadan direkt yazdırır.';
+          }
+        }
+      } catch (err) {
+        _serverPrinterAvailable = false;
+        if (selectWrap) selectWrap.style.display = 'none';
+        if (autocutWrap) autocutWrap.style.display = 'none';
+        if (statusEl) statusEl.textContent = 'Tarayıcı 80mm yazdırma modu aktif.';
+      }
+    }
+
+    function closePrinterSettingsModal() {
+      const m = document.getElementById('printer-settings-modal');
+      if (m) m.style.display = 'none';
+    }
+
+    async function savePrinterSettingsForm() {
+      const enabled = !!document.getElementById('printer-enabled-chk')?.checked;
+      const storeName = (document.getElementById('printer-store-name')?.value || 'SİPARİŞ BİLGİ FİŞİ').trim() || 'SİPARİŞ BİLGİ FİŞİ';
+      saveLocalPrinterPrefs({ enabled, store_name: storeName });
+
+      if (_serverPrinterAvailable) {
+        const payload = {
+          enabled,
+          auto_cut: !!document.getElementById('printer-autocut-chk')?.checked,
+          printer_name: document.getElementById('printer-name-select')?.value || '',
+          store_name: storeName,
+        };
+        try {
+          const res = await fetchWithAuth('/api/printer/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json();
+          showToast(data.message || 'Yazıcı ayarları kaydedildi.', data.ok ? 'success' : 'error');
+        } catch (err) {
+          showToast('Yerel ayarlar kaydedildi.', 'success');
+        }
+      } else {
+        showToast('80mm yazıcı ayarları kaydedildi.', 'success');
+      }
+      closePrinterSettingsModal();
+    }
+
+    async function sendTestReceiptPrint(asVeresiye = false) {
+      const storeName = (document.getElementById('printer-store-name')?.value || 'SİPARİŞ BİLGİ FİŞİ').trim() || 'SİPARİŞ BİLGİ FİŞİ';
+      if (_serverPrinterAvailable && !asVeresiye) {
+        const payload = {
+          printer_name: document.getElementById('printer-name-select')?.value || null,
+          store_name: storeName,
+          auto_cut: !!document.getElementById('printer-autocut-chk')?.checked,
+        };
+        try {
+          const res = await fetchWithAuth('/api/printer/test', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json();
+          showToast(data.message || (data.ok ? 'Test fişi yazdırıldı.' : 'Yazdırılamadı'), data.ok ? 'success' : 'error');
+          return;
+        } catch (err) {}
+      }
+
+      printReceiptViaBrowser80mm({
+        id: 'TEST',
+        sold_at: getLocalSoldAtString(),
+        channel: 'magaza',
+        customer_name: asVeresiye ? 'Örnek Veresiye Müşterisi' : 'Test Müşterisi',
+        note: asVeresiye ? 'VERESİYE' : '80mm Yazıcı Testi',
+        is_veresiye: asVeresiye,
+        total_amount: 350.0,
+        items: [
+          { product_name: 'Örnek Mama 15 kg', quantity: 1, unit: 'adet', unit_price: 250.0, subtotal: 250.0 },
+          { product_name: 'Örnek Ek Ürün', quantity: 2, unit: 'adet', unit_price: 50.0, subtotal: 100.0 },
+        ],
+      }, storeName);
+    }
+
+    // Sayfa açıldığında yerel yazıcı durumunu arka planda algıla
+    window.addEventListener('load', () => {
+      setTimeout(() => { ensureServerPrinterAvailability(); }, 1500);
+    });
+
   </script>
+
+  <!-- 80MM PRINTER SETTINGS MODAL -->
+  <div id="printer-settings-modal" class="modal-overlay" style="display:none; z-index:99999;" onclick="if(event.target===this) closePrinterSettingsModal()">
+    <div class="modal-card" style="max-width:460px;">
+      <button type="button" style="position:absolute; top:12px; right:14px; background:none; border:none; color:var(--text-muted); font-size:1.5rem; cursor:pointer;" onclick="closePrinterSettingsModal()">&times;</button>
+      <h3 style="margin:0 0 14px; display:flex; align-items:center; gap:8px;">🖨️ 80mm Sipariş Bilgi Fişi Ayarları</h3>
+      <div style="display:flex; flex-direction:column; gap:12px;">
+        <label style="display:flex; align-items:center; gap:10px; cursor:pointer; font-size:0.9rem; font-weight:600;">
+          <input type="checkbox" id="printer-enabled-chk" checked style="width:18px; height:18px;">
+          <span>Satış tamamlanınca otomatik 80mm fiş yazdır</span>
+        </label>
+        <div id="printer-name-select-wrap">
+          <label style="display:block; font-size:0.78rem; color:var(--text-muted); margin-bottom:4px;">Yazıcı Seçimi</label>
+          <select id="printer-name-select" class="input" style="width:100%;"></select>
+        </div>
+        <div>
+          <label style="display:block; font-size:0.78rem; color:var(--text-muted); margin-bottom:4px;">Fiş Başlığı</label>
+          <input type="text" id="printer-store-name" class="input" value="SİPARİŞ BİLGİ FİŞİ" placeholder="Örn: SİPARİŞ BİLGİ FİŞİ" style="width:100%;">
+        </div>
+        <label id="printer-autocut-wrap" style="display:flex; align-items:center; gap:10px; cursor:pointer; font-size:0.88rem;">
+          <input type="checkbox" id="printer-autocut-chk" checked style="width:18px; height:18px;">
+          <span>Yazdırma sonrası otomatik kağıt kes (Auto-Cut)</span>
+        </label>
+        <div id="printer-status-text" style="font-size:0.78rem; color:var(--text-muted); padding:8px 10px; background:var(--bg); border-radius:8px; line-height:1.45;"></div>
+        <div style="display:flex; gap:8px; margin-top:2px; flex-wrap:wrap;">
+          <button type="button" class="btn btn-secondary" style="flex:1;" onclick="sendTestReceiptPrint(false)">🖨️ Test Fişi</button>
+          <button type="button" class="btn btn-secondary" style="flex:1; border-color:#ef4444; color:#f87171;" onclick="sendTestReceiptPrint(true)">📋 Veresiye Testi</button>
+        </div>
+        <button type="button" class="btn" style="width:100%;" onclick="savePrinterSettingsForm()">💾 Kaydet</button>
+      </div>
+    </div>
+  </div>
 
   <!-- PUSH NOTIFICATION SETTINGS MODAL -->
   <div id="push-notif-modal" class="modal-overlay" style="display:none; z-index:99999;" onclick="if(event.target===this) closePushNotifModal()">

@@ -149,13 +149,41 @@ class SaleRepository:
                     "quantity": it.quantity,
                     "unit_price": it.unit_price,
                 }
-                for it in items
+                for it in cart_items
             ]
             send_sale_notification_async(
                 items=push_items,
                 total_amount=total_amount,
-                channel=channel,
-                customer_name=customer_name,
+                channel=ch,
+                customer_name=cust_name,
+            )
+        except Exception:
+            pass
+
+        # 80mm termal yazıcıdan otomatik sipariş bilgi fişi yazdır (arka planda)
+        try:
+            from app.services.printer_service import print_sale_receipt_async
+
+            receipt_items = [
+                {
+                    "product_name": it.product_name,
+                    "quantity": it.quantity,
+                    "unit_price": it.unit_price,
+                    "subtotal": it.subtotal,
+                    "unit": getattr(it, "unit", "adet") or "adet",
+                }
+                for it in cart_items
+            ]
+            print_sale_receipt_async(
+                {
+                    "sale_id": sale_id,
+                    "sold_at": now,
+                    "channel": ch,
+                    "customer_name": cust_name,
+                    "note": note,
+                    "total_amount": total_amount,
+                    "items": receipt_items,
+                }
             )
         except Exception:
             pass

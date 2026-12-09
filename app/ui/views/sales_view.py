@@ -6,6 +6,7 @@ from app.models.product import Product
 from app.services.sale_service import SaleService
 from app.ui.components.barcode_entry import BarcodeEntry
 from app.ui.components.data_table import DataTable
+from app.ui.components.printer_settings_dialog import PrinterSettingsDialog
 from app.ui.components.product_select_dialog import ProductSelectDialog
 from app.ui.components.usb_scanner_dialog import USBScannerDialog
 from app.ui.theme import (
@@ -44,6 +45,17 @@ class SalesView(ctk.CTkFrame):
 
         badges_frame = ctk.CTkFrame(header, fg_color="transparent")
         badges_frame.pack(side="right")
+
+        ctk.CTkButton(
+            badges_frame,
+            text="🖨️ 80mm Yazıcı",
+            font=FONT_SMALL,
+            fg_color=("gray85", "gray25"),
+            hover_color=ACCENT,
+            text_color=("gray10", "gray90"),
+            height=28,
+            command=self._open_printer_settings,
+        ).pack(side="left", padx=(0, 6))
 
         ctk.CTkButton(
             badges_frame,
@@ -204,6 +216,26 @@ class SalesView(ctk.CTkFrame):
 
     def _open_scanner_test(self) -> None:
         USBScannerDialog(self)
+
+    def _open_printer_settings(self) -> None:
+        PrinterSettingsDialog(self, on_toast=self.on_toast)
+
+    def _reprint_sale(self, sale: dict) -> None:
+        from app.services.printer_service import print_sale_receipt
+
+        ok, msg = print_sale_receipt(
+            {
+                "sale_id": sale.get("id"),
+                "sold_at": sale.get("sold_at"),
+                "channel": sale.get("channel") or "magaza",
+                "customer_name": sale.get("customer_name"),
+                "note": sale.get("note"),
+                "total_amount": float(sale.get("total_amount") or 0),
+                "items": sale.get("items") or [],
+            },
+            force=True,
+        )
+        self.on_toast(msg, "success" if ok else "error")
 
     def on_show(self) -> None:
         self._bind_keys()
@@ -426,13 +458,26 @@ class SalesView(ctk.CTkFrame):
 
             sold_at_str = str(sale.get("sold_at") or "").replace("T", " ")
             cust_str = f" • 👤 {sale['customer_name']}" if sale.get("customer_name") else ""
+            bottom_row = ctk.CTkFrame(card, fg_color="transparent")
+            bottom_row.pack(fill="x", padx=10, pady=(1, 8))
             ctk.CTkLabel(
-                card,
+                bottom_row,
                 text=f"🕒 {sold_at_str[:19]}{cust_str}",
                 font=(FONT_SMALL[0], 10),
                 text_color=("gray45", "gray65"),
                 anchor="w",
-            ).pack(fill="x", padx=10, pady=(1, 8))
+            ).pack(side="left", fill="x", expand=True)
+            ctk.CTkButton(
+                bottom_row,
+                text="🖨️ Fiş",
+                font=(FONT_SMALL[0], 10, "bold"),
+                fg_color=("gray80", "gray30"),
+                hover_color=ACCENT,
+                text_color=("gray10", "gray90"),
+                width=52,
+                height=22,
+                command=lambda s=sale: self._reprint_sale(s),
+            ).pack(side="right")
 
     def _bind_row_events(self, row, product_id: int) -> None:
         row.bind("<Button-1>", lambda e, pid=product_id: self.cart_table.set_selected_row(pid))

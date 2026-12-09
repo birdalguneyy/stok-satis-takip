@@ -9956,6 +9956,10 @@
         await loadTodayCashSummary();
         if (!isEmployeeBlindMode() && typeof loadDiscrepancyReport === 'function') loadDiscrepancyReport();
 
+        if (json.reconciliation && typeof printDayCloseReceiptSmart === 'function') {
+          printDayCloseReceiptSmart(json.reconciliation, { force: false });
+        }
+
         await askUniversalConfirm(
           '✅ Gün Sonu Tamamlandı & Patrona Bildirildi',
           `<div style="margin:6px 0; padding:18px 14px; border-radius:14px; background:rgba(245,158,11,0.18); border:3px solid #F59E0B; text-align:center;">
@@ -13286,34 +13290,36 @@
 <meta charset="utf-8">
 <title>Sipariş Bilgi Fişi</title>
 <style>
-  @page { size: 80mm auto; margin: 0; }
+  @page { size: 80mm auto; margin: 0mm !important; }
   * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
   html, body {
-    margin: 0; padding: 0; width: 72mm; background: #fff; color: #000;
+    margin: 0 !important; padding: 0 !important; width: 72mm;
+    height: auto !important; min-height: 0 !important;
+    background: #fff; color: #000;
     font-family: 'Segoe UI', Arial, Helvetica, sans-serif;
-    font-size: 12px; line-height: 1.3;
+    font-size: 11.5px; line-height: 1.22;
   }
-  .slip { width: 72mm; padding: 2mm 1mm 4mm 1mm; }
+  .slip { width: 72mm; margin: 0; padding: 0 1mm 0 1mm; }
   .veresiye-banner {
     background: #000; color: #fff; text-align: center;
     font-size: 32px; font-weight: 900; letter-spacing: 3px;
-    padding: 7px 4px; margin-bottom: 6px; border: 3px solid #000;
+    padding: 5px 4px; margin: 0 0 4px 0; border: 3px solid #000;
   }
-  .title { text-align: center; font-size: 16px; font-weight: 900; margin-bottom: 5px; }
+  .title { text-align: center; font-size: 15px; font-weight: 900; margin: 0 0 3px 0; }
   .channel-badge {
     background: #000; color: #fff; text-align: center;
-    font-size: 13px; font-weight: 800; padding: 4px 4px; margin-bottom: 6px;
+    font-size: 12.5px; font-weight: 800; padding: 3px 4px; margin: 0 0 4px 0;
   }
   .row { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
-  .meta { font-size: 11.5px; margin-bottom: 3px; }
-  .hr-solid { border-top: 2px solid #000; margin: 6px 0; }
-  .hr-dashed { border-top: 1px dashed #000; margin: 5px 0; }
-  .col-hdr { font-size: 11px; font-weight: 800; }
-  .item { margin-bottom: 5px; }
-  .item-name { font-size: 12px; font-weight: 800; word-break: break-word; }
-  .item-row { display: flex; justify-content: space-between; font-size: 11.5px; padding-left: 6px; }
-  .total-row { font-size: 16px; font-weight: 900; margin-top: 4px; }
-  .footer { text-align: center; font-size: 10.5px; margin-top: 6px; }
+  .meta { font-size: 11px; margin-bottom: 2px; }
+  .hr-solid { border-top: 2px solid #000; margin: 4px 0; }
+  .hr-dashed { border-top: 1px dashed #000; margin: 3px 0; }
+  .col-hdr { font-size: 10.5px; font-weight: 800; }
+  .item { margin-bottom: 3px; }
+  .item-name { font-size: 11.5px; font-weight: 800; word-break: break-word; }
+  .item-row { display: flex; justify-content: space-between; font-size: 11px; padding-left: 5px; }
+  .total-row { font-size: 15px; font-weight: 900; margin-top: 2px; }
+  .footer { text-align: center; font-size: 10px; margin: 3px 0 0 0; padding: 0; }
 </style>
 </head>
 <body>
@@ -13408,6 +13414,186 @@
         return;
       }
       printReceiptSmart(sale, { force: true });
+    }
+
+    function printDayCloseReceiptViaBrowser80mm(summary) {
+      if (!summary) return;
+      const prefs = getLocalPrinterPrefs();
+      const day = summary.day || {};
+      const comp = summary.comparison || {};
+      const compCash = comp.cash || {};
+      const compPos = comp.pos || {};
+      const compExp = comp.expenses || {};
+
+      const bDate = String(summary.business_date || day.business_date || '').substring(0, 10) || _fmtReceiptDate(null).substring(0, 10);
+      const closedAt = _fmtReceiptDate(day.closed_at || null);
+      const openedBy = String(day.opened_by || '-');
+      const closedBy = String(day.closed_by || 'Yetkili');
+      const hasDiff = !!summary.has_difference;
+
+      const expCash = Number(compCash.expected != null ? compCash.expected : (summary.expected_cash || 0));
+      const cntCash = Number(compCash.actual != null ? compCash.actual : (compCash.entered != null ? compCash.entered : (day.counted_cash || 0)));
+      const diffCash = Number(compCash.diff != null ? compCash.diff : (cntCash - expCash));
+
+      const expPos = Number(compPos.expected != null ? compPos.expected : (summary.expected_pos || 0));
+      const entPos = Number(compPos.actual != null ? compPos.actual : (compPos.entered != null ? compPos.entered : (day.entered_pos_total || 0)));
+      const diffPos = Number(compPos.diff != null ? compPos.diff : (entPos - expPos));
+
+      const diffExp = compExp.diff != null ? Number(compExp.diff) : 0;
+      const uCash = summary.upper_drawer_cash != null ? summary.upper_drawer_cash : day.upper_drawer_cash;
+      const lCash = summary.lower_drawer_cash != null ? summary.lower_drawer_cash : day.lower_drawer_cash;
+      const closingNote = String(day.closing_note || summary.closing_note || '').trim();
+
+      const activeExpenses = (summary.expenses || []).filter(e => String(e.status || 'active').toLowerCase() !== 'cancelled');
+      const expensesListHtml = activeExpenses.length > 0
+        ? `<div class="hr-dashed"></div>` + activeExpenses.map(e => {
+            const pmLbl = String(e.payment_method || 'nakit').toLowerCase() === 'nakit' ? 'N' : 'K';
+            const t = _escHtmlReceipt(e.title || e.category || 'Gider');
+            return `<div class="row sm"><span>• ${t} (${pmLbl})</span><span>${_fmtMoneyTr(e.amount)}</span></div>`;
+          }).join('')
+        : '';
+
+      const activeMovements = (summary.movements || []).filter(m => String(m.status || 'active').toLowerCase() !== 'cancelled');
+      const movListHtml = activeMovements.length > 0
+        ? `<div class="hr-dashed"></div>` + activeMovements.map(m => {
+            const desc = _escHtmlReceipt(m.description || m.category || m.movement_type || 'Hareket');
+            return `<div class="row sm"><span>• ${desc}</span><span>${_fmtMoneyTr(m.amount)}</span></div>`;
+          }).join('')
+        : '';
+
+      const fmtDiff = (d) => `${d >= 0 ? '+' : ''}${_fmtMoneyTr(d)}`;
+
+      const html = `<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Gün Sonu Bilgi Fişi</title>
+<style>
+  @page { size: 80mm auto; margin: 0mm !important; }
+  * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+  html, body {
+    margin: 0 !important; padding: 0 !important; width: 72mm;
+    height: auto !important; min-height: 0 !important;
+    background: #fff; color: #000;
+    font-family: 'Segoe UI', Arial, Helvetica, sans-serif;
+    font-size: 11px; line-height: 1.2;
+  }
+  .slip { width: 72mm; margin: 0; padding: 0 1mm 0 1mm; }
+  .banner {
+    background: #000; color: #fff; text-align: center;
+    font-size: 15px; font-weight: 900; padding: 4px; margin: 0 0 3px 0;
+  }
+  .sub-title { text-align: center; font-size: 11.5px; font-weight: 800; margin: 0 0 3px 0; }
+  .sec { text-align: center; font-size: 11.5px; font-weight: 900; margin: 2px 0; letter-spacing: 0.4px; }
+  .row { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; margin-bottom: 2px; }
+  .sm { font-size: 10px; }
+  .big { font-size: 14px; font-weight: 900; margin: 2px 0; }
+  .hr-solid { border-top: 2px solid #000; margin: 4px 0; }
+  .hr-dashed { border-top: 1px dashed #000; margin: 3px 0; }
+  .status-box {
+    background: #000; color: #fff; text-align: center;
+    font-size: 12.5px; font-weight: 900; padding: 3px; margin: 3px 0;
+  }
+  .footer { text-align: center; font-size: 10px; margin: 3px 0 0 0; padding: 0; }
+</style>
+</head>
+<body>
+  <div class="slip">
+    <div class="banner">GÜN SONU BİLGİ FİŞİ</div>
+    ${prefs.store_name && prefs.store_name.toUpperCase() !== 'SİPARİŞ BİLGİ FİŞİ' ? `<div class="sub-title">${_escHtmlReceipt(prefs.store_name.toUpperCase())}</div>` : ''}
+    <div class="row"><span>İşletme Günü:</span><b>${_escHtmlReceipt(bDate)}</b></div>
+    <div class="row"><span>Kapanış:</span><span>${_escHtmlReceipt(closedAt)}</span></div>
+    <div class="row"><span>Açan / Kapatan:</span><span>${_escHtmlReceipt(openedBy)} / ${_escHtmlReceipt(closedBy)}</span></div>
+    <div class="hr-solid"></div>
+
+    <div class="sec">SATIŞ ÖZETİ</div>
+    <div class="row"><span>Sabah Açılış Kasası:</span><b>${_fmtMoneyTr(summary.opening_amount)}</b></div>
+    <div class="hr-dashed"></div>
+    <div class="row"><span>Nakit Satış (${Number(summary.cash_sales_count || 0)}):</span><b>${_fmtMoneyTr(summary.cash_sales)}</b></div>
+    <div class="row"><span>POS / Kart (${Number(summary.pos_sales_count || 0)}):</span><b>${_fmtMoneyTr(summary.pos_sales)}</b></div>
+    <div class="row"><span>Veresiye (${Number(summary.credit_sales_count || 0)}):</span><b>${_fmtMoneyTr(summary.credit_sales)}</b></div>
+    <div class="row"><span>İnternet (${Number(summary.internet_sales_count || 0)}):</span><b>${_fmtMoneyTr(summary.internet_sales)}</b></div>
+    <div class="hr-dashed"></div>
+    <div class="row big"><span>TOPLAM CİRO (${Number(summary.total_sales_count || 0)}):</span><span>${_fmtMoneyTr(summary.total_revenue)}</span></div>
+    <div class="hr-solid"></div>
+
+    <div class="sec">TAHSİLAT & KASA HAREKETLERİ</div>
+    <div class="row"><span>Veresiye Tahsilat (Nakit):</span><b>${_fmtMoneyTr(summary.credit_collections_cash)}</b></div>
+    <div class="row"><span>Veresiye Tahsilat (POS):</span><b>${_fmtMoneyTr(summary.credit_collections_pos)}</b></div>
+    <div class="row"><span>Diğer Kasa Giriş:</span><b>${_fmtMoneyTr(summary.other_cash_in)}</b></div>
+    <div class="row"><span>Patron Çekiş:</span><b>${_fmtMoneyTr(summary.patron_withdrawals)}</b></div>
+    <div class="row"><span>Diğer Kasa Çıkış:</span><b>${_fmtMoneyTr(summary.other_cash_out)}</b></div>
+    ${movListHtml}
+    <div class="hr-solid"></div>
+
+    <div class="sec">GÜNÜN GİDERLERİ</div>
+    <div class="row"><span>Nakit Giderler:</span><b>${_fmtMoneyTr(summary.cash_expenses)}</b></div>
+    <div class="row"><span>Kart Giderler:</span><b>${_fmtMoneyTr(summary.card_expenses)}</b></div>
+    <div class="row"><b>Toplam Gider:</b><b>${_fmtMoneyTr(summary.total_expenses)}</b></div>
+    ${expensesListHtml}
+    <div class="hr-solid"></div>
+
+    <div class="sec">MUTABAKAT (SİSTEM vs SAYILAN)</div>
+    <div class="row"><span>Beklenen Nakit:</span><b>${_fmtMoneyTr(expCash)}</b></div>
+    <div class="row"><span>Sayılan Nakit:</span><b>${_fmtMoneyTr(cntCash)}</b></div>
+    <div class="row"><b>Nakit Farkı:</b><b>${fmtDiff(diffCash)}</b></div>
+    <div class="hr-dashed"></div>
+    <div class="row"><span>Beklenen POS:</span><b>${_fmtMoneyTr(expPos)}</b></div>
+    <div class="row"><span>Girilen POS:</span><b>${_fmtMoneyTr(entPos)}</b></div>
+    <div class="row"><b>POS Farkı:</b><b>${fmtDiff(diffPos)}</b></div>
+    ${Math.abs(diffExp) >= 0.01 ? `<div class="hr-dashed"></div><div class="row"><b>Gider Farkı:</b><b>${fmtDiff(diffExp)}</b></div>` : ''}
+    <div class="status-box">${hasDiff ? 'FARK VAR!' : 'MUTABAKAT TAM DENK'}</div>
+
+    ${(uCash != null || lCash != null) ? `
+      <div class="sec">ÇEKMECE AYRIMI</div>
+      ${lCash != null ? `<div class="row"><b>Alt Çekmece (Bütün):</b><b>${_fmtMoneyTr(lCash)}</b></div>` : ''}
+      ${uCash != null ? `<div class="row"><b>Üst Çekmece (Bozuk/Devir):</b><b>${_fmtMoneyTr(uCash)}</b></div>` : ''}
+      <div class="hr-solid"></div>
+    ` : ''}
+    ${closingNote ? `<div class="sm" style="margin-bottom:3px;"><b>Not:</b> ${_escHtmlReceipt(closingNote)}</div><div class="hr-dashed"></div>` : ''}
+    <div class="footer">Gün sonu bilgi fişidir.</div>
+  </div>
+</body>
+</html>`;
+
+      let iframe = document.getElementById('receipt-print-frame');
+      if (iframe) iframe.remove();
+      iframe = document.createElement('iframe');
+      iframe.id = 'receipt-print-frame';
+      iframe.style.position = 'fixed';
+      iframe.style.right = '0';
+      iframe.style.bottom = '0';
+      iframe.style.width = '0';
+      iframe.style.height = '0';
+      iframe.style.border = '0';
+      iframe.style.visibility = 'hidden';
+      document.body.appendChild(iframe);
+
+      const doc = iframe.contentWindow.document;
+      doc.open();
+      doc.write(html);
+      doc.close();
+
+      setTimeout(() => {
+        try {
+          iframe.contentWindow.focus();
+          iframe.contentWindow.print();
+        } catch (err) {
+          console.error('Gün sonu 80mm yazdırma hatası:', err);
+        }
+      }, 150);
+    }
+
+    async function printDayCloseReceiptSmart(summary, { force = false } = {}) {
+      if (!summary) return;
+      const prefs = getLocalPrinterPrefs();
+      if (!force && !prefs.enabled) return;
+      const hasLocalServerPrinter = await ensureServerPrinterAvailability();
+      if (hasLocalServerPrinter && !force) {
+        // Yerel Windows sunucusunda /api/cash-day/close zaten arka planda POS-80'e yazdırdı
+        return;
+      }
+      printDayCloseReceiptViaBrowser80mm(summary);
     }
 
     async function openPrinterSettingsModal() {

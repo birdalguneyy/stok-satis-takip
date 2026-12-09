@@ -399,7 +399,7 @@ def render_receipt_image(
 
     # Build drawing commands so measurement & rendering stay 100% in sync
     commands: List[Tuple[str, Any]] = []
-    y = 10
+    y = 2
 
     # HUGE VERESİYE BANNER if credit/veresiye sale
     if is_veresiye:
@@ -515,11 +515,11 @@ def render_receipt_image(
     commands.append(("dashed", (pad_x, y, width - pad_x, y)))
     y += 8
 
-    # Compact footer
+    # Compact footer (minimal bottom whitespace)
     footer_txt = "Bilgi fişidir, mali değeri yoktur."
     fw, fh = _text_size(footer_txt, f_footer)
     commands.append(("text", ((width - fw) // 2, y, footer_txt, f_footer, 0)))
-    y += fh + 16
+    y += fh + 2
 
     # Second pass: draw final image
     img = Image.new("L", (width, y), 255)
@@ -591,9 +591,9 @@ def image_to_escpos_bytes(img: Image.Image, auto_cut: bool = True) -> bytes:
         end_byte = (start_y + slice_h) * bw_bytes_per_row
         out.extend(raster_rows[start_byte:end_byte])
 
-    out.extend(b"\x1b\x64\x04")    # ESC d 4 — Feed 4 lines past cutter
+    out.extend(b"\x1b\x64\x01")    # ESC d 1 — Minimal feed (no wasted paper)
     if auto_cut:
-        out.extend(b"\x1d\x56\x42\x03")  # GS V 66 3 — Feed & partial cut
+        out.extend(b"\x1d\x56\x42\x00")  # GS V 66 0 — Cut with minimal extra feed
 
     return bytes(out)
 
@@ -752,3 +752,243 @@ def print_test_receipt(
 
     with _PRINT_LOCK:
         return send_raw_to_printer(target_printer, escpos_data, doc_name="Test Siparis Fisi")
+
+
+# ---------------------------------------------------------------------------
+# 80mm Gün Sonu Bilgi Fişi (Z-Raporu) — Tüm Detaylar
+# ---------------------------------------------------------------------------
+def render_day_close_image(
+    summary: Dict[str, Any],
+    store_name: str = "GÜN SONU BİLGİ FİŞİ",
+    paper_width_mm: int = 80,
+) -> Image.Image:
+    """80mm termal yazıcı için tüm detayları içeren Gün Sonu Bilgi Fişi görseli üretir."""
+    width = PAPER_DOTS.get(paper_width_mm, 576)
+    scale = width / 576.0
+    pad_x = int(12 * scale)
+    content_w = width - (pad_x * 2)
+
+    f_title = _load_font(max(18, int(28 * scale)), bold=True)
+    f_sec = _load_font(max(15, int(21 * scale)), bold=True)
+    f_b = _load_font(max(14, int(19 * scale)), bold=True)
+    f_r = _load_font(max(14, int(19 * scale)), bold=False)
+    f_big = _load_font(max(18, int(25 * scale)), bold=True)
+    f_sm = _load_font(max(13, int(17 * scale)), bold=False)
+
+    scratch = Image.new("L", (width, 64), 255)
+    m_draw = ImageDraw.Draw(scratch)
+
+    def _sz(txt: str, font) -> Tuple[int, int]:
+        bbox = m_draw.textbbox((0, 0), txt, font=font)
+        return (bbox[2] - bbox[0], bbox[3] - bbox[1])
+
+    commands: List[Tuple[str, Any]] = []
+    y = 2
+
+    def _center(txt: str, font, pad_b: int = 5):
+        nonlocal y
+        for line in _wrap_text(m_draw, txt, font, content_w):
+            tw, th = _sz(line, font)
+            commands.append(("text", ((width - tw) // 2, y, line, font, 0)))
+            y += th + pad_b
+
+    def _banner(txt: str, font):
+        nonlocal y
+        tw, th = _sz(txt, font)
+        bh = th + 12
+        commands.append(("rect", (pad_x, y, width - pad_x, y + bh, 0)))
+        commands.append(("text", ((width - tw) // 2, y + 5, txt, font, 255)))
+        y += bh + 6
+
+    def _kv(left: str, right: str, font_l=f_r, font_r=f_b, pad_b: int = 4):
+        nonlocal y
+        rw, rh = _sz(right, font_r)
+        _, lh = _sz(left, font_l)
+        commands.append(("text", (pad_x, y, left, font_l, 0)))
+        commands.append(("text", (width - pad_x - rw, y, right, font_r, 0)))
+        y += max(lh, rh) + pad_b
+
+    def _solid():
+        nonlocal y
+        y += 2
+        commands.append(("line", (pad_x, y, width - pad_x, y, 2)))
+        y += 6
+
+    def _dashed():
+        nonlocal y
+        y += 1
+        commands.append(("dashed", (pad_x, y, width - pad_x, y)))
+        y += 6
+
+    day = summary.get("day") or {}
+    comp = summary.get("comparison") or {}
+    comp_cash = comp.get("cash") or {}
+    comp_pos = comp.get("pos") or {}
+    comp_exp = comp.get("expenses") or {}
+    b_date = str(summary.get("business_date") or day.get("business_date") or get_turkey_now_str("%Y-%m-%d"))
+    closed_at = _fmt_datetime(day.get("closed_at") or get_turkey_now_str())
+    closed_by = str(day.get("closed_by") or "Yetkili")
+    opened_by = str(day.get("opened_by") or "-")
+    has_diff = bool(summary.get("has_difference"))
+
+    _banner("GÜN SONU BİLGİ FİŞİ", f_title)
+    if store_name and store_name.upper() != "GÜN SONU BİLGİ FİŞİ":
+        _center(store_name.upper(), f_b, 4)
+
+    _kv("İşletme Günü:", b_date, f_r, f_b)
+    _kv("Kapanış Zamanı:", closed_at, f_r, f_r)
+    _kv("Açan / Kapatan:", f"{opened_by} / {closed_by}", f_r, f_r)
+    _solid()
+
+    # 1. AÇILIŞ & SATIŞ ÖZETİ
+    _center("SATIŞ ÖZETİ", f_sec, 4)
+    _kv("Sabah Açılış Kasası:", _fmt_money(summary.get("opening_amount") or 0))
+    _dashed()
+    _kv(f"Nakit Satış ({int(summary.get('cash_sales_count') or 0)}):", _fmt_money(summary.get("cash_sales") or 0))
+    _kv(f"POS / Kart ({int(summary.get('pos_sales_count') or 0)}):", _fmt_money(summary.get("pos_sales") or 0))
+    _kv(f"Veresiye ({int(summary.get('credit_sales_count') or 0)}):", _fmt_money(summary.get("credit_sales") or 0))
+    _kv(f"İnternet ({int(summary.get('internet_sales_count') or 0)}):", _fmt_money(summary.get("internet_sales") or 0))
+    _dashed()
+    _kv(f"TOPLAM CİRO ({int(summary.get('total_sales_count') or 0)}):", _fmt_money(summary.get("total_revenue") or 0), f_big, f_big, 5)
+    _solid()
+
+    # 2. TAHSİLAT & KASA HAREKETLERİ
+    _center("TAHSİLAT & KASA HAREKETLERİ", f_sec, 4)
+    _kv("Veresiye Tahsilat (Nakit):", _fmt_money(summary.get("credit_collections_cash") or 0))
+    _kv("Veresiye Tahsilat (POS):", _fmt_money(summary.get("credit_collections_pos") or 0))
+    _kv("Diğer Kasa Giriş:", _fmt_money(summary.get("other_cash_in") or 0))
+    _kv("Patron Çekiş:", _fmt_money(summary.get("patron_withdrawals") or 0))
+    _kv("Diğer Kasa Çıkış:", _fmt_money(summary.get("other_cash_out") or 0))
+    _solid()
+
+    # 3. GİDERLER
+    _center("GÜNÜN GİDERLERİ", f_sec, 4)
+    _kv("Nakit Giderler:", _fmt_money(summary.get("cash_expenses") or 0))
+    _kv("Kart Giderler:", _fmt_money(summary.get("card_expenses") or 0))
+    _kv("Toplam Gider:", _fmt_money(summary.get("total_expenses") or 0), f_b, f_b)
+    active_expenses = [e for e in (summary.get("expenses") or []) if str(e.get("status") or "active").lower() != "cancelled"]
+    if active_expenses:
+        _dashed()
+        for ex in active_expenses:
+            ex_title = str(ex.get("title") or ex.get("category") or "Gider")[:28]
+            ex_pm = "N" if str(ex.get("payment_method") or "nakit").lower() == "nakit" else "K"
+            _kv(f"• {ex_title} ({ex_pm})", _fmt_money(ex.get("amount") or 0), f_sm, f_sm, 3)
+    _solid()
+
+    # 4. KASA & POS MUTABAKATI
+    _center("MUTABAKAT (SİSTEM vs SAYILAN)", f_sec, 4)
+    exp_cash = float(comp_cash.get("expected") if comp_cash.get("expected") is not None else (summary.get("expected_cash") or 0))
+    cnt_cash = float(comp_cash.get("actual") if comp_cash.get("actual") is not None else (comp_cash.get("entered") if comp_cash.get("entered") is not None else (day.get("counted_cash") or 0)))
+    diff_cash = float(comp_cash.get("diff") if comp_cash.get("diff") is not None else round(cnt_cash - exp_cash, 2))
+    _kv("Beklenen Nakit:", _fmt_money(exp_cash))
+    _kv("Sayılan Nakit:", _fmt_money(cnt_cash))
+    _kv("Nakit Farkı:", f"{diff_cash:+.2f} ₺".replace(".", ","), f_b, f_b)
+    _dashed()
+
+    exp_pos = float(comp_pos.get("expected") if comp_pos.get("expected") is not None else (summary.get("expected_pos") or 0))
+    ent_pos = float(comp_pos.get("actual") if comp_pos.get("actual") is not None else (comp_pos.get("entered") if comp_pos.get("entered") is not None else (day.get("entered_pos_total") or 0)))
+    diff_pos = float(comp_pos.get("diff") if comp_pos.get("diff") is not None else round(ent_pos - exp_pos, 2))
+    _kv("Beklenen POS:", _fmt_money(exp_pos))
+    _kv("Girilen POS:", _fmt_money(ent_pos))
+    _kv("POS Farkı:", f"{diff_pos:+.2f} ₺".replace(".", ","), f_b, f_b)
+
+    if comp_exp and comp_exp.get("diff") is not None and abs(float(comp_exp.get("diff") or 0)) >= 0.01:
+        _dashed()
+        _kv("Gider Farkı:", f"{float(comp_exp.get('diff')):+.2f} ₺".replace(".", ","), f_b, f_b)
+
+    _dashed()
+    _banner("FARK VAR!" if has_diff else "MUTABAKAT TAM DENK", f_sec)
+
+    # 5. ÇEKMECE AYRIMI (DEVİR)
+    u_cash = summary.get("upper_drawer_cash") if summary.get("upper_drawer_cash") is not None else day.get("upper_drawer_cash")
+    l_cash = summary.get("lower_drawer_cash") if summary.get("lower_drawer_cash") is not None else day.get("lower_drawer_cash")
+    if u_cash is not None or l_cash is not None:
+        _center("ÇEKMECE AYRIMI", f_sec, 4)
+        if l_cash is not None:
+            _kv("Alt Çekmece (Bütün):", _fmt_money(l_cash), f_b, f_b)
+        if u_cash is not None:
+            _kv("Üst Çekmece (Bozuk/Devir):", _fmt_money(u_cash), f_b, f_b)
+        _solid()
+
+    closing_note = str(day.get("closing_note") or summary.get("closing_note") or "").strip()
+    if closing_note:
+        for line in _wrap_text(m_draw, f"Not: {closing_note}", f_sm, content_w):
+            _, h = _sz(line, f_sm)
+            commands.append(("text", (pad_x, y, line, f_sm, 0)))
+            y += h + 3
+        _dashed()
+
+    _center("Gün sonu bilgi fişidir.", f_sm, 2)
+
+    img = Image.new("L", (width, y), 255)
+    draw = ImageDraw.Draw(img)
+    for kind, args in commands:
+        if kind == "text":
+            tx, ty, txt, font, fill = args
+            draw.text((tx, ty), txt, font=font, fill=fill)
+        elif kind == "rect":
+            x0, y0, x1, y1, fill = args
+            draw.rectangle([x0, y0, x1, y1], fill=fill)
+        elif kind == "line":
+            x0, y0, x1, y1, lw = args
+            draw.line([x0, y0, x1, y1], fill=0, width=lw)
+        elif kind == "dashed":
+            x0, y0, x1, y1 = args
+            cx = x0
+            while cx < x1:
+                draw.line([cx, y0, min(cx + 8, x1), y1], fill=0, width=1)
+                cx += 14
+    return img
+
+
+def print_day_close_receipt(
+    summary: Dict[str, Any],
+    force: bool = False,
+    printer_override: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Gün Sonu Bilgi Fişini 80mm termal yazıcıya gönderir."""
+    if not is_windows():
+        return False, "Yazıcı yalnızca yerel Windows bilgisayarda çalışır."
+
+    settings = load_printer_settings()
+    if not force and not settings.get("enabled", True):
+        return False, "Otomatik fiş yazdırma ayarı kapalı."
+
+    printer_name = (printer_override or "").strip() or resolve_printer_name(settings)
+    if not printer_name:
+        return False, "Bağlı 80mm yazıcı bulunamadı."
+
+    try:
+        img = render_day_close_image(
+            summary=summary,
+            store_name=settings.get("store_name", "GÜN SONU BİLGİ FİŞİ"),
+            paper_width_mm=int(settings.get("paper_width_mm", 80)),
+        )
+        escpos_data = image_to_escpos_bytes(img, auto_cut=bool(settings.get("auto_cut", True)))
+    except Exception as exc:
+        logger.error("Gün sonu fişi oluşturulamadı: %s", exc, exc_info=True)
+        return False, f"Gün sonu fişi oluşturulamadı: {exc}"
+
+    with _PRINT_LOCK:
+        ok, msg = send_raw_to_printer(printer_name, escpos_data, doc_name="Gun Sonu Bilgi Fisi")
+    return ok, msg
+
+
+def print_day_close_receipt_async(summary: Dict[str, Any], force: bool = False) -> None:
+    """Gün sonu fişini arka planda yazdırır."""
+    if not is_windows():
+        return
+    if not force:
+        if _is_test_environment():
+            return
+        settings = load_printer_settings()
+        if not settings.get("enabled", True):
+            return
+
+    def _worker() -> None:
+        try:
+            print_day_close_receipt(summary, force=force)
+        except Exception as exc:
+            logger.warning("Arka plan gün sonu fiş yazdırma uyarısı: %s", exc)
+
+    threading.Thread(target=_worker, daemon=True, name="DayClosePrinterThread").start()

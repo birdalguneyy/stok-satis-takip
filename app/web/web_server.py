@@ -35,6 +35,7 @@ from app.services.printer_service import (
     is_windows as is_printer_supported,
     list_printers,
     load_printer_settings,
+    print_day_close_receipt_async,
     print_sale_receipt,
     print_sale_receipt_async,
     print_test_receipt,
@@ -2573,6 +2574,11 @@ def close_cash_day_route():
     patron_notification = None
     if ok:
         notify_data_change(user_id)
+        try:
+            if summary:
+                print_day_close_receipt_async(summary)
+        except Exception as e_dc_prt:
+            logger.warning("Gün sonu 80mm fiş yazdırma uyarısı: %s", e_dc_prt)
         try:
             s = summary or {}
             tot_rev = float(s.get("total_revenue") or 0.0)

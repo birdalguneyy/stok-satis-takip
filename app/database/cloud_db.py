@@ -3667,6 +3667,32 @@ class CloudDatabase:
                 conn=conn,
             )
 
+        # Düzenlenen satış tutarını ve ödeme türünü Firebase'e arka planda anında yansıt
+        def _async_sync_edited_sale():
+            try:
+                if self.ensure_firebase() and self.firestore_db:
+                    doc_ref = self.firestore_db.collection("sales").document(f"u{uid}_s{int(sale_id)}")
+                    doc_ref.set(
+                        {
+                            "payment_method": new_pm,
+                            "total_amount": new_total,
+                            "paid_cash_amount": paid_cash,
+                            "paid_pos_amount": paid_pos,
+                            "credit_amount": credit_amt,
+                            "customer_id": eff_cust_id,
+                            "customer_name": eff_cust_name or None,
+                            "note": new_note,
+                            "updated_at": now,
+                        },
+                        merge=True,
+                    )
+                    with self.db.get_connection() as c2:
+                        c2.execute("UPDATE sales SET synced_to_cloud = 1 WHERE id = ?", (int(sale_id),))
+            except Exception as exc_sync:
+                logger.warning("Düzenlenen satış Firestore eşitleme uyarısı: %s", exc_sync)
+
+        threading.Thread(target=_async_sync_edited_sale, daemon=True).start()
+
         return True, f"Fiş #{sale_id} başarıyla güncellendi ({new_total:.2f} ₺).", new_snapshot
 
     def sync_shop_egg_sales_to_farm(self, user_id: Optional[int] = None) -> int:
@@ -4720,11 +4746,12 @@ class CloudDatabase:
             internet_sales_count = 0
             total_sales_count = len(sales_rows)
             for sr in sales_rows:
-                amt = float(sr["total_amount"] or 0.0)
-                pm = str(sr["payment_method"] or "nakit").lower()
-                ch = str(sr["channel"] or "magaza").lower()
-                p_cash = float(sr["paid_cash_amount"] or 0.0)
-                p_pos = float(sr["paid_pos_amount"] or 0.0)
+                # Düzenlenmiş/nihai satış tutarı (total_amount) her zaman esas alınır
+                amt = round(float(sr["total_amount"] or 0.0), 2)
+                pm = str(sr["payment_method"] or "nakit").strip().lower()
+                ch = str(sr["channel"] or "magaza").strip().lower()
+                p_cash = round(float(sr["paid_cash_amount"] or 0.0), 2)
+                p_pos = round(float(sr["paid_pos_amount"] or 0.0), 2)
                 if ch == "internet":
                     internet_sales += amt
                     internet_sales_count += 1
@@ -4732,20 +4759,33 @@ class CloudDatabase:
                     # Tamamı veresiye: kasaya veya POS'a girmez, cari hesaba borç yazılır
                     credit_sales += amt
                     credit_sales_count += 1
-                elif pm == "karma" or p_cash > 0 or p_pos > 0:
-                    if p_cash > 0:
-                        cash_sales += p_cash
+                elif pm == "nakit":
+                    # Nakit satışta düzenlenmiş total_amount her zaman esas alınır
+                    cash_sales += amt
+                    cash_sales_count += 1
+                elif pm in ("kart", "pos"):
+                    # POS/Kart satışta düzenlenmiş total_amount her zaman esas alınır
+                    pos_sales += amt
+                    pos_sales_count += 1
+                elif pm == "karma":
+                    eff_cash = max(0.0, p_cash)
+                    eff_pos = max(0.0, p_pos)
+                    paid_sum = round(eff_cash + eff_pos, 2)
+                    if paid_sum > amt + 0.005 and paid_sum > 0:
+                        # Tutar sonradan aşağı düzenlendiyse nakit/POS dağılımını yeni tutara oranla
+                        ratio = amt / paid_sum
+                        eff_cash = round(eff_cash * ratio, 2)
+                        eff_pos = round(amt - eff_cash, 2)
+                    if eff_cash > 0:
+                        cash_sales += eff_cash
                         cash_sales_count += 1
-                    if p_pos > 0:
-                        pos_sales += p_pos
+                    if eff_pos > 0:
+                        pos_sales += eff_pos
                         pos_sales_count += 1
-                    rem_credit = round(amt - (p_cash + p_pos), 2)
+                    rem_credit = round(amt - (eff_cash + eff_pos), 2)
                     if rem_credit > 0.005:
                         credit_sales += rem_credit
                         credit_sales_count += 1
-                elif pm == "nakit":
-                    cash_sales += amt
-                    cash_sales_count += 1
                 else:
                     pos_sales += amt
                     pos_sales_count += 1

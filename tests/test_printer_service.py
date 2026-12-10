@@ -149,6 +149,46 @@ class TestPrinterService(unittest.TestCase):
             finally:
                 db.db_path = orig_path
 
+    def test_recover_missing_veresiye_records_from_sales_and_collections(self) -> None:
+        from app.database.cloud_db import CloudDatabase
+        from app.database.connection import Database
+        from app.database.migrations import run_migrations
+
+        db = Database()
+        orig_path = db.db_path
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                db.db_path = Path(tmpdir) / "test_recover_credit.db"
+                run_migrations()
+                cdb = CloudDatabase()
+                cdb._hydration_completed = True
+                with db.get_connection() as conn:
+                    conn.execute("PRAGMA foreign_keys = OFF")
+                    # Simulate Render cold-start: sales & tahsilat pulled from Firestore,
+                    # but credit_customers and borc credit_transactions were missing!
+                    conn.execute(
+                        """
+                        INSERT INTO sales (id, user_id, total_amount, item_count, sold_at, channel, payment_method, customer_id, customer_name, paid_cash_amount, paid_pos_amount, credit_amount, status)
+                        VALUES (10, 1, 500.0, 1, '2026-12-08 14:00:00', 'magaza', 'veresiye', 7, 'Ahmet Yılmaz', 0.0, 0.0, 500.0, 'active')
+                        """
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO credit_transactions (id, user_id, customer_id, tx_type, payment_method, amount_kurus, signed_kurus, description, tx_date, status)
+                        VALUES (99, 1, 7, 'tahsilat', 'nakit', 20000, -20000, 'Kısmi tahsilat', '2026-12-09 10:00:00', 'active')
+                        """
+                    )
+
+                res = cdb.get_credit_customers(user_id=1)
+                customers = res["customers"]
+                self.assertEqual(len(customers), 1)
+                self.assertEqual(customers[0]["id"], 7)
+                self.assertEqual(customers[0]["name"], "Ahmet Yılmaz")
+                # 500 TL borç - 200 TL tahsilat = 300 TL kalan bakiye!
+                self.assertAlmostEqual(customers[0]["balance"], 300.0, places=2)
+            finally:
+                db.db_path = orig_path
+
     def test_settings_save_and_load(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir) / "printer_settings.json"

@@ -1378,6 +1378,24 @@ class CloudDatabase:
                 except Exception as e:
                     logger.warning(f"Cari hesapları buluttan çekme hatası: {e}")
 
+                # 7b. Bulutta credit_customers / credit_transactions eksik kalmış eski veresiye satışlarını otomatik kurtar
+                try:
+                    recovered_cc, recovered_ct = self._rebuild_missing_credit_ledger_in_conn(conn)
+                    if recovered_cc or recovered_ct:
+                        pulled_count += len(recovered_cc) + len(recovered_ct)
+                        logger.info(
+                            f"Eski veresiye kayıtları satış geçmişinden kurtarıldı: "
+                            f"{len(recovered_cc)} müşteri, {len(recovered_ct)} cari hareket."
+                        )
+                        def _sync_recovered_credits(cc_list=recovered_cc, ct_list=recovered_ct):
+                            for cc_doc in cc_list:
+                                self._sync_doc_to_cloud("credit_customers", f"u{cc_doc['user_id']}_cc{cc_doc['id']}", cc_doc)
+                            for ct_doc in ct_list:
+                                self._sync_doc_to_cloud("credit_transactions", f"u{ct_doc['user_id']}_ct{ct_doc['id']}", ct_doc)
+                        threading.Thread(target=_sync_recovered_credits, daemon=True).start()
+                except Exception as e_rec:
+                    logger.warning(f"Veresiye kurtarma uyarısı: {e_rec}")
+
                 # 8. UPDATE SQLITE AUTOINCREMENT SEQUENCES
                 for tbl in ["users", "categories", "products", "sales", "expenses", "cash_days", "cash_movements", "credit_customers", "credit_transactions", "farm_customers", "farm_egg_sales", "farm_feed_purchases"]:
                     try:
@@ -2535,8 +2553,9 @@ class CloudDatabase:
                     )
 
             # Cari hesap hareketlerini kaydet (borç + satış anı ödemesi)
+            created_credit_txs: List[Dict[str, Any]] = []
             if resolved_cust_id is not None and total_k > 0:
-                conn.execute(
+                borc_cur = conn.execute(
                     """
                     INSERT INTO credit_transactions (
                         user_id, customer_id, sale_id, tx_type, payment_method,
@@ -2550,6 +2569,24 @@ class CloudDatabase:
                         now, created_by, created_by_role, now,
                     ),
                 )
+                borc_tx_id = borc_cur.lastrowid
+                created_credit_txs.append({
+                    "id": borc_tx_id,
+                    "user_id": uid,
+                    "customer_id": resolved_cust_id,
+                    "sale_id": sale_id,
+                    "tx_type": "borc",
+                    "payment_method": pm,
+                    "amount_kurus": total_k,
+                    "signed_kurus": total_k,
+                    "description": f"Satış Fiş #{sale_id}",
+                    "product_summary": product_summary,
+                    "tx_date": now,
+                    "status": "active",
+                    "created_by": created_by,
+                    "created_by_role": created_by_role,
+                    "created_at": now,
+                })
                 # Satış anında yapılan ödeme cariye alacak (-) olarak işlenir
                 ledger_pay_k = total_k if (overpay_k > 0 and ov_mode == "change") else paid_total_k
                 if ledger_pay_k > 0:
@@ -2559,7 +2596,7 @@ class CloudDatabase:
                         if (overpay_k > 0 and ov_mode == "credit")
                         else f"Satış Fiş #{sale_id} ödemesi"
                     )
-                    conn.execute(
+                    odeme_cur = conn.execute(
                         """
                         INSERT INTO credit_transactions (
                             user_id, customer_id, sale_id, tx_type, payment_method,
@@ -2573,6 +2610,24 @@ class CloudDatabase:
                             now, created_by, created_by_role, now,
                         ),
                     )
+                    odeme_tx_id = odeme_cur.lastrowid
+                    created_credit_txs.append({
+                        "id": odeme_tx_id,
+                        "user_id": uid,
+                        "customer_id": resolved_cust_id,
+                        "sale_id": sale_id,
+                        "tx_type": "odeme",
+                        "payment_method": pay_pm,
+                        "amount_kurus": ledger_pay_k,
+                        "signed_kurus": -ledger_pay_k,
+                        "description": pay_desc,
+                        "product_summary": product_summary,
+                        "tx_date": now,
+                        "status": "active",
+                        "created_by": created_by,
+                        "created_by_role": created_by_role,
+                        "created_at": now,
+                    })
 
             # Fazla ödeme para üstü olarak kasadan verildiyse kasa çıkışı kaydet
             if overpay_k > 0 and ov_mode == "change":
@@ -2696,6 +2751,13 @@ class CloudDatabase:
             except Exception as e:
                 logger.warning(f"Firestore satış kaydı iletim hatası: {e}")
                 return
+
+            # Veresiye / cari hesap hareketlerini de Firestore'a anında kaydet (Render deploy'da kaybolmasın!)
+            try:
+                for ctx in created_credit_txs:
+                    self.firestore_db.collection("credit_transactions").document(f"u{uid}_ct{ctx['id']}").set(ctx)
+            except Exception as e_ctx:
+                logger.warning(f"Firestore cari hareket iletim uyarısı: {e_ctx}")
 
             try:
                 for item in cart_items:
@@ -2889,6 +2951,11 @@ class CloudDatabase:
                 (now, actor_name, actor_role, clean_reason, clean_note, f"%Fiş #{numeric_sale_id}%", f"%Fiş #{numeric_sale_id})%", uid),
             )
             # Varsa bu satışa bağlı cari hesap (veresiye) hareketlerini ve para üstü çıkışını da iptal et
+            cancelled_ct_rows = conn.execute(
+                "SELECT id FROM credit_transactions WHERE sale_id = ? AND COALESCE(status, 'active') != 'cancelled'",
+                (numeric_sale_id,),
+            ).fetchall()
+            cancelled_ct_ids = [int(r["id"]) for r in cancelled_ct_rows]
             conn.execute(
                 """
                 UPDATE credit_transactions
@@ -2902,6 +2969,15 @@ class CloudDatabase:
                 """,
                 (now, actor_name, actor_role, clean_reason, clean_note, numeric_sale_id),
             )
+            if cancelled_ct_ids:
+                def _sync_cancelled_cts(ids=cancelled_ct_ids):
+                    for cid_tx in ids:
+                        self._sync_doc_to_cloud(
+                            "credit_transactions",
+                            f"u{uid}_ct{cid_tx}",
+                            {"id": cid_tx, "status": "cancelled", "cancelled_at": now, "cancel_reason": clean_reason},
+                        )
+                threading.Thread(target=_sync_cancelled_cts, daemon=True).start()
             conn.execute(
                 """
                 UPDATE cash_movements
@@ -3593,6 +3669,11 @@ class CloudDatabase:
                     return False, "Veresiye satış için müşteri seçilmeli veya müşteri adı yazılmalıdır!", None
 
             # Eski cari hareketleri iptal et (varsa)
+            old_ct_rows = conn.execute(
+                "SELECT id FROM credit_transactions WHERE sale_id = ? AND COALESCE(status, 'active') != 'cancelled'",
+                (int(sale_id),),
+            ).fetchall()
+            old_ct_ids = [int(r["id"]) for r in old_ct_rows]
             conn.execute(
                 """
                 UPDATE credit_transactions
@@ -3623,9 +3704,10 @@ class CloudDatabase:
                 (new_pm, new_total, paid_cash, paid_pos, credit_amt, eff_cust_id, eff_cust_name or None, new_note, int(sale_id)),
             )
 
+            new_edit_ct_payload = None
             if new_pm == "veresiye" and eff_cust_id and to_kurus(new_total) > 0:
                 amt_k = to_kurus(new_total)
-                conn.execute(
+                edit_ct_cur = conn.execute(
                     """
                     INSERT INTO credit_transactions (
                         user_id, customer_id, sale_id, tx_type, payment_method,
@@ -3639,6 +3721,23 @@ class CloudDatabase:
                         sale["sold_at"], act.get("name") or "Çalışan", normalize_role(act.get("role")), now,
                     ),
                 )
+                new_edit_ct_payload = {
+                    "id": edit_ct_cur.lastrowid,
+                    "user_id": uid,
+                    "customer_id": eff_cust_id,
+                    "sale_id": int(sale_id),
+                    "tx_type": "borc",
+                    "payment_method": "veresiye",
+                    "amount_kurus": amt_k,
+                    "signed_kurus": amt_k,
+                    "description": f"Veresiye Satış (Fiş #{sale_id})",
+                    "product_summary": f"Fiş #{sale_id}",
+                    "tx_date": sale["sold_at"],
+                    "status": "active",
+                    "created_by": act.get("name") or "Çalışan",
+                    "created_by_role": normalize_role(act.get("role")),
+                    "created_at": now,
+                }
 
             old_snapshot = {
                 "id": int(sale_id),
@@ -3688,6 +3787,20 @@ class CloudDatabase:
                     )
                     with self.db.get_connection() as c2:
                         c2.execute("UPDATE sales SET synced_to_cloud = 1 WHERE id = ?", (int(sale_id),))
+                    if eff_cust_id and eff_cust_name:
+                        self.firestore_db.collection("credit_customers").document(f"u{uid}_cc{eff_cust_id}").set(
+                            {"id": eff_cust_id, "user_id": uid, "name": eff_cust_name, "is_active": 1, "created_at": now},
+                            merge=True,
+                        )
+                    for old_ct_id in old_ct_ids:
+                        self.firestore_db.collection("credit_transactions").document(f"u{uid}_ct{old_ct_id}").set(
+                            {"id": old_ct_id, "status": "cancelled", "cancelled_at": now, "cancel_reason": "Satış düzenlendi"},
+                            merge=True,
+                        )
+                    if new_edit_ct_payload:
+                        self.firestore_db.collection("credit_transactions").document(f"u{uid}_ct{new_edit_ct_payload['id']}").set(
+                            new_edit_ct_payload
+                        )
             except Exception as exc_sync:
                 logger.warning("Düzenlenen satış Firestore eşitleme uyarısı: %s", exc_sync)
 
@@ -5551,7 +5664,196 @@ class CloudDatabase:
                 user_id=uid,
                 conn=conn,
             )
-            return True, f"'{clean_name}' cari hesabı oluşturuldu.", dict(row)
+            created_row = dict(row)
+
+        self._sync_doc_to_cloud(
+            "credit_customers",
+            f"u{uid}_cc{cid}",
+            {
+                "id": cid,
+                "user_id": uid,
+                "name": clean_name,
+                "phone": clean_phone or "",
+                "note": clean_note or "",
+                "is_active": 1,
+                "created_at": now,
+            },
+        )
+        return True, f"'{clean_name}' cari hesabı oluşturuldu.", created_row
+
+    def _rebuild_missing_credit_ledger_in_conn(self, conn) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Firestore'da credit_customers / credit_transactions eksik kalmış eski veresiye satışlarını
+        sales tablosundan otomatik kurtarır ve eksik müşteri/borç hareketlerini yeniden oluşturur."""
+        recovered_cc: List[Dict[str, Any]] = []
+        recovered_ct: List[Dict[str, Any]] = []
+
+        sale_rows = conn.execute(
+            """
+            SELECT id, user_id, total_amount, sold_at, note, channel,
+                   COALESCE(payment_method, 'nakit') AS payment_method,
+                   customer_id, customer_name,
+                   COALESCE(paid_cash_amount, 0) AS paid_cash_amount,
+                   COALESCE(paid_pos_amount, 0) AS paid_pos_amount,
+                   COALESCE(credit_amount, 0) AS credit_amount,
+                   overpayment_mode, COALESCE(status, 'active') AS status,
+                   COALESCE(created_by, 'Patron') AS created_by,
+                   COALESCE(created_by_role, 'patron') AS created_by_role
+            FROM sales
+            WHERE COALESCE(status, 'active') != 'cancelled'
+              AND (
+                LOWER(COALESCE(payment_method, '')) = 'veresiye'
+                OR ABS(COALESCE(credit_amount, 0)) > 0.005
+                OR (customer_id IS NOT NULL AND LOWER(COALESCE(payment_method, '')) = 'karma')
+              )
+            ORDER BY id ASC
+            """
+        ).fetchall()
+
+        for sr in sale_rows:
+            s_id = int(sr["id"])
+            s_uid = self._resolve_user_id(sr["user_id"])
+            pm = str(sr["payment_method"] or "veresiye").strip().lower()
+            s_cust_id = sr["customer_id"]
+            s_cust_name = str(sr["customer_name"] or "").strip() or (f"Müşteri #{s_cust_id}" if s_cust_id else "Veresiye Müşterisi")
+            sold_at = normalize_datetime_str(sr["sold_at"])
+
+            # 1. Müşteri credit_customers tablosunda yoksa oluştur (eski customer_id korunarak!)
+            resolved_cid: Optional[int] = None
+            if s_cust_id is not None:
+                c_row = conn.execute("SELECT id FROM credit_customers WHERE id = ?", (int(s_cust_id),)).fetchone()
+                if c_row:
+                    resolved_cid = int(c_row["id"])
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO credit_customers (id, user_id, name, phone, note, is_active, created_at)
+                        VALUES (?, ?, ?, '', '', 1, ?)
+                        """,
+                        (int(s_cust_id), s_uid, s_cust_name, sold_at),
+                    )
+                    resolved_cid = int(s_cust_id)
+                    recovered_cc.append({
+                        "id": resolved_cid, "user_id": s_uid, "name": s_cust_name,
+                        "phone": "", "note": "", "is_active": 1, "created_at": sold_at,
+                    })
+            else:
+                c_row = conn.execute(
+                    "SELECT id FROM credit_customers WHERE (user_id = ? OR user_id IS NULL) AND LOWER(name) = LOWER(?) LIMIT 1",
+                    (s_uid, s_cust_name),
+                ).fetchone()
+                if c_row:
+                    resolved_cid = int(c_row["id"])
+                else:
+                    c_cur = conn.execute(
+                        """
+                        INSERT INTO credit_customers (user_id, name, phone, note, is_active, created_at)
+                        VALUES (?, ?, '', '', 1, ?)
+                        """,
+                        (s_uid, s_cust_name, sold_at),
+                    )
+                    resolved_cid = int(c_cur.lastrowid)
+                    recovered_cc.append({
+                        "id": resolved_cid, "user_id": s_uid, "name": s_cust_name,
+                        "phone": "", "note": "", "is_active": 1, "created_at": sold_at,
+                    })
+                conn.execute("UPDATE sales SET customer_id = ? WHERE id = ?", (resolved_cid, s_id))
+
+            # 2. Bu satış için credit_transactions borç kaydı yoksa yeniden oluştur
+            has_borc = conn.execute(
+                "SELECT id FROM credit_transactions WHERE sale_id = ? AND tx_type = 'borc' LIMIT 1",
+                (s_id,),
+            ).fetchone()
+            total_k = to_kurus(sr["total_amount"] or 0.0)
+            if not has_borc and resolved_cid is not None and total_k > 0:
+                item_rows = conn.execute(
+                    "SELECT product_name, quantity FROM sale_items WHERE sale_id = ? LIMIT 4",
+                    (s_id,),
+                ).fetchall()
+                prod_sum = ", ".join(
+                    f"{int(ir['quantity']) if float(ir['quantity'] or 1).is_integer() else ir['quantity']}x {ir['product_name']}"
+                    for ir in item_rows
+                ) or f"Fiş #{s_id}"
+
+                b_cur = conn.execute(
+                    """
+                    INSERT INTO credit_transactions (
+                        user_id, customer_id, sale_id, tx_type, payment_method,
+                        amount_kurus, signed_kurus, description, product_summary,
+                        tx_date, status, created_by, created_by_role, created_at
+                    ) VALUES (?, ?, ?, 'borc', ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+                    """,
+                    (
+                        s_uid, resolved_cid, s_id, pm,
+                        total_k, total_k, f"Satış Fiş #{s_id}", prod_sum,
+                        sold_at, sr["created_by"], sr["created_by_role"], sold_at,
+                    ),
+                )
+                recovered_ct.append({
+                    "id": int(b_cur.lastrowid), "user_id": s_uid, "customer_id": resolved_cid, "sale_id": s_id,
+                    "tx_type": "borc", "payment_method": pm, "amount_kurus": total_k, "signed_kurus": total_k,
+                    "description": f"Satış Fiş #{s_id}", "product_summary": prod_sum, "tx_date": sold_at,
+                    "status": "active", "created_by": sr["created_by"], "created_by_role": sr["created_by_role"],
+                    "created_at": sold_at,
+                })
+
+                p_cash_k = to_kurus(sr["paid_cash_amount"] or 0.0)
+                p_pos_k = to_kurus(sr["paid_pos_amount"] or 0.0)
+                paid_tot_k = p_cash_k + p_pos_k
+                if pm != "veresiye" and paid_tot_k > 0:
+                    ov_mode = str(sr["overpayment_mode"] or "").lower()
+                    ledger_pay_k = total_k if (paid_tot_k > total_k and ov_mode == "change") else paid_tot_k
+                    pay_pm = "karma" if (p_cash_k > 0 and p_pos_k > 0) else ("nakit" if p_cash_k > 0 else "kart")
+                    o_cur = conn.execute(
+                        """
+                        INSERT INTO credit_transactions (
+                            user_id, customer_id, sale_id, tx_type, payment_method,
+                            amount_kurus, signed_kurus, description, product_summary,
+                            tx_date, status, created_by, created_by_role, created_at
+                        ) VALUES (?, ?, ?, 'odeme', ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+                        """,
+                        (
+                            s_uid, resolved_cid, s_id, pay_pm,
+                            ledger_pay_k, -ledger_pay_k, f"Satış Fiş #{s_id} ödemesi", prod_sum,
+                            sold_at, sr["created_by"], sr["created_by_role"], sold_at,
+                        ),
+                    )
+                    recovered_ct.append({
+                        "id": int(o_cur.lastrowid), "user_id": s_uid, "customer_id": resolved_cid, "sale_id": s_id,
+                        "tx_type": "odeme", "payment_method": pay_pm, "amount_kurus": ledger_pay_k, "signed_kurus": -ledger_pay_k,
+                        "description": f"Satış Fiş #{s_id} ödemesi", "product_summary": prod_sum, "tx_date": sold_at,
+                        "status": "active", "created_by": sr["created_by"], "created_by_role": sr["created_by_role"],
+                        "created_at": sold_at,
+                    })
+
+        # 3. Yetim tahsilat hareketleri için (customer_id var ama credit_customers'da yoksa) müşteri kaydını kurtar
+        orphan_cids = conn.execute(
+            """
+            SELECT DISTINCT ct.customer_id, ct.user_id, MIN(ct.tx_date) AS first_dt
+            FROM credit_transactions ct
+            LEFT JOIN credit_customers cc ON cc.id = ct.customer_id
+            WHERE ct.customer_id IS NOT NULL AND cc.id IS NULL
+            GROUP BY ct.customer_id
+            """
+        ).fetchall()
+        for oc in orphan_cids:
+            oc_id = int(oc["customer_id"])
+            oc_uid = self._resolve_user_id(oc["user_id"])
+            s_name_row = conn.execute(
+                "SELECT customer_name FROM sales WHERE customer_id = ? AND customer_name IS NOT NULL AND TRIM(customer_name) != '' LIMIT 1",
+                (oc_id,),
+            ).fetchone()
+            oc_name = s_name_row["customer_name"].strip() if s_name_row else f"Cari Müşteri #{oc_id}"
+            oc_dt = normalize_datetime_str(oc["first_dt"])
+            conn.execute(
+                "INSERT OR IGNORE INTO credit_customers (id, user_id, name, phone, note, is_active, created_at) VALUES (?, ?, ?, '', '', 1, ?)",
+                (oc_id, oc_uid, oc_name, oc_dt),
+            )
+            recovered_cc.append({
+                "id": oc_id, "user_id": oc_uid, "name": oc_name,
+                "phone": "", "note": "", "is_active": 1, "created_at": oc_dt,
+            })
+
+        return recovered_cc, recovered_ct
 
     def get_credit_customers(
         self,
@@ -5559,6 +5861,24 @@ class CloudDatabase:
         search: str = "",
     ) -> Dict[str, Any]:
         """Tüm cari müşterileri hareketlerden türetilmiş borç bakiyesine göre (en çok borçlu başta) listeler."""
+        if not self._hydration_completed and self.ensure_firebase():
+            try:
+                self.ensure_initial_hydration()
+            except Exception:
+                pass
+        # Eksik veresiye kayıtları varsa satış geçmişinden otomatik kurtar
+        try:
+            with self.db.get_connection() as rconn:
+                rec_cc, rec_ct = self._rebuild_missing_credit_ledger_in_conn(rconn)
+            if rec_cc or rec_ct:
+                def _bg_sync_rec(cc_list=rec_cc, ct_list=rec_ct):
+                    for cc_doc in cc_list:
+                        self._sync_doc_to_cloud("credit_customers", f"u{cc_doc['user_id']}_cc{cc_doc['id']}", cc_doc)
+                    for ct_doc in ct_list:
+                        self._sync_doc_to_cloud("credit_transactions", f"u{ct_doc['user_id']}_ct{ct_doc['id']}", ct_doc)
+                threading.Thread(target=_bg_sync_rec, daemon=True).start()
+        except Exception:
+            pass
         uid = self._resolve_user_id(user_id)
         q = """
             SELECT

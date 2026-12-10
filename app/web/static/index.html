@@ -13351,58 +13351,115 @@
 </body>
 </html>`;
 
-      let iframe = document.getElementById('receipt-print-frame');
-      if (iframe) iframe.remove();
-      iframe = document.createElement('iframe');
-      iframe.id = 'receipt-print-frame';
-      iframe.style.position = 'fixed';
-      iframe.style.right = '0';
-      iframe.style.bottom = '0';
-      iframe.style.width = '0';
-      iframe.style.height = '0';
-      iframe.style.border = '0';
-      iframe.style.visibility = 'hidden';
-      document.body.appendChild(iframe);
-
-      const doc = iframe.contentWindow.document;
-      doc.open();
-      doc.write(html);
-      doc.close();
-
-      setTimeout(() => {
-        try {
-          iframe.contentWindow.focus();
-          iframe.contentWindow.print();
-        } catch (err) {
-          console.error('Tarayıcı 80mm yazdırma hatası:', err);
-          showToast('Yazdırma penceresi açılamadı.', 'error');
-        }
-      }, 150);
+      const bodyMatch = html.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+      const styleMatch = html.match(/<style[^>]*>([\s\S]*?)<\/style>/i);
+      _triggerDirect80mmPrint(bodyMatch ? bodyMatch[1] : html, styleMatch ? styleMatch[1] : '');
     }
 
-    async function printReceiptSmart(saleData, { force = false } = {}) {
+    function _ensureDirect80mmPrintInfrastructure() {
+      if (!document.getElementById('direct-80mm-print-base-style')) {
+        const st = document.createElement('style');
+        st.id = 'direct-80mm-print-base-style';
+        st.textContent = `
+          #direct-80mm-print-root { display: none; }
+          @media print {
+            @page { size: 80mm auto; margin: 0mm !important; }
+            html, body {
+              margin: 0 !important;
+              padding: 0 !important;
+              background: #fff !important;
+              color: #000 !important;
+              width: 72mm !important;
+              height: auto !important;
+              min-height: 0 !important;
+              overflow: visible !important;
+            }
+            body > *:not(#direct-80mm-print-root) {
+              display: none !important;
+            }
+            #direct-80mm-print-root {
+              display: block !important;
+              width: 72mm !important;
+              margin: 0 !important;
+              padding: 0 1mm 0 1mm !important;
+              background: #fff !important;
+              color: #000 !important;
+              -webkit-print-color-adjust: exact !important;
+              print-color-adjust: exact !important;
+            }
+            #direct-80mm-print-root * {
+              -webkit-print-color-adjust: exact !important;
+              print-color-adjust: exact !important;
+              box-sizing: border-box !important;
+            }
+          }
+        `;
+        document.head.appendChild(st);
+      }
+      let root = document.getElementById('direct-80mm-print-root');
+      if (!root) {
+        root = document.createElement('div');
+        root.id = 'direct-80mm-print-root';
+        document.body.appendChild(root);
+      }
+      return root;
+    }
+
+    function _triggerDirect80mmPrint(innerHtml, extraCss) {
+      const root = _ensureDirect80mmPrintInfrastructure();
+      let dynStyle = document.getElementById('direct-80mm-print-dyn-style');
+      if (!dynStyle) {
+        dynStyle = document.createElement('style');
+        dynStyle.id = 'direct-80mm-print-dyn-style';
+        document.head.appendChild(dynStyle);
+      }
+      // Scope extra rules to @media print so screen UI is never affected
+      dynStyle.textContent = `@media print { ${extraCss || ''} }`;
+      root.innerHTML = innerHtml || '';
+
+      const cleanup = () => {
+        try { root.innerHTML = ''; } catch (e) {}
+      };
+      window.onafterprint = cleanup;
+
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          try {
+            window.focus();
+            window.print();
+          } catch (err) {
+            console.error('Tarayıcı 80mm yazdırma hatası:', err);
+            showToast('Yazdırma penceresi açılamadı.', 'error');
+          }
+        });
+      });
+    }
+
+    function printReceiptSmart(saleData, { force = false } = {}) {
       if (!saleData) return;
       const prefs = getLocalPrinterPrefs();
       if (!force && !prefs.enabled) return;
 
-      const hasLocalServerPrinter = await ensureServerPrinterAvailability();
-      if (hasLocalServerPrinter) {
+      if (_serverPrinterAvailable === true) {
         if (!force) {
           // Yerel Windows sunucusunda /api/sales zaten arka planda POS-80'e yazdırdı
           return;
         }
         if (saleData.id) {
-          try {
-            const res = await fetchWithAuth(`/api/printer/reprint/${encodeURIComponent(saleData.id)}`, { method: 'POST' });
-            const data = await res.json();
-            if (data.ok) {
-              showToast(data.message || `Fiş #${saleData.id} yazdırıldı.`, 'success');
-              return;
-            }
-          } catch (e) {}
+          fetchWithAuth(`/api/printer/reprint/${encodeURIComponent(saleData.id)}`, { method: 'POST' })
+            .then(res => res.json())
+            .then(data => {
+              if (data && data.ok) {
+                showToast(data.message || `Fiş #${saleData.id} yazdırıldı.`, 'success');
+              } else {
+                printReceiptViaBrowser80mm(saleData);
+              }
+            })
+            .catch(() => printReceiptViaBrowser80mm(saleData));
+          return;
         }
       }
-      // Render (bulut) veya sunucu yazıcısı yoksa tarayıcıdan 80mm fiş yazdır
+      // Render (bulut) modunda beklemeden doğrudan ana pencereden 80mm yazdır
       printReceiptViaBrowser80mm(saleData);
     }
 
@@ -13556,40 +13613,16 @@
 </body>
 </html>`;
 
-      let iframe = document.getElementById('receipt-print-frame');
-      if (iframe) iframe.remove();
-      iframe = document.createElement('iframe');
-      iframe.id = 'receipt-print-frame';
-      iframe.style.position = 'fixed';
-      iframe.style.right = '0';
-      iframe.style.bottom = '0';
-      iframe.style.width = '0';
-      iframe.style.height = '0';
-      iframe.style.border = '0';
-      iframe.style.visibility = 'hidden';
-      document.body.appendChild(iframe);
-
-      const doc = iframe.contentWindow.document;
-      doc.open();
-      doc.write(html);
-      doc.close();
-
-      setTimeout(() => {
-        try {
-          iframe.contentWindow.focus();
-          iframe.contentWindow.print();
-        } catch (err) {
-          console.error('Gün sonu 80mm yazdırma hatası:', err);
-        }
-      }, 150);
+      const bodyMatch = html.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+      const styleMatch = html.match(/<style[^>]*>([\s\S]*?)<\/style>/i);
+      _triggerDirect80mmPrint(bodyMatch ? bodyMatch[1] : html, styleMatch ? styleMatch[1] : '');
     }
 
-    async function printDayCloseReceiptSmart(summary, { force = false } = {}) {
+    function printDayCloseReceiptSmart(summary, { force = false } = {}) {
       if (!summary) return;
       const prefs = getLocalPrinterPrefs();
       if (!force && !prefs.enabled) return;
-      const hasLocalServerPrinter = await ensureServerPrinterAvailability();
-      if (hasLocalServerPrinter && !force) {
+      if (_serverPrinterAvailable === true && !force) {
         // Yerel Windows sunucusunda /api/cash-day/close zaten arka planda POS-80'e yazdırdı
         return;
       }

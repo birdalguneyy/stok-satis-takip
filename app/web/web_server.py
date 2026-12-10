@@ -35,7 +35,6 @@ from app.services.printer_service import (
     is_windows as is_printer_supported,
     list_printers,
     load_printer_settings,
-    print_day_close_receipt_async,
     print_sale_receipt,
     print_sale_receipt_async,
     print_test_receipt,
@@ -2575,52 +2574,56 @@ def close_cash_day_route():
     if ok:
         notify_data_change(user_id)
         try:
-            if summary:
-                print_day_close_receipt_async(summary)
-        except Exception as e_dc_prt:
-            logger.warning("Gün sonu 80mm fiş yazdırma uyarısı: %s", e_dc_prt)
-        try:
             s = summary or {}
+            day_d = s.get("day") or {}
+            comp = s.get("comparison") or {}
+            comp_cash = comp.get("cash") or {}
+            comp_pos = comp.get("pos") or {}
             tot_rev = float(s.get("total_revenue") or 0.0)
             has_diff = bool(s.get("has_difference"))
-            c_diff = float(s.get("comparison", {}).get("cash", {}).get("diff") or 0.0)
-            p_diff = float(s.get("comparison", {}).get("pos", {}).get("diff") or 0.0)
-            drawer_txt = ""
-            if s.get("upper_drawer_cash") is not None:
-                drawer_txt = (
-                    f" Alt Çekmece (Bütün Para): {float(s.get('lower_drawer_cash') or 0):.2f} ₺ · "
-                    f"Üst Çekmece (Bozuk Para): {float(s['upper_drawer_cash']):.2f} ₺."
+            exp_cash = float(comp_cash.get("expected") if comp_cash.get("expected") is not None else (s.get("expected_cash") or 0.0))
+            cnt_cash = float(comp_cash.get("actual") if comp_cash.get("actual") is not None else (day_d.get("counted_cash") or 0.0))
+            c_diff = float(comp_cash.get("diff") or 0.0)
+            exp_pos = float(comp_pos.get("expected") if comp_pos.get("expected") is not None else (s.get("expected_pos") or 0.0))
+            ent_pos = float(comp_pos.get("actual") if comp_pos.get("actual") is not None else (day_d.get("entered_pos_total") or 0.0))
+            p_diff = float(comp_pos.get("diff") or 0.0)
+            closed_by = str(day_d.get("closed_by") or actor.get("name") or "Çalışan")
+
+            def _tl(v: Any) -> str:
+                return f"{float(v or 0.0):,.2f} ₺".replace(",", "X").replace(".", ",").replace("X", ".")
+
+            lines = [
+                f"📅 {b_date} • Kapatan: {closed_by}",
+                f"Sabah Kasa: {_tl(s.get('opening_amount'))}",
+                f"Nakit: {_tl(s.get('cash_sales'))} ({int(s.get('cash_sales_count') or 0)}) | POS: {_tl(s.get('pos_sales'))} ({int(s.get('pos_sales_count') or 0)})",
+                f"Veresiye: {_tl(s.get('credit_sales'))} ({int(s.get('credit_sales_count') or 0)}) | İnternet: {_tl(s.get('internet_sales'))} ({int(s.get('internet_sales_count') or 0)})",
+                f"TOPLAM CİRO: {_tl(tot_rev)} ({int(s.get('total_sales_count') or 0)} işlem)",
+                f"Tahsilat (N/P): {_tl(s.get('credit_collections_cash'))} / {_tl(s.get('credit_collections_pos'))}",
+                f"Gider: {_tl(s.get('total_expenses'))} | Patron Çekiş: {_tl(s.get('patron_withdrawals'))}",
+                f"Nakit: Sist {_tl(exp_cash)} / Say {_tl(cnt_cash)} (Fark: {c_diff:+.2f} ₺)",
+                f"POS: Sist {_tl(exp_pos)} / Gir {_tl(ent_pos)} (Fark: {p_diff:+.2f} ₺)",
+            ]
+            if s.get("upper_drawer_cash") is not None or s.get("lower_drawer_cash") is not None:
+                lines.append(
+                    f"Alt Çekmece: {_tl(s.get('lower_drawer_cash'))} | Üst Çekmece: {_tl(s.get('upper_drawer_cash'))}"
                 )
-            if has_diff:
-                diff_parts = []
-                if abs(c_diff) >= 0.01:
-                    diff_parts.append(
-                        f"{c_diff:+.2f} ₺ fark var ({'Nakit eksik' if c_diff < 0 else 'Sistem eksik / Kasada fazla'})"
-                    )
-                if abs(p_diff) >= 0.01:
-                    diff_parts.append(
-                        f"POS {p_diff:+.2f} ₺ fark var ({'POS eksik' if p_diff < 0 else 'Sistem eksik / POS fazla'})"
-                    )
-                if not diff_parts:
-                    diff_parts.append("gider mutabakat farkı var")
-                push_title = f"🚨 Gün Sonu Bildirimi — {tot_rev:.2f} ₺ İş (Fark Var)"
-                push_body = (
-                    f"Bugün {tot_rev:.2f} ₺ tutarlık iş oldu; ancak sistem ile çalışanın parası arasında "
-                    f"{' ve '.join(diff_parts)}.{drawer_txt}"
-                )
-            else:
-                push_title = f"📊 Gün Sonu Bildirimi — {tot_rev:.2f} ₺ İş (Tam Denk)"
-                push_body = (
-                    f"Bugün {tot_rev:.2f} ₺ tutarlık iş oldu. Sistem ile çalışanın parası arasında "
-                    f"0.00 ₺ fark var (Tam denk).{drawer_txt}"
-                )
+            c_note = str(day_d.get("closing_note") or "").strip()
+            if c_note:
+                lines.append(f"Not: {c_note}")
+
+            push_title = (
+                f"🚨 Gün Sonu Fişi — {_tl(tot_rev)} (Fark Var)"
+                if has_diff
+                else f"🧾 Gün Sonu Fişi — {_tl(tot_rev)} (Tam Denk)"
+            )
+            push_body = "\n".join(lines)
             patron_notification = {"title": push_title, "body": push_body}
             threading.Thread(
                 target=send_push_to_all,
                 kwargs={
                     "title": push_title,
                     "body": push_body,
-                    "url": "/?open=daily-summary",
+                    "url": f"/?open=day-close-slip&date={b_date}",
                     "tag": f"day-close-{b_date}",
                     "user_id": user_id,
                 },

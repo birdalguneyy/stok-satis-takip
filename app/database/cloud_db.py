@@ -7,7 +7,7 @@ import re
 import secrets
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -169,7 +169,20 @@ class CloudDatabase:
 
         self._hydration_completed = False
         self._hydration_lock = threading.RLock()
+        self._lazy_pull_lock = threading.RLock()
         self._last_pull_timestamp = 0.0
+        self._hydrated_sales_since: Optional[str] = None
+        self._hydrated_eggs_since: Optional[str] = None
+        self._hydrated_expenses_since: Optional[str] = None
+        self._hydrated_cash_days_since: Optional[str] = None
+        self._hydrated_cash_movements_since: Optional[str] = None
+        self._full_sales_archive_hydrated: bool = False
+        self._full_eggs_archive_hydrated: bool = False
+        self._pulled_sales_ranges: set[tuple[str, str]] = set()
+        self._pulled_eggs_ranges: set[tuple[str, str]] = set()
+        self._pulled_expenses_ranges: set[tuple[str, str]] = set()
+        self._pulled_cash_days_ranges: set[tuple[str, str]] = set()
+        self._pulled_cash_movements_ranges: set[tuple[str, str]] = set()
         self._farm_sale_lock = threading.Lock()
         self._recent_farm_sale_hashes: Dict[str, tuple[float, int, str]] = {}
 
@@ -580,12 +593,630 @@ class CloudDatabase:
             self._init_firebase_optional()
             return self.firestore_db is not None
 
+    def _is_quota_blocked(self) -> bool:
+        return time.time() < self._firebase_quota_blocked_until
+
+    def _record_quota_if_needed(self, exc: Exception) -> bool:
+        if self._is_quota_error(exc):
+            self._firebase_quota_blocked_until = time.time() + 180.0
+            self.firebase_last_error = "Firestore günlük kota sınırı aşıldı."
+            return True
+        return False
+
+    @staticmethod
+    def _range_already_covered(ranges: set[tuple[str, str]], start_day: str, end_day: str) -> bool:
+        for ps, pe in ranges:
+            if ps <= start_day and pe >= end_day:
+                return True
+        return False
+
+    @staticmethod
+    def _cutoff_date_str(days_back: int) -> str:
+        return (get_turkey_now() - timedelta(days=max(1, int(days_back)))).strftime("%Y-%m-%d")
+
+    def _sync_cloud_max_id(self, conn, collection_name: str, table_name: str) -> None:
+        """Sadece 1 Firestore READ harcayarak buluttaki en yüksek ID'yi alır ve SQLite AUTOINCREMENT
+        sayacını bu değerin üstünde tutar (eski satışlar çekilmeden de ID çakışmasını %100 önler)."""
+        if not self.firestore_db or self._is_quota_blocked():
+            return
+        try:
+            q = self.firestore_db.collection(collection_name).order_by("id", direction="DESCENDING").limit(1)
+            for doc in q.stream():
+                d = doc.to_dict() or {}
+                raw_id = d.get("id")
+                if raw_id is not None:
+                    cloud_max = int(raw_id)
+                    local_row = conn.execute(f"SELECT COALESCE(MAX(id), 0) FROM {table_name}").fetchone()
+                    local_max = int(local_row[0] or 0) if local_row else 0
+                    target_seq = max(cloud_max, local_max)
+                    if target_seq > 0:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO sqlite_sequence (name, seq) VALUES (?, ?)",
+                            (table_name, target_seq),
+                        )
+        except Exception as exc:
+            self._record_quota_if_needed(exc)
+
+    def _upsert_sales_docs(self, conn, sales_docs, user_id: Optional[int] = None) -> int:
+        pulled = 0
+        for doc in sales_docs:
+            try:
+                d = doc.to_dict() or {}
+                sid = d.get("id")
+                if sid is None:
+                    if doc.id.isdigit():
+                        sid = int(doc.id)
+                    elif "_s" in doc.id:
+                        try:
+                            sid = int(doc.id.split("_s")[-1])
+                        except Exception:
+                            pass
+                    if sid is None:
+                        nums = re.findall(r"\d+", doc.id)
+                        if nums:
+                            sid = int(nums[-1])
+                    if sid is None:
+                        max_s = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM sales").fetchone()[0]
+                        sid = int(max_s)
+                else:
+                    try:
+                        sid = int(sid)
+                    except Exception:
+                        pass
+
+                doc_user_id = d.get("user_id")
+                if doc_user_id is None and doc.id.startswith("u") and "_" in doc.id:
+                    try:
+                        doc_user_id = int(doc.id.split("_")[0][1:])
+                    except Exception:
+                        pass
+                try:
+                    final_uid = int(doc_user_id) if doc_user_id is not None else (int(user_id) if user_id is not None else 1)
+                except Exception:
+                    final_uid = 1
+
+                if sid:
+                    s_at = normalize_datetime_str(d.get("sold_at") or d.get("created_at"))
+                    existing_sale = conn.execute("SELECT sold_at, total_amount, synced_to_cloud FROM sales WHERE id = ?", (sid,)).fetchone()
+                    if existing_sale:
+                        ex_sold = existing_sale["sold_at"]
+                        ex_tot = float(existing_sale["total_amount"] or 0)
+                        ex_synced = int(existing_sale["synced_to_cloud"] if existing_sale["synced_to_cloud"] is not None else 1)
+                        cur_tot = float(d.get("total_amount", 0))
+                        if ex_sold != s_at or abs(ex_tot - cur_tot) > 0.05:
+                            max_s = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM sales").fetchone()[0]
+                            new_sid = max(int(max_s), int(sid) + 1)
+                            if ex_synced == 0:
+                                conn.execute("UPDATE sales SET id = ? WHERE id = ?", (new_sid, sid))
+                                conn.execute("UPDATE sale_items SET sale_id = ? WHERE sale_id = ?", (new_sid, sid))
+                            else:
+                                sid = new_sid
+
+                    try:
+                        raw_item_cnt = int(d.get("item_count") or 0)
+                    except Exception:
+                        raw_item_cnt = 0
+                    items_len = len(d.get("items") or [])
+                    safe_item_count = max(1, raw_item_cnt, items_len)
+
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO sales (
+                            id, user_id, total_amount, item_count, sold_at, note, channel,
+                            payment_method, customer_id, customer_name,
+                            paid_cash_amount, paid_pos_amount, credit_amount, overpayment_mode,
+                            status, created_by, created_by_role, idempotency_key, receipt_no, synced_to_cloud
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                        """,
+                        (
+                            sid,
+                            final_uid,
+                            float(d.get("total_amount", 0)),
+                            safe_item_count,
+                            s_at,
+                            d.get("note", "Satış"),
+                            d.get("channel", "magaza"),
+                            d.get("payment_method") or ("kart" if d.get("channel") == "internet" else "nakit"),
+                            d.get("customer_id"),
+                            d.get("customer_name"),
+                            float(d.get("paid_cash_amount") or 0.0),
+                            float(d.get("paid_pos_amount") or 0.0),
+                            float(d.get("credit_amount") or 0.0),
+                            d.get("overpayment_mode"),
+                            d.get("status") or "active",
+                            d.get("created_by"),
+                            d.get("created_by_role"),
+                            d.get("idempotency_key"),
+                            (str(d.get("receipt_no")).strip() if d.get("receipt_no") else None),
+                        ),
+                    )
+                    items = d.get("items", [])
+                    conn.execute("DELETE FROM sale_items WHERE sale_id = ?", (sid,))
+                    for it in items:
+                        it_pid = it.get("product_id")
+                        if it_pid is not None:
+                            try:
+                                it_pid = int(it_pid)
+                            except Exception:
+                                it_pid = None
+                        if it_pid is not None:
+                            p_chk = conn.execute("SELECT id FROM products WHERE id = ?", (it_pid,)).fetchone()
+                            if not p_chk:
+                                it_pid = None
+                        if it_pid is None:
+                            fb_row = conn.execute("SELECT id FROM products ORDER BY id ASC LIMIT 1").fetchone()
+                            it_pid = int(fb_row[0]) if fb_row else 1
+                        conn.execute(
+                            """
+                            INSERT INTO sale_items (sale_id, product_id, product_name, barcode, unit_price, quantity, subtotal, unit)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                sid,
+                                it_pid,
+                                it.get("product_name") or it.get("name") or "",
+                                it.get("barcode", ""),
+                                float(it.get("unit_price") or it.get("unitPrice") or 0),
+                                float(it.get("quantity") or it.get("qty") or 1),
+                                float(it.get("subtotal") or it.get("totalPrice") or 0),
+                                str(it.get("unit", "adet")),
+                            ),
+                        )
+                    pulled += 1
+            except Exception as s_item_err:
+                logger.warning(f"Satış satırı çekme uyarısı (doc {getattr(doc, 'id', '?')}): {s_item_err}")
+        if pulled > 0:
+            try:
+                backfill_missing_receipt_numbers(conn)
+            except Exception as bf_err:
+                logger.warning(f"Fiş numarası tamamlama uyarısı: {bf_err}")
+        return pulled
+
+    def _upsert_expense_docs(self, conn, exp_docs, user_id: Optional[int] = None, now: Optional[str] = None) -> int:
+        now_s = now or get_turkey_now_str()
+        pulled = 0
+        for doc in exp_docs:
+            d = doc.to_dict() or {}
+            eid = d.get("id")
+            if eid is None:
+                if doc.id.isdigit():
+                    eid = int(doc.id)
+                elif "_e" in doc.id:
+                    try:
+                        eid = int(doc.id.split("_e")[-1])
+                    except Exception:
+                        pass
+                if eid is None:
+                    nums = re.findall(r"\d+", doc.id)
+                    if nums:
+                        eid = int(nums[-1])
+                if eid is None:
+                    max_e = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM expenses").fetchone()[0]
+                    eid = int(max_e)
+            else:
+                try:
+                    eid = int(eid)
+                except Exception:
+                    pass
+
+            doc_user_id = d.get("user_id")
+            if doc_user_id is None and doc.id.startswith("u") and "_" in doc.id:
+                try:
+                    doc_user_id = int(doc.id.split("_")[0][1:])
+                except Exception:
+                    pass
+            try:
+                final_uid = int(doc_user_id) if doc_user_id is not None else (int(user_id) if user_id is not None else 1)
+            except Exception:
+                final_uid = 1
+
+            if eid and d.get("title"):
+                raw_e_date = str(d.get("expense_date") or "").strip()
+                e_date = raw_e_date[:10] if len(raw_e_date) >= 10 else now_s[:10]
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO expenses (
+                        id, user_id, title, amount, category, expense_date, note, status, synced_to_cloud, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    """,
+                    (
+                        eid,
+                        final_uid,
+                        d.get("title"),
+                        float(d.get("amount", 0)),
+                        d.get("category", "Fatura"),
+                        e_date,
+                        d.get("note", ""),
+                        d.get("status") or "active",
+                        normalize_datetime_str(d.get("created_at")),
+                    ),
+                )
+                pulled += 1
+        return pulled
+
+    def _upsert_farm_egg_docs(self, conn, es_docs, user_id: Optional[int] = None) -> int:
+        pulled = 0
+        for doc in es_docs:
+            d = doc.to_dict() or {}
+            es_id = d.get("id")
+            if es_id is None:
+                if doc.id.isdigit():
+                    es_id = int(doc.id)
+                elif "_es" in doc.id:
+                    try:
+                        es_id = int(doc.id.split("_es")[-1])
+                    except Exception:
+                        pass
+                if es_id is None:
+                    nums = re.findall(r"\d+", doc.id)
+                    if nums:
+                        es_id = int(nums[-1])
+                if es_id is None:
+                    max_es = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM farm_egg_sales").fetchone()[0]
+                    es_id = int(max_es)
+            else:
+                try:
+                    es_id = int(es_id)
+                except Exception:
+                    pass
+
+            doc_user_id = d.get("user_id")
+            if doc_user_id is None and doc.id.startswith("u") and "_" in doc.id:
+                try:
+                    doc_user_id = int(doc.id.split("_")[0][1:])
+                except Exception:
+                    pass
+            try:
+                final_uid = int(doc_user_id) if doc_user_id is not None else (int(user_id) if user_id is not None else 1)
+            except Exception:
+                final_uid = 1
+
+            if es_id and d.get("customer_name"):
+                raw_es_date = str(d.get("sale_date") or "").strip()
+                es_sdate = raw_es_date if len(raw_es_date) == 10 else normalize_datetime_str(raw_es_date)
+                existing_es = conn.execute("SELECT customer_name, sale_date FROM farm_egg_sales WHERE id = ?", (es_id,)).fetchone()
+                if existing_es:
+                    ex_date_prefix = str(existing_es["sale_date"] or "")[:10]
+                    new_date_prefix = str(es_sdate or "")[:10]
+                    if existing_es["customer_name"] != d.get("customer_name") or ex_date_prefix != new_date_prefix:
+                        dup_es = conn.execute(
+                            """
+                            SELECT id FROM farm_egg_sales
+                            WHERE user_id = ? AND customer_name = ? AND ABS(box_count - ?) < 0.001
+                              AND ABS(total_amount - ?) < 0.05 AND substr(sale_date, 1, 10) = ? AND source = ?
+                            LIMIT 1
+                            """,
+                            (
+                                final_uid,
+                                d.get("customer_name"),
+                                float(d.get("box_count", 1)),
+                                float(d.get("total_amount", 0)),
+                                new_date_prefix,
+                                d.get("source", "Ciftlik"),
+                            ),
+                        ).fetchone()
+                        if dup_es:
+                            es_id = int(dup_es["id"])
+                        else:
+                            max_es = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM farm_egg_sales").fetchone()[0]
+                            es_id = int(max_es)
+                else:
+                    new_date_prefix = str(es_sdate or "")[:10]
+                    dup_es = conn.execute(
+                        """
+                        SELECT id FROM farm_egg_sales
+                        WHERE user_id = ? AND customer_name = ? AND ABS(box_count - ?) < 0.001
+                          AND ABS(total_amount - ?) < 0.05 AND substr(sale_date, 1, 10) = ?
+                          AND source = ? AND COALESCE(note, '') = ?
+                        LIMIT 1
+                        """,
+                        (
+                            final_uid,
+                            d.get("customer_name"),
+                            float(d.get("box_count", 1)),
+                            float(d.get("total_amount", 0)),
+                            new_date_prefix,
+                            d.get("source", "Ciftlik"),
+                            d.get("note", ""),
+                        ),
+                    ).fetchone()
+                    if dup_es:
+                        es_id = int(dup_es["id"])
+
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO farm_egg_sales (
+                        id, user_id, customer_name, box_count, unit_type, piece_count, unit_price, total_amount,
+                        source, sale_date, note, status, synced_to_cloud, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    """,
+                    (
+                        es_id,
+                        final_uid,
+                        d.get("customer_name"),
+                        float(d.get("box_count", 1)),
+                        d.get("unit_type", "koli"),
+                        float(d.get("piece_count", 0)),
+                        float(d.get("unit_price", 0)),
+                        float(d.get("total_amount", 0)),
+                        d.get("source", "Ciftlik"),
+                        es_sdate,
+                        d.get("note", ""),
+                        d.get("status") or "active",
+                        normalize_datetime_str(d.get("created_at")),
+                    ),
+                )
+                pulled += 1
+        return pulled
+
+    def _upsert_cash_day_docs(self, conn, cd_docs) -> int:
+        pulled = 0
+        for doc in cd_docs:
+            d = doc.to_dict() or {}
+            cd_uid = self._resolve_user_id(d.get("user_id"))
+            b_date = str(d.get("business_date") or "").strip()[:10]
+            if not b_date:
+                continue
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO cash_days (
+                    id, user_id, business_date, opening_amount, opened_at, opened_by, opened_by_role,
+                    opening_note, status, closed_at, closed_by, closed_by_role, closing_amount,
+                    expected_cash, expected_pos, expected_expenses, counted_cash, entered_pos_total,
+                    entered_expenses_total, cash_diff, pos_diff, expense_diff, closing_note,
+                    upper_drawer_cash, lower_drawer_cash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    d.get("id"), cd_uid, b_date, float(d.get("opening_amount") or 0.0),
+                    d.get("opened_at") or get_turkey_now_str(), d.get("opened_by") or "Patron",
+                    d.get("opened_by_role") or "patron", d.get("opening_note") or "",
+                    d.get("status") or "open", d.get("closed_at"), d.get("closed_by"),
+                    d.get("closed_by_role"), d.get("closing_amount"),
+                    d.get("expected_cash"), d.get("expected_pos"), d.get("expected_expenses"),
+                    d.get("counted_cash"), d.get("entered_pos_total"), d.get("entered_expenses_total"),
+                    d.get("cash_diff"), d.get("pos_diff"), d.get("expense_diff"),
+                    d.get("closing_note"), d.get("upper_drawer_cash"), d.get("lower_drawer_cash"),
+                ),
+            )
+            pulled += 1
+        return pulled
+
+    def _upsert_cash_movement_docs(self, conn, cm_docs) -> int:
+        pulled = 0
+        for doc in cm_docs:
+            d = doc.to_dict() or {}
+            cm_id = d.get("id")
+            if not cm_id:
+                continue
+            cm_uid = self._resolve_user_id(d.get("user_id"))
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO cash_movements (
+                    id, user_id, cash_day_id, movement_type, category, amount, description,
+                    customer_name, movement_date, note, status, created_by, created_by_role,
+                    synced_to_cloud, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (
+                    cm_id, cm_uid, d.get("cash_day_id"), d.get("movement_type") or "kasa_cikis",
+                    d.get("category") or "genel", float(d.get("amount") or 0.0),
+                    d.get("description") or "", d.get("customer_name"),
+                    normalize_datetime_str(d.get("movement_date") or d.get("created_at")),
+                    d.get("note") or "", d.get("status") or "active",
+                    d.get("created_by") or "Patron", d.get("created_by_role") or "patron",
+                    normalize_datetime_str(d.get("created_at")),
+                ),
+            )
+            pulled += 1
+        return pulled
+
+    def ensure_sales_range_hydrated(
+        self,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        user_id: Optional[int] = None,
+        include_archive: bool = False,
+    ) -> int:
+        """Yalnızca kullanıcı eski bir tarih aralığına (veya açıkça 'Tümü' arşivine) baktığında
+        Firestore'dan SADECE o aralıktaki satışları çeker ve SQLite önbelleğine yazar (Spark kota dostu!)."""
+        if not self.ensure_firebase() or not self.firestore_db or self._is_quota_blocked():
+            return 0
+        if self._full_sales_archive_hydrated:
+            return 0
+
+        if include_archive:
+            with self._lazy_pull_lock:
+                if self._full_sales_archive_hydrated or self._is_quota_blocked():
+                    return 0
+                try:
+                    docs = list(self.firestore_db.collection("sales").stream())
+                    with self.db.get_connection() as conn:
+                        conn.execute("PRAGMA foreign_keys = OFF")
+                        pulled = self._upsert_sales_docs(conn, docs, user_id=user_id)
+                        conn.execute("PRAGMA foreign_keys = ON")
+                    self._full_sales_archive_hydrated = True
+                    return pulled
+                except Exception as exc:
+                    self._record_quota_if_needed(exc)
+                    logger.warning(f"Satış arşivi isteğe bağlı çekme uyarısı: {exc}")
+                    return 0
+
+        if not start_date or len(str(start_date).strip()) < 10:
+            return 0
+
+        sd = str(start_date).strip()[:10]
+        ed = str(end_date).strip()[:10] if (end_date and len(str(end_date).strip()) >= 10) else get_turkey_now_str("%Y-%m-%d")
+        if self._hydrated_sales_since and sd >= self._hydrated_sales_since:
+            return 0
+
+        fetch_end = min(ed, self._hydrated_sales_since) if self._hydrated_sales_since else ed
+        if fetch_end < sd:
+            fetch_end = sd
+
+        with self._lazy_pull_lock:
+            if self._full_sales_archive_hydrated or self._is_quota_blocked():
+                return 0
+            if self._range_already_covered(self._pulled_sales_ranges, sd, fetch_end):
+                return 0
+            try:
+                q = (
+                    self.firestore_db.collection("sales")
+                    .where("sold_at", ">=", f"{sd} 00:00:00")
+                    .where("sold_at", "<=", f"{fetch_end} 23:59:59")
+                )
+                docs = list(q.stream())
+                with self.db.get_connection() as conn:
+                    conn.execute("PRAGMA foreign_keys = OFF")
+                    pulled = self._upsert_sales_docs(conn, docs, user_id=user_id)
+                    conn.execute("PRAGMA foreign_keys = ON")
+                self._pulled_sales_ranges.add((sd, fetch_end))
+                logger.info(f"İsteğe bağlı geçmiş satışlar çekildi ({sd}..{fetch_end}): {pulled} kayıt.")
+                return pulled
+            except Exception as exc:
+                self._record_quota_if_needed(exc)
+                logger.warning(f"Geçmiş satış aralığı ({sd}..{fetch_end}) çekme uyarısı: {exc}")
+                return 0
+
+    def ensure_expenses_range_hydrated(
+        self,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        user_id: Optional[int] = None,
+    ) -> int:
+        if not start_date or len(str(start_date).strip()) < 10:
+            return 0
+        if not self.ensure_firebase() or not self.firestore_db or self._is_quota_blocked():
+            return 0
+        sd = str(start_date).strip()[:10]
+        ed = str(end_date).strip()[:10] if (end_date and len(str(end_date).strip()) >= 10) else get_turkey_now_str("%Y-%m-%d")
+        if self._hydrated_expenses_since and sd >= self._hydrated_expenses_since:
+            return 0
+        fetch_end = min(ed, self._hydrated_expenses_since) if self._hydrated_expenses_since else ed
+        if fetch_end < sd:
+            fetch_end = sd
+        with self._lazy_pull_lock:
+            if self._is_quota_blocked() or self._range_already_covered(self._pulled_expenses_ranges, sd, fetch_end):
+                return 0
+            try:
+                q = (
+                    self.firestore_db.collection("expenses")
+                    .where("expense_date", ">=", sd)
+                    .where("expense_date", "<=", fetch_end)
+                )
+                docs = list(q.stream())
+                with self.db.get_connection() as conn:
+                    conn.execute("PRAGMA foreign_keys = OFF")
+                    pulled = self._upsert_expense_docs(conn, docs, user_id=user_id)
+                    conn.execute("PRAGMA foreign_keys = ON")
+                self._pulled_expenses_ranges.add((sd, fetch_end))
+                return pulled
+            except Exception as exc:
+                self._record_quota_if_needed(exc)
+                logger.warning(f"Geçmiş gider aralığı ({sd}..{fetch_end}) çekme uyarısı: {exc}")
+                return 0
+
+    def ensure_farm_eggs_range_hydrated(
+        self,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        user_id: Optional[int] = None,
+    ) -> int:
+        if not start_date or len(str(start_date).strip()) < 10:
+            return 0
+        if not self.ensure_firebase() or not self.firestore_db or self._is_quota_blocked() or self._full_eggs_archive_hydrated:
+            return 0
+        sd = str(start_date).strip()[:10]
+        ed = str(end_date).strip()[:10] if (end_date and len(str(end_date).strip()) >= 10) else get_turkey_now_str("%Y-%m-%d")
+        if self._hydrated_eggs_since and sd >= self._hydrated_eggs_since:
+            return 0
+        fetch_end = min(ed, self._hydrated_eggs_since) if self._hydrated_eggs_since else ed
+        if fetch_end < sd:
+            fetch_end = sd
+        with self._lazy_pull_lock:
+            if self._is_quota_blocked() or self._range_already_covered(self._pulled_eggs_ranges, sd, fetch_end):
+                return 0
+            try:
+                q = (
+                    self.firestore_db.collection("farm_egg_sales")
+                    .where("sale_date", ">=", sd)
+                    .where("sale_date", "<=", f"{fetch_end} 23:59:59")
+                )
+                docs = list(q.stream())
+                with self.db.get_connection() as conn:
+                    conn.execute("PRAGMA foreign_keys = OFF")
+                    pulled = self._upsert_farm_egg_docs(conn, docs, user_id=user_id)
+                    conn.execute("PRAGMA foreign_keys = ON")
+                self._pulled_eggs_ranges.add((sd, fetch_end))
+                return pulled
+            except Exception as exc:
+                self._record_quota_if_needed(exc)
+                logger.warning(f"Geçmiş yumurta satış aralığı ({sd}..{fetch_end}) çekme uyarısı: {exc}")
+                return 0
+
+    def ensure_cash_movements_range_hydrated(
+        self,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+    ) -> int:
+        if not start_date or len(str(start_date).strip()) < 10:
+            return 0
+        if not self.ensure_firebase() or not self.firestore_db or self._is_quota_blocked():
+            return 0
+        sd = str(start_date).strip()[:10]
+        ed = str(end_date).strip()[:10] if (end_date and len(str(end_date).strip()) >= 10) else get_turkey_now_str("%Y-%m-%d")
+        if self._hydrated_cash_movements_since and sd >= self._hydrated_cash_movements_since:
+            return 0
+        fetch_end = min(ed, self._hydrated_cash_movements_since) if self._hydrated_cash_movements_since else ed
+        if fetch_end < sd:
+            fetch_end = sd
+        with self._lazy_pull_lock:
+            if self._is_quota_blocked() or self._range_already_covered(self._pulled_cash_movements_ranges, sd, fetch_end):
+                return 0
+            try:
+                q = (
+                    self.firestore_db.collection("cash_movements")
+                    .where("movement_date", ">=", f"{sd} 00:00:00")
+                    .where("movement_date", "<=", f"{fetch_end} 23:59:59")
+                )
+                docs = list(q.stream())
+                with self.db.get_connection() as conn:
+                    conn.execute("PRAGMA foreign_keys = OFF")
+                    pulled = self._upsert_cash_movement_docs(conn, docs)
+                    conn.execute("PRAGMA foreign_keys = ON")
+                self._pulled_cash_movements_ranges.add((sd, fetch_end))
+                return pulled
+            except Exception as exc:
+                self._record_quota_if_needed(exc)
+                return 0
+
+    def ensure_cash_day_hydrated(self, business_date: str, user_id: int) -> None:
+        if not business_date or len(business_date) < 10:
+            return
+        if self._hydrated_cash_days_since and business_date >= self._hydrated_cash_days_since:
+            return
+        if not self.ensure_firebase() or not self.firestore_db or self._is_quota_blocked():
+            return
+        with self._lazy_pull_lock:
+            if self._range_already_covered(self._pulled_cash_days_ranges, business_date, business_date):
+                return
+            try:
+                doc = self.firestore_db.collection("cash_days").document(f"u{user_id}_{business_date}").get()
+                if doc.exists:
+                    with self.db.get_connection() as conn:
+                        conn.execute("PRAGMA foreign_keys = OFF")
+                        self._upsert_cash_day_docs(conn, [doc])
+                        conn.execute("PRAGMA foreign_keys = ON")
+                self._pulled_cash_days_ranges.add((business_date, business_date))
+            except Exception as exc:
+                self._record_quota_if_needed(exc)
+
     def ensure_initial_hydration(self, force: bool = False) -> bool:
         """Render konteyneri yeni dağıtıldığında veya SQLite sıfırlandığında,
-        buluttaki tüm verileri SQLite'a aktarır.
-        SQLite'ta gerçek veri varsa (demo harici ürün ve satışlar) Firestore'u boş yere okumaz (READ harcamaz).
+        Spark kota dostu şekilde çekirdek verileri + son günleri SQLite'a aktarır.
+        Eski satış arşivi açılışta çekilmez; kullanıcı geçmiş tarih seçtiğinde isteğe bağlı çekilir.
         """
-        if not self.ensure_firebase():
+        if not self.ensure_firebase() or self._is_quota_blocked():
             return False
 
         with self._hydration_lock:
@@ -594,11 +1225,9 @@ class CloudDatabase:
 
             with self.db.get_connection() as conn:
                 real_p_cnt = conn.execute("SELECT COUNT(*) FROM products WHERE barcode NOT LIKE '86900000000%'").fetchone()[0]
-                s_cnt = conn.execute("SELECT COUNT(*) FROM sales").fetchone()[0]
-                es_cnt = conn.execute("SELECT COUNT(*) FROM farm_egg_sales").fetchone()[0]
 
-            # Sadece hem gerçek ürünler hem de satışlar (mağaza veya çiftlik) zaten yerelde mevcutsa atla
-            if not force and real_p_cnt > 0 and (s_cnt > 0 or es_cnt > 0):
+            # Gerçek ürünler yerelde mevcutsa tekrar toplu okuma yapma (0 READ)
+            if not force and real_p_cnt > 0:
                 self._hydration_completed = True
                 return True
 
@@ -606,37 +1235,48 @@ class CloudDatabase:
             if not force and (now_ts - self._last_pull_timestamp < 30):
                 return True
 
-            logger.info("Firestore ilk veri yüklemesi (initial hydration) başlatılıyor...")
+            logger.info("Firestore Spark-dostu ilk veri yüklemesi (çekirdek + son günler) başlatılıyor...")
             try:
-                pulled = self.pull_all_from_firebase()
+                pulled = self.pull_all_from_firebase(recent_only=True)
                 self._last_pulled_count = pulled
-                self._hydration_completed = True
+                if not self._is_quota_blocked():
+                    self._hydration_completed = True
                 self._last_pull_timestamp = time.time()
                 logger.info(f"Firestore ilk veri yüklemesi tamamlandı: {pulled} kayıt yerel SQLite'a aktarıldı.")
-                return True
+                return not self._is_quota_blocked()
             except Exception as e:
+                self._record_quota_if_needed(e)
                 logger.warning(f"Firestore initial hydration hatası: {e}")
                 return False
 
     # ════════════════════════════════════════════════════════════════════
-    # BULUTTAN YEREL VERİTABANINA TAM VERİ AKTARIMI (HYDRATION)
+    # BULUTTAN YEREL VERİTABANINA AKILLI VERİ AKTARIMI (SPARK KOTA DOSTU)
     # ════════════════════════════════════════════════════════════════════
 
-    def pull_all_from_firebase(self, user_id: Optional[int] = None) -> int:
+    def pull_all_from_firebase(self, user_id: Optional[int] = None, recent_only: bool = True) -> int:
         """Firestore üzerindeki verileri yerel SQLite veritabanına aktarır.
-        Eğer user_id belirtilmişse SADECE o kullanıcıya ait verileri çeker (Kullanıcılar Arası Tam İzolasyon!).
+        recent_only=True (varsayılan): Çekirdek tablolar (ürünler, kullanıcılar, cari müşteriler/bakiyeler)
+        öncelikli olarak çekilir; satış/gider/kasa/yumurta için yalnızca son günler çekilir.
+        Eski geçmiş kayıtlar kullanıcı geçmiş tarih seçtiğinde isteğe bağlı (lazy) çekilir.
         """
-        if not self.firestore_db:
+        if not self.firestore_db or self._is_quota_blocked():
             return 0
 
         pulled_count = 0
         now = get_turkey_now_str()
+        sales_days = max(1, int(os.getenv("HYDRATION_SALES_DAYS", "7")))
+        egg_days = max(1, int(os.getenv("HYDRATION_EGG_DAYS", "14")))
+        ops_days = max(1, int(os.getenv("HYDRATION_OPS_DAYS", "30")))
+        sales_cutoff = self._cutoff_date_str(sales_days)
+        egg_cutoff = self._cutoff_date_str(egg_days)
+        ops_cutoff = self._cutoff_date_str(ops_days)
+        quota_hit = False
 
         try:
             with self.db.get_connection() as conn:
                 conn.execute("PRAGMA foreign_keys = OFF")
 
-                # 1. PULL USERS
+                # 1. PULL USERS (Öncelik 1 — çekirdek)
                 try:
                     user_docs = self.firestore_db.collection("users").stream()
                     for doc in user_docs:
@@ -664,84 +1304,34 @@ class CloudDatabase:
                             )
                             pulled_count += 1
                 except Exception as e:
+                    quota_hit = self._record_quota_if_needed(e)
                     logger.warning(f"Kullanıcıları buluttan çekme hatası: {e}")
 
-                # 2. PULL CATEGORIES
-                try:
-                    cat_docs = self.firestore_db.collection("categories").stream()
-                    for doc in cat_docs:
-                        d = doc.to_dict()
-                        cid = d.get("id")
-                        if cid is None:
-                            if doc.id.isdigit():
-                                cid = int(doc.id)
-                            elif "_c" in doc.id:
-                                try:
-                                    cid = int(doc.id.split("_c")[-1])
-                                except Exception:
-                                    pass
-                            if cid is None:
-                                nums = re.findall(r"\d+", doc.id)
-                                if nums:
-                                    cid = int(nums[-1])
-                            if cid is None:
-                                max_c = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM categories").fetchone()[0]
-                                cid = int(max_c)
-                        else:
-                            try:
-                                cid = int(cid)
-                            except Exception:
-                                pass
-
-                        doc_user_id = d.get("user_id")
-                        if doc_user_id is None and doc.id.startswith("u") and "_" in doc.id:
-                            try:
-                                doc_user_id = int(doc.id.split("_")[0][1:])
-                            except Exception:
-                                pass
-                        try:
-                            final_uid = int(doc_user_id) if doc_user_id is not None else (int(user_id) if user_id is not None else 1)
-                        except Exception:
-                            final_uid = 1
-
-                        if cid and d.get("name"):
-                            conn.execute(
-                                """
-                                INSERT OR REPLACE INTO categories (
-                                    id, name, user_id, synced_to_cloud
-                                ) VALUES (?, ?, ?, 1)
-                                """,
-                                (cid, d.get("name"), final_uid),
-                            )
-                            pulled_count += 1
-                except Exception as e:
-                    logger.warning(f"Kategorileri buluttan çekme hatası: {e}")
-
-                # 3. PULL PRODUCTS
-                try:
-                    p_docs = self.firestore_db.collection("products").stream()
-                    for doc in p_docs:
-                        try:
+                # 2. PULL CATEGORIES (Öncelik 1 — çekirdek)
+                if not quota_hit:
+                    try:
+                        cat_docs = self.firestore_db.collection("categories").stream()
+                        for doc in cat_docs:
                             d = doc.to_dict()
-                            pid = d.get("id")
-                            if pid is None:
+                            cid = d.get("id")
+                            if cid is None:
                                 if doc.id.isdigit():
-                                    pid = int(doc.id)
-                                elif "_p" in doc.id:
+                                    cid = int(doc.id)
+                                elif "_c" in doc.id:
                                     try:
-                                        pid = int(doc.id.split("_p")[-1])
+                                        cid = int(doc.id.split("_c")[-1])
                                     except Exception:
                                         pass
-                                if pid is None:
+                                if cid is None:
                                     nums = re.findall(r"\d+", doc.id)
                                     if nums:
-                                        pid = int(nums[-1])
-                                if pid is None:
-                                    max_p = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM products").fetchone()[0]
-                                    pid = int(max_p)
+                                        cid = int(nums[-1])
+                                if cid is None:
+                                    max_c = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM categories").fetchone()[0]
+                                    cid = int(max_c)
                             else:
                                 try:
-                                    pid = int(pid)
+                                    cid = int(cid)
                                 except Exception:
                                     pass
 
@@ -756,678 +1346,446 @@ class CloudDatabase:
                             except Exception:
                                 final_uid = 1
 
-                            if pid and d.get("name"):
-                                existing_p = conn.execute(
-                                    "SELECT synced_to_cloud FROM products WHERE id = ?",
-                                    (pid,),
-                                ).fetchone()
-                                if existing_p and int(existing_p["synced_to_cloud"] or 0) == 0:
-                                    continue
-
-                                cat_id = d.get("category_id") or 1
-                                try:
-                                    cat_id = int(cat_id)
-                                except Exception:
-                                    cat_id = 1
-                                # Ensure category exists for foreign key
-                                conn.execute(
-                                    "INSERT OR IGNORE INTO categories (id, name, user_id, synced_to_cloud) VALUES (?, 'Genel', ?, 1)",
-                                    (cat_id, final_uid),
-                                )
-                                pur_price = max(0.0, float(d.get("purchase_price") or 0.0))
-                                sal_price = max(0.0, float(d.get("sale_price") or 0.0))
-                                stk_qty = max(0.0, float(d.get("stock_quantity") or 0.0))
-                                crit_level = max(0.0, float(d.get("critical_stock_level") or 5.0))
+                            if cid and d.get("name"):
                                 conn.execute(
                                     """
-                                    INSERT OR REPLACE INTO products (
-                                        id, user_id, category_id, name, barcode, purchase_price, sale_price,
-                                        stock_quantity, critical_stock_level, unit, image_path, is_active, synced_to_cloud, created_at, updated_at
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                                    INSERT OR REPLACE INTO categories (
+                                        id, name, user_id, synced_to_cloud
+                                    ) VALUES (?, ?, ?, 1)
                                     """,
-                                    (
-                                        pid,
-                                        final_uid,
-                                        cat_id,
-                                        str(d.get("name", "Ürün")),
-                                        str(d.get("barcode") or f"KOD{pid}"),
-                                        pur_price,
-                                        sal_price,
-                                        stk_qty,
-                                        crit_level,
-                                        str(d.get("unit") or "adet"),
-                                        str(d.get("image_path") or ""),
-                                        int(d.get("is_active", 1)),
-                                        normalize_datetime_str(d.get("created_at")),
-                                        normalize_datetime_str(d.get("updated_at")),
-                                    ),
+                                    (cid, d.get("name"), final_uid),
                                 )
                                 pulled_count += 1
-                        except Exception as p_item_err:
-                            logger.warning(f"Ürün satırı çekme hatası (doc {doc.id}): {p_item_err}")
+                    except Exception as e:
+                        quota_hit = self._record_quota_if_needed(e)
+                        logger.warning(f"Kategorileri buluttan çekme hatası: {e}")
 
+                # 3. PULL PRODUCTS (Öncelik 1 — POS için en kritik veri!)
+                if not quota_hit:
                     try:
-                        max_p = conn.execute("SELECT COALESCE(MAX(id), 0) FROM products").fetchone()[0]
-                        if max_p:
-                            conn.execute("INSERT OR REPLACE INTO sqlite_sequence (name, seq) VALUES ('products', ?)", (max_p,))
-                    except Exception:
-                        pass
-                except Exception as e:
-                    logger.warning(f"Ürünleri buluttan çekme hatası: {e}")
-
-                # 4. PULL SALES & SALE ITEMS
-                try:
-                    sales_docs = self.firestore_db.collection("sales").stream()
-                    for doc in sales_docs:
-                        try:
-                            d = doc.to_dict() or {}
-                            sid = d.get("id")
-                            if sid is None:
-                                if doc.id.isdigit():
-                                    sid = int(doc.id)
-                                elif "_s" in doc.id:
+                        p_docs = self.firestore_db.collection("products").stream()
+                        for doc in p_docs:
+                            try:
+                                d = doc.to_dict()
+                                pid = d.get("id")
+                                if pid is None:
+                                    if doc.id.isdigit():
+                                        pid = int(doc.id)
+                                    elif "_p" in doc.id:
+                                        try:
+                                            pid = int(doc.id.split("_p")[-1])
+                                        except Exception:
+                                            pass
+                                    if pid is None:
+                                        nums = re.findall(r"\d+", doc.id)
+                                        if nums:
+                                            pid = int(nums[-1])
+                                    if pid is None:
+                                        max_p = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM products").fetchone()[0]
+                                        pid = int(max_p)
+                                else:
                                     try:
-                                        sid = int(doc.id.split("_s")[-1])
+                                        pid = int(pid)
                                     except Exception:
                                         pass
-                                if sid is None:
-                                    nums = re.findall(r"\d+", doc.id)
-                                    if nums:
-                                        sid = int(nums[-1])
-                                if sid is None:
-                                    max_s = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM sales").fetchone()[0]
-                                    sid = int(max_s)
-                            else:
+
+                                doc_user_id = d.get("user_id")
+                                if doc_user_id is None and doc.id.startswith("u") and "_" in doc.id:
+                                    try:
+                                        doc_user_id = int(doc.id.split("_")[0][1:])
+                                    except Exception:
+                                        pass
                                 try:
-                                    sid = int(sid)
+                                    final_uid = int(doc_user_id) if doc_user_id is not None else (int(user_id) if user_id is not None else 1)
                                 except Exception:
-                                    pass
+                                    final_uid = 1
 
-                            doc_user_id = d.get("user_id")
-                            if doc_user_id is None and doc.id.startswith("u") and "_" in doc.id:
-                                try:
-                                    doc_user_id = int(doc.id.split("_")[0][1:])
-                                except Exception:
-                                    pass
-                            try:
-                                final_uid = int(doc_user_id) if doc_user_id is not None else (int(user_id) if user_id is not None else 1)
-                            except Exception:
-                                final_uid = 1
+                                if pid and d.get("name"):
+                                    existing_p = conn.execute(
+                                        "SELECT synced_to_cloud FROM products WHERE id = ?",
+                                        (pid,),
+                                    ).fetchone()
+                                    if existing_p and int(existing_p["synced_to_cloud"] or 0) == 0:
+                                        continue
 
-                            if sid:
-                                s_at = normalize_datetime_str(d.get("sold_at") or d.get("created_at"))
-                                # ID çakışma önleme: Farklı bir satışın üzerine yazılmasını engelle
-                                existing_sale = conn.execute("SELECT sold_at, total_amount, synced_to_cloud FROM sales WHERE id = ?", (sid,)).fetchone()
-                                if existing_sale:
-                                    ex_sold = existing_sale["sold_at"]
-                                    ex_tot = float(existing_sale["total_amount"] or 0)
-                                    ex_synced = int(existing_sale["synced_to_cloud"] if existing_sale["synced_to_cloud"] is not None else 1)
-                                    cur_tot = float(d.get("total_amount", 0))
-                                    if ex_sold != s_at or abs(ex_tot - cur_tot) > 0.05:
-                                        max_s = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM sales").fetchone()[0]
-                                        new_sid = max(int(max_s), int(sid) + 1)
-                                        if ex_synced == 0:
-                                            conn.execute("UPDATE sales SET id = ? WHERE id = ?", (new_sid, sid))
-                                            conn.execute("UPDATE sale_items SET sale_id = ? WHERE sale_id = ?", (new_sid, sid))
-                                        else:
-                                            sid = new_sid
-
-                                try:
-                                    raw_item_cnt = int(d.get("item_count") or 0)
-                                except Exception:
-                                    raw_item_cnt = 0
-                                items_len = len(d.get("items") or [])
-                                safe_item_count = max(1, raw_item_cnt, items_len)
-
-                                conn.execute(
-                                    """
-                                    INSERT OR REPLACE INTO sales (
-                                        id, user_id, total_amount, item_count, sold_at, note, channel,
-                                        payment_method, customer_id, customer_name,
-                                        paid_cash_amount, paid_pos_amount, credit_amount, overpayment_mode,
-                                        status, created_by, created_by_role, idempotency_key, receipt_no, synced_to_cloud
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-                                    """,
-                                    (
-                                        sid,
-                                        final_uid,
-                                        float(d.get("total_amount", 0)),
-                                        safe_item_count,
-                                        s_at,
-                                        d.get("note", "Satış"),
-                                        d.get("channel", "magaza"),
-                                        d.get("payment_method") or ("kart" if d.get("channel") == "internet" else "nakit"),
-                                        d.get("customer_id"),
-                                        d.get("customer_name"),
-                                        float(d.get("paid_cash_amount") or 0.0),
-                                        float(d.get("paid_pos_amount") or 0.0),
-                                        float(d.get("credit_amount") or 0.0),
-                                        d.get("overpayment_mode"),
-                                        d.get("status") or "active",
-                                        d.get("created_by"),
-                                        d.get("created_by_role"),
-                                        d.get("idempotency_key"),
-                                        (str(d.get("receipt_no")).strip() if d.get("receipt_no") else None),
-                                    ),
-                                )
-                                # Sale items
-                                items = d.get("items", [])
-                                conn.execute("DELETE FROM sale_items WHERE sale_id = ?", (sid,))
-                                for it in items:
-                                    it_pid = it.get("product_id")
-                                    if it_pid is not None:
-                                        try:
-                                            it_pid = int(it_pid)
-                                        except Exception:
-                                            it_pid = None
-                                    if it_pid is not None:
-                                        p_chk = conn.execute("SELECT id FROM products WHERE id = ?", (it_pid,)).fetchone()
-                                        if not p_chk:
-                                            it_pid = None
-                                    if it_pid is None:
-                                        fb_row = conn.execute("SELECT id FROM products ORDER BY id ASC LIMIT 1").fetchone()
-                                        it_pid = int(fb_row[0]) if fb_row else 1
+                                    cat_id = d.get("category_id") or 1
+                                    try:
+                                        cat_id = int(cat_id)
+                                    except Exception:
+                                        cat_id = 1
+                                    conn.execute(
+                                        "INSERT OR IGNORE INTO categories (id, name, user_id, synced_to_cloud) VALUES (?, 'Genel', ?, 1)",
+                                        (cat_id, final_uid),
+                                    )
+                                    pur_price = max(0.0, float(d.get("purchase_price") or 0.0))
+                                    sal_price = max(0.0, float(d.get("sale_price") or 0.0))
+                                    stk_qty = max(0.0, float(d.get("stock_quantity") or 0.0))
+                                    crit_level = max(0.0, float(d.get("critical_stock_level") or 5.0))
                                     conn.execute(
                                         """
-                                        INSERT INTO sale_items (sale_id, product_id, product_name, barcode, unit_price, quantity, subtotal, unit)
-                                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                        INSERT OR REPLACE INTO products (
+                                            id, user_id, category_id, name, barcode, purchase_price, sale_price,
+                                            stock_quantity, critical_stock_level, unit, image_path, is_active, synced_to_cloud, created_at, updated_at
+                                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                                         """,
                                         (
-                                            sid,
-                                            it_pid,
-                                            it.get("product_name") or it.get("name") or "",
-                                            it.get("barcode", ""),
-                                            float(it.get("unit_price") or it.get("unitPrice") or 0),
-                                            float(it.get("quantity") or it.get("qty") or 1),
-                                            float(it.get("subtotal") or it.get("totalPrice") or 0),
-                                            str(it.get("unit", "adet")),
+                                            pid,
+                                            final_uid,
+                                            cat_id,
+                                            str(d.get("name", "Ürün")),
+                                            str(d.get("barcode") or f"KOD{pid}"),
+                                            pur_price,
+                                            sal_price,
+                                            stk_qty,
+                                            crit_level,
+                                            str(d.get("unit") or "adet"),
+                                            str(d.get("image_path") or ""),
+                                            int(d.get("is_active", 1)),
+                                            normalize_datetime_str(d.get("created_at")),
+                                            normalize_datetime_str(d.get("updated_at")),
                                         ),
                                     )
-                                pulled_count += 1
-                        except Exception as s_item_err:
-                            logger.warning(f"Satış satırı çekme uyarısı (doc {doc.id}): {s_item_err}")
-                    try:
-                        backfill_missing_receipt_numbers(conn)
-                    except Exception as bf_err:
-                        logger.warning(f"Fiş numarası tamamlama uyarısı: {bf_err}")
-                except Exception as e:
-                    logger.warning(f"Satışları buluttan çekme hatası: {e}")
+                                    pulled_count += 1
+                            except Exception as p_item_err:
+                                logger.warning(f"Ürün satırı çekme hatası (doc {doc.id}): {p_item_err}")
 
-                # 5. PULL EXPENSES
-                try:
-                    exp_docs = self.firestore_db.collection("expenses").stream()
-                    for doc in exp_docs:
-                        d = doc.to_dict()
-                        eid = d.get("id")
-                        if eid is None:
-                            if doc.id.isdigit():
-                                eid = int(doc.id)
-                            elif "_e" in doc.id:
-                                try:
-                                    eid = int(doc.id.split("_e")[-1])
-                                except Exception:
-                                    pass
-                            if eid is None:
-                                nums = re.findall(r"\d+", doc.id)
-                                if nums:
-                                    eid = int(nums[-1])
-                            if eid is None:
-                                max_e = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM expenses").fetchone()[0]
-                                eid = int(max_e)
-                        else:
-                            try:
-                                eid = int(eid)
-                            except Exception:
-                                pass
-
-                        doc_user_id = d.get("user_id")
-                        if doc_user_id is None and doc.id.startswith("u") and "_" in doc.id:
-                            try:
-                                doc_user_id = int(doc.id.split("_")[0][1:])
-                            except Exception:
-                                pass
                         try:
-                            final_uid = int(doc_user_id) if doc_user_id is not None else (int(user_id) if user_id is not None else 1)
+                            max_p = conn.execute("SELECT COALESCE(MAX(id), 0) FROM products").fetchone()[0]
+                            if max_p:
+                                conn.execute("INSERT OR REPLACE INTO sqlite_sequence (name, seq) VALUES ('products', ?)", (max_p,))
                         except Exception:
-                            final_uid = 1
+                            pass
+                    except Exception as e:
+                        quota_hit = self._record_quota_if_needed(e)
+                        logger.warning(f"Ürünleri buluttan çekme hatası: {e}")
 
-                        if eid and d.get("title"):
-                            raw_e_date = str(d.get("expense_date") or "").strip()
-                            e_date = raw_e_date[:10] if len(raw_e_date) >= 10 else now[:10]
+                # 3b. PULL CREDIT ACCOUNTS EARLY (Öncelik 1 — veresiye bakiyeleri için kritik ve az dokümanlı)
+                if not quota_hit:
+                    try:
+                        cc_docs = list(self.firestore_db.collection("credit_customers").stream())
+                        for doc in cc_docs:
+                            d = doc.to_dict() or {}
+                            cc_id = d.get("id")
+                            if not cc_id:
+                                continue
+                            cc_uid = self._resolve_user_id(d.get("user_id"))
                             conn.execute(
                                 """
-                                INSERT OR REPLACE INTO expenses (
-                                    id, user_id, title, amount, category, expense_date, note, synced_to_cloud, created_at
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+                                INSERT OR REPLACE INTO credit_customers (id, user_id, name, phone, note, is_active, created_at)
+                                VALUES (?, ?, ?, ?, ?, ?, ?)
                                 """,
                                 (
-                                    eid,
-                                    final_uid,
-                                    d.get("title"),
-                                    float(d.get("amount", 0)),
-                                    d.get("category", "Fatura"),
-                                    e_date,
-                                    d.get("note", ""),
+                                    cc_id, cc_uid, d.get("name") or "Müşteri", d.get("phone") or "",
+                                    d.get("note") or "", int(d.get("is_active", 1)),
                                     normalize_datetime_str(d.get("created_at")),
                                 ),
                             )
                             pulled_count += 1
-                except Exception as e:
-                    logger.warning(f"Giderleri buluttan çekme hatası: {e}")
+                        ct_docs = list(self.firestore_db.collection("credit_transactions").stream())
+                        for doc in ct_docs:
+                            d = doc.to_dict() or {}
+                            ct_id = d.get("id")
+                            if not ct_id:
+                                continue
+                            ct_uid = self._resolve_user_id(d.get("user_id"))
+                            conn.execute(
+                                """
+                                INSERT OR REPLACE INTO credit_transactions (
+                                    id, user_id, customer_id, sale_id, linked_tx_id, tx_type, payment_method,
+                                    amount_kurus, signed_kurus, description, product_summary, tx_date,
+                                    status, created_by, created_by_role, created_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    ct_id, ct_uid, d.get("customer_id"), d.get("sale_id"), d.get("linked_tx_id"),
+                                    d.get("tx_type") or "borc", d.get("payment_method") or "nakit",
+                                    int(d.get("amount_kurus") or 0), int(d.get("signed_kurus") or 0),
+                                    d.get("description") or "", d.get("product_summary") or "",
+                                    normalize_datetime_str(d.get("tx_date") or d.get("created_at")),
+                                    d.get("status") or "active", d.get("created_by") or "Patron",
+                                    d.get("created_by_role") or "patron", normalize_datetime_str(d.get("created_at")),
+                                ),
+                            )
+                            pulled_count += 1
+                    except Exception as e:
+                        quota_hit = self._record_quota_if_needed(e)
+                        logger.warning(f"Cari hesapları buluttan çekme hatası: {e}")
+
+                # 3c. PULL RECENT CASH DAYS (Son 30 gün — gün açılışı, devir ve seri takibi için yeterli)
+                if not quota_hit:
+                    try:
+                        cd_ref = self.firestore_db.collection("cash_days")
+                        cd_docs = list(
+                            cd_ref.where("business_date", ">=", ops_cutoff).stream()
+                            if recent_only
+                            else cd_ref.stream()
+                        )
+                        pulled_count += self._upsert_cash_day_docs(conn, cd_docs)
+                        self._hydrated_cash_days_since = ops_cutoff if recent_only else None
+                    except Exception as e:
+                        quota_hit = self._record_quota_if_needed(e)
+                        logger.warning(f"Kasa günlerini buluttan çekme hatası: {e}")
+
+                # 4. PULL RECENT SALES ONLY (Varsayılan son 7 gün — eski satışlar geçmişe bakıldığında lazy çekilir!)
+                if not quota_hit:
+                    try:
+                        s_ref = self.firestore_db.collection("sales")
+                        sales_docs = (
+                            s_ref.where("sold_at", ">=", f"{sales_cutoff} 00:00:00").stream()
+                            if recent_only
+                            else s_ref.stream()
+                        )
+                        pulled_count += self._upsert_sales_docs(conn, sales_docs, user_id=user_id)
+                        if recent_only:
+                            self._hydrated_sales_since = sales_cutoff
+                        else:
+                            self._hydrated_sales_since = None
+                            self._full_sales_archive_hydrated = True
+                    except Exception as e:
+                        quota_hit = self._record_quota_if_needed(e)
+                        logger.warning(f"Satışları buluttan çekme hatası: {e}")
+
+                # 5. PULL RECENT EXPENSES (Son 30 gün; eski giderler geçmişe bakıldığında lazy çekilir)
+                if not quota_hit:
+                    try:
+                        e_ref = self.firestore_db.collection("expenses")
+                        exp_docs = (
+                            e_ref.where("expense_date", ">=", ops_cutoff).stream()
+                            if recent_only
+                            else e_ref.stream()
+                        )
+                        pulled_count += self._upsert_expense_docs(conn, exp_docs, user_id=user_id, now=now)
+                        self._hydrated_expenses_since = ops_cutoff if recent_only else None
+                    except Exception as e:
+                        quota_hit = self._record_quota_if_needed(e)
+                        logger.warning(f"Giderleri buluttan çekme hatası: {e}")
+
+                # 5b. PULL RECENT CASH MOVEMENTS (Son 30 gün)
+                if not quota_hit:
+                    try:
+                        cm_ref = self.firestore_db.collection("cash_movements")
+                        cm_docs = list(
+                            cm_ref.where("movement_date", ">=", f"{ops_cutoff} 00:00:00").stream()
+                            if recent_only
+                            else cm_ref.stream()
+                        )
+                        pulled_count += self._upsert_cash_movement_docs(conn, cm_docs)
+                        self._hydrated_cash_movements_since = ops_cutoff if recent_only else None
+                    except Exception as e:
+                        quota_hit = self._record_quota_if_needed(e)
+                        logger.warning(f"Kasa hareketlerini buluttan çekme hatası: {e}")
 
                 # 6. PULL STORE SETTINGS & GEMINI API KEY
-                try:
-                    settings_docs = self.firestore_db.collection("store_settings").stream()
-                    for doc in settings_docs:
-                        d = doc.to_dict()
-                        suid = d.get("user_id") or (int(doc.id.replace("u", "")) if doc.id.replace("u", "").isdigit() else 1)
-                        try:
-                            suid = int(suid)
-                        except Exception:
-                            suid = 1
-                        conn.execute(
-                            """
-                            INSERT OR REPLACE INTO store_settings (user_id, weekday_hours, weekend_hours)
-                            VALUES (?, ?, ?)
-                            """,
-                            (suid, d.get("weekday_hours", "08:00 - 22:00"), d.get("weekend_hours", "09:00 - 23:00")),
-                        )
-                except Exception as e:
-                    logger.warning(f"İşletme ayarlarını buluttan çekme hatası: {e}")
+                if not quota_hit:
+                    try:
+                        settings_docs = self.firestore_db.collection("store_settings").stream()
+                        for doc in settings_docs:
+                            d = doc.to_dict()
+                            suid = d.get("user_id") or (int(doc.id.replace("u", "")) if doc.id.replace("u", "").isdigit() else 1)
+                            try:
+                                suid = int(suid)
+                            except Exception:
+                                suid = 1
+                            conn.execute(
+                                """
+                                INSERT OR REPLACE INTO store_settings (user_id, weekday_hours, weekend_hours)
+                                VALUES (?, ?, ?)
+                                """,
+                                (suid, d.get("weekday_hours", "08:00 - 22:00"), d.get("weekend_hours", "09:00 - 23:00")),
+                            )
+                    except Exception as e:
+                        quota_hit = self._record_quota_if_needed(e)
+                        logger.warning(f"İşletme ayarlarını buluttan çekme hatası: {e}")
 
                 # 6.1 PULL GEMINI API KEY FROM FIRESTORE
-                try:
-                    g_doc = self.firestore_db.collection("system_settings").document("gemini").get()
-                    if g_doc.exists:
-                        g_data = g_doc.to_dict()
-                        remote_key = (g_data.get("api_key") or "").strip()
-                        if remote_key:
-                            key_file = DATA_DIR / "gemini_key.txt"
-                            key_file.write_text(remote_key, encoding="utf-8")
-                            logger.info("Gemini API Key Firebase Firestore'dan başarıyla yerel ortama aktarıldı.")
-                except Exception as e:
-                    logger.warning(f"Firestore Gemini Key çekme uyarısı: {e}")
+                if not quota_hit:
+                    try:
+                        g_doc = self.firestore_db.collection("system_settings").document("gemini").get()
+                        if g_doc.exists:
+                            g_data = g_doc.to_dict()
+                            remote_key = (g_data.get("api_key") or "").strip()
+                            if remote_key:
+                                key_file = DATA_DIR / "gemini_key.txt"
+                                key_file.write_text(remote_key, encoding="utf-8")
+                                logger.info("Gemini API Key Firebase Firestore'dan başarıyla yerel ortama aktarıldı.")
+                    except Exception as e:
+                        quota_hit = self._record_quota_if_needed(e)
+                        logger.warning(f"Firestore Gemini Key çekme uyarısı: {e}")
 
                 # 6.2 PULL FARM CUSTOMERS
-                try:
-                    fc_docs = self.firestore_db.collection("farm_customers").stream()
-                    for doc in fc_docs:
-                        d = doc.to_dict()
-                        fc_id = d.get("id")
-                        if fc_id is None:
-                            if doc.id.isdigit():
-                                fc_id = int(doc.id)
-                            elif "_fc" in doc.id:
-                                try:
-                                    fc_id = int(doc.id.split("_fc")[-1])
-                                except Exception:
-                                    pass
+                if not quota_hit:
+                    try:
+                        fc_docs = self.firestore_db.collection("farm_customers").stream()
+                        for doc in fc_docs:
+                            d = doc.to_dict()
+                            fc_id = d.get("id")
                             if fc_id is None:
-                                nums = re.findall(r"\d+", doc.id)
-                                if nums:
-                                    fc_id = int(nums[-1])
-                            if fc_id is None:
-                                max_fc = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM farm_customers").fetchone()[0]
-                                fc_id = int(max_fc)
-                        else:
-                            try:
-                                fc_id = int(fc_id)
-                            except Exception:
-                                pass
-
-                        doc_user_id = d.get("user_id")
-                        if doc_user_id is None and doc.id.startswith("u") and "_" in doc.id:
-                            try:
-                                doc_user_id = int(doc.id.split("_")[0][1:])
-                            except Exception:
-                                pass
-                        try:
-                            final_uid = int(doc_user_id) if doc_user_id is not None else (int(user_id) if user_id is not None else 1)
-                        except Exception:
-                            final_uid = 1
-
-                        if d.get("name"):
-                            conn.execute(
-                                """
-                                INSERT OR REPLACE INTO farm_customers (
-                                    id, user_id, name, phone, synced_to_cloud, created_at
-                                ) VALUES (?, ?, ?, ?, 1, ?)
-                                """,
-                                (fc_id, final_uid, d.get("name"), d.get("phone", ""), normalize_datetime_str(d.get("created_at"))),
-                            )
-                            pulled_count += 1
-                except Exception as e:
-                    logger.warning(f"Çiftlik müşterilerini buluttan çekme hatası: {e}")
-
-                # 6.3 PULL FARM EGG SALES
-                try:
-                    es_docs = self.firestore_db.collection("farm_egg_sales").stream()
-                    for doc in es_docs:
-                        d = doc.to_dict()
-                        es_id = d.get("id")
-                        if es_id is None:
-                            if doc.id.isdigit():
-                                es_id = int(doc.id)
-                            elif "_es" in doc.id:
-                                try:
-                                    es_id = int(doc.id.split("_es")[-1])
-                                except Exception:
-                                    pass
-                            if es_id is None:
-                                nums = re.findall(r"\d+", doc.id)
-                                if nums:
-                                    es_id = int(nums[-1])
-                            if es_id is None:
-                                max_es = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM farm_egg_sales").fetchone()[0]
-                                es_id = int(max_es)
-                        else:
-                            try:
-                                es_id = int(es_id)
-                            except Exception:
-                                pass
-
-                        doc_user_id = d.get("user_id")
-                        if doc_user_id is None and doc.id.startswith("u") and "_" in doc.id:
-                            try:
-                                doc_user_id = int(doc.id.split("_")[0][1:])
-                            except Exception:
-                                pass
-                        try:
-                            final_uid = int(doc_user_id) if doc_user_id is not None else (int(user_id) if user_id is not None else 1)
-                        except Exception:
-                            final_uid = 1
-
-                        if es_id and d.get("customer_name"):
-                            raw_es_date = str(d.get("sale_date") or "").strip()
-                            es_sdate = raw_es_date if len(raw_es_date) == 10 else normalize_datetime_str(raw_es_date)
-                            existing_es = conn.execute("SELECT customer_name, sale_date FROM farm_egg_sales WHERE id = ?", (es_id,)).fetchone()
-                            if existing_es:
-                                ex_date_prefix = str(existing_es["sale_date"] or "")[:10]
-                                new_date_prefix = str(es_sdate or "")[:10]
-                                if existing_es["customer_name"] != d.get("customer_name") or ex_date_prefix != new_date_prefix:
-                                    # Aynı içeriğe sahip başka bir kayıt zaten var mı kontrol et
-                                    dup_es = conn.execute(
-                                        """
-                                        SELECT id FROM farm_egg_sales
-                                        WHERE user_id = ? AND customer_name = ? AND ABS(box_count - ?) < 0.001
-                                          AND ABS(total_amount - ?) < 0.05 AND substr(sale_date, 1, 10) = ? AND source = ?
-                                        LIMIT 1
-                                        """,
-                                        (
-                                            final_uid,
-                                            d.get("customer_name"),
-                                            float(d.get("box_count", 1)),
-                                            float(d.get("total_amount", 0)),
-                                            new_date_prefix,
-                                            d.get("source", "Ciftlik"),
-                                        ),
-                                    ).fetchone()
-                                    if dup_es:
-                                        es_id = int(dup_es["id"])
-                                    else:
-                                        max_es = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM farm_egg_sales").fetchone()[0]
-                                        es_id = int(max_es)
+                                if doc.id.isdigit():
+                                    fc_id = int(doc.id)
+                                elif "_fc" in doc.id:
+                                    try:
+                                        fc_id = int(doc.id.split("_fc")[-1])
+                                    except Exception:
+                                        pass
+                                if fc_id is None:
+                                    nums = re.findall(r"\d+", doc.id)
+                                    if nums:
+                                        fc_id = int(nums[-1])
+                                if fc_id is None:
+                                    max_fc = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM farm_customers").fetchone()[0]
+                                    fc_id = int(max_fc)
                             else:
-                                # Bu ID yerelde yoksa bile aynı satış başka bir ID ile zaten kaydedilmiş mi kontrol et
-                                new_date_prefix = str(es_sdate or "")[:10]
-                                dup_es = conn.execute(
-                                    """
-                                    SELECT id FROM farm_egg_sales
-                                    WHERE user_id = ? AND customer_name = ? AND ABS(box_count - ?) < 0.001
-                                      AND ABS(total_amount - ?) < 0.05 AND substr(sale_date, 1, 10) = ?
-                                      AND source = ? AND COALESCE(note, '') = ?
-                                    LIMIT 1
-                                    """,
-                                    (
-                                        final_uid,
-                                        d.get("customer_name"),
-                                        float(d.get("box_count", 1)),
-                                        float(d.get("total_amount", 0)),
-                                        new_date_prefix,
-                                        d.get("source", "Ciftlik"),
-                                        d.get("note", ""),
-                                    ),
-                                ).fetchone()
-                                if dup_es:
-                                    es_id = int(dup_es["id"])
-
-                            conn.execute(
-                                """
-                                INSERT OR REPLACE INTO farm_egg_sales (
-                                    id, user_id, customer_name, box_count, unit_type, piece_count, unit_price, total_amount,
-                                    source, sale_date, note, synced_to_cloud, created_at
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-                                """,
-                                (
-                                    es_id,
-                                    final_uid,
-                                    d.get("customer_name"),
-                                    float(d.get("box_count", 1)),
-                                    d.get("unit_type", "koli"),
-                                    float(d.get("piece_count", 0)),
-                                    float(d.get("unit_price", 0)),
-                                    float(d.get("total_amount", 0)),
-                                    d.get("source", "Ciftlik"),
-                                    es_sdate,
-                                    d.get("note", ""),
-                                    normalize_datetime_str(d.get("created_at")),
-                                ),
-                            )
-                            pulled_count += 1
-                except Exception as e:
-                    logger.warning(f"Çiftlik yumurta satışlarını buluttan çekme hatası: {e}")
-
-                # 6.4 PULL FARM FEED PURCHASES
-                try:
-                    fp_docs = self.firestore_db.collection("farm_feed_purchases").stream()
-                    for doc in fp_docs:
-                        d = doc.to_dict()
-                        fp_id = d.get("id")
-                        if fp_id is None:
-                            if doc.id.isdigit():
-                                fp_id = int(doc.id)
-                            elif "_fp" in doc.id:
                                 try:
-                                    fp_id = int(doc.id.split("_fp")[-1])
+                                    fc_id = int(fc_id)
                                 except Exception:
                                     pass
-                            if fp_id is None:
-                                nums = re.findall(r"\d+", doc.id)
-                                if nums:
-                                    fp_id = int(nums[-1])
-                            if fp_id is None:
-                                max_fp = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM farm_feed_purchases").fetchone()[0]
-                                fp_id = int(max_fp)
+
+                            doc_user_id = d.get("user_id")
+                            if doc_user_id is None and doc.id.startswith("u") and "_" in doc.id:
+                                try:
+                                    doc_user_id = int(doc.id.split("_")[0][1:])
+                                except Exception:
+                                    pass
+                            try:
+                                final_uid = int(doc_user_id) if doc_user_id is not None else (int(user_id) if user_id is not None else 1)
+                            except Exception:
+                                final_uid = 1
+
+                            if d.get("name"):
+                                conn.execute(
+                                    """
+                                    INSERT OR REPLACE INTO farm_customers (
+                                        id, user_id, name, phone, synced_to_cloud, created_at
+                                    ) VALUES (?, ?, ?, ?, 1, ?)
+                                    """,
+                                    (fc_id, final_uid, d.get("name"), d.get("phone", ""), normalize_datetime_str(d.get("created_at"))),
+                                )
+                                pulled_count += 1
+                    except Exception as e:
+                        quota_hit = self._record_quota_if_needed(e)
+                        logger.warning(f"Çiftlik müşterilerini buluttan çekme hatası: {e}")
+
+                # 6.3 PULL RECENT FARM EGG SALES (Son 14 gün; eski kayıtlar geçmişe bakıldığında lazy çekilir)
+                if not quota_hit:
+                    try:
+                        es_ref = self.firestore_db.collection("farm_egg_sales")
+                        es_docs = (
+                            es_ref.where("sale_date", ">=", egg_cutoff).stream()
+                            if recent_only
+                            else es_ref.stream()
+                        )
+                        pulled_count += self._upsert_farm_egg_docs(conn, es_docs, user_id=user_id)
+                        if recent_only:
+                            self._hydrated_eggs_since = egg_cutoff
                         else:
-                            try:
-                                fp_id = int(fp_id)
-                            except Exception:
-                                pass
+                            self._hydrated_eggs_since = None
+                            self._full_eggs_archive_hydrated = True
+                    except Exception as e:
+                        quota_hit = self._record_quota_if_needed(e)
+                        logger.warning(f"Çiftlik yumurta satışlarını buluttan çekme hatası: {e}")
 
-                        doc_user_id = d.get("user_id")
-                        if doc_user_id is None and doc.id.startswith("u") and "_" in doc.id:
-                            try:
-                                doc_user_id = int(doc.id.split("_")[0][1:])
-                            except Exception:
-                                pass
-                        try:
-                            final_uid = int(doc_user_id) if doc_user_id is not None else (int(user_id) if user_id is not None else 1)
-                        except Exception:
-                            final_uid = 1
-
-                        if fp_id and d.get("bag_count"):
-                            bag_count = float(d.get("bag_count", 0))
-                            bag_weight = float(d.get("bag_weight_kg", 50.0))
-                            tot_kg = float(d.get("total_weight_kg", bag_count * bag_weight))
-                            tot_ton = float(d.get("total_weight_ton", tot_kg / 1000.0))
-                            raw_pdate = str(d.get("purchase_date") or "").strip()
-                            p_date = raw_pdate[:10] if len(raw_pdate) >= 10 else now[:10]
-
-                            existing_fp = conn.execute("SELECT supplier, purchase_date FROM farm_feed_purchases WHERE id = ?", (fp_id,)).fetchone()
-                            if existing_fp:
-                                if existing_fp["supplier"] != d.get("supplier", "") or existing_fp["purchase_date"] != p_date:
+                # 6.4 PULL RECENT FARM FEED PURCHASES (Son 30 gün)
+                if not quota_hit:
+                    try:
+                        fp_ref = self.firestore_db.collection("farm_feed_purchases")
+                        fp_docs = (
+                            fp_ref.where("purchase_date", ">=", ops_cutoff).stream()
+                            if recent_only
+                            else fp_ref.stream()
+                        )
+                        for doc in fp_docs:
+                            d = doc.to_dict()
+                            fp_id = d.get("id")
+                            if fp_id is None:
+                                if doc.id.isdigit():
+                                    fp_id = int(doc.id)
+                                elif "_fp" in doc.id:
+                                    try:
+                                        fp_id = int(doc.id.split("_fp")[-1])
+                                    except Exception:
+                                        pass
+                                if fp_id is None:
+                                    nums = re.findall(r"\d+", doc.id)
+                                    if nums:
+                                        fp_id = int(nums[-1])
+                                if fp_id is None:
                                     max_fp = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM farm_feed_purchases").fetchone()[0]
                                     fp_id = int(max_fp)
+                            else:
+                                try:
+                                    fp_id = int(fp_id)
+                                except Exception:
+                                    pass
 
-                            conn.execute(
-                                """
-                                INSERT OR REPLACE INTO farm_feed_purchases (
-                                    id, user_id, bag_count, bag_weight_kg, total_weight_kg, total_weight_ton,
-                                    unit_price, total_amount, purchase_date, supplier, note, synced_to_cloud, created_at
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-                                """,
-                                (
-                                    fp_id,
-                                    final_uid,
-                                    bag_count,
-                                    bag_weight,
-                                    tot_kg,
-                                    tot_ton,
-                                    float(d.get("unit_price", 0)),
-                                    float(d.get("total_amount", 0)),
-                                    p_date,
-                                    d.get("supplier", ""),
-                                    d.get("note", ""),
-                                    normalize_datetime_str(d.get("created_at")),
-                                ),
-                            )
-                            pulled_count += 1
-                except Exception as e:
-                    logger.warning(f"Çiftlik yem alımlarını buluttan çekme hatası: {e}")
+                            doc_user_id = d.get("user_id")
+                            if doc_user_id is None and doc.id.startswith("u") and "_" in doc.id:
+                                try:
+                                    doc_user_id = int(doc.id.split("_")[0][1:])
+                                except Exception:
+                                    pass
+                            try:
+                                final_uid = int(doc_user_id) if doc_user_id is not None else (int(user_id) if user_id is not None else 1)
+                            except Exception:
+                                final_uid = 1
 
-                # 7. CASH DAYS, CASH MOVEMENTS & CREDIT ACCOUNTS (Veri kaybını önlemek için tam geri yükleme)
+                            if fp_id and d.get("bag_count"):
+                                bag_count = float(d.get("bag_count", 0))
+                                bag_weight = float(d.get("bag_weight_kg", 50.0))
+                                tot_kg = float(d.get("total_weight_kg", bag_count * bag_weight))
+                                tot_ton = float(d.get("total_weight_ton", tot_kg / 1000.0))
+                                raw_pdate = str(d.get("purchase_date") or "").strip()
+                                p_date = raw_pdate[:10] if len(raw_pdate) >= 10 else now[:10]
+
+                                existing_fp = conn.execute("SELECT supplier, purchase_date FROM farm_feed_purchases WHERE id = ?", (fp_id,)).fetchone()
+                                if existing_fp:
+                                    if existing_fp["supplier"] != d.get("supplier", "") or existing_fp["purchase_date"] != p_date:
+                                        max_fp = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM farm_feed_purchases").fetchone()[0]
+                                        fp_id = int(max_fp)
+
+                                conn.execute(
+                                    """
+                                    INSERT OR REPLACE INTO farm_feed_purchases (
+                                        id, user_id, bag_count, bag_weight_kg, total_weight_kg, total_weight_ton,
+                                        unit_price, total_amount, purchase_date, supplier, note, synced_to_cloud, created_at
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                                    """,
+                                    (
+                                        fp_id,
+                                        final_uid,
+                                        bag_count,
+                                        bag_weight,
+                                        tot_kg,
+                                        tot_ton,
+                                        float(d.get("unit_price", 0)),
+                                        float(d.get("total_amount", 0)),
+                                        p_date,
+                                        d.get("supplier", ""),
+                                        d.get("note", ""),
+                                        normalize_datetime_str(d.get("created_at")),
+                                    ),
+                                )
+                                pulled_count += 1
+                    except Exception as e:
+                        quota_hit = self._record_quota_if_needed(e)
+                        logger.warning(f"Çiftlik yem alımlarını buluttan çekme hatası: {e}")
+
+                # 7b. Bulutta credit_customers hiç yoksa satış geçmişinden kurtar
                 try:
-                    cd_docs = list(self.firestore_db.collection("cash_days").stream())
-                    for doc in cd_docs:
-                        d = doc.to_dict() or {}
-                        cd_uid = self._resolve_user_id(d.get("user_id"))
-                        b_date = str(d.get("business_date") or "").strip()[:10]
-                        if not b_date:
-                            continue
-                        conn.execute(
-                            """
-                            INSERT OR REPLACE INTO cash_days (
-                                id, user_id, business_date, opening_amount, opened_at, opened_by, opened_by_role,
-                                opening_note, status, closed_at, closed_by, closed_by_role, closing_amount,
-                                expected_cash, expected_pos, expected_expenses, counted_cash, entered_pos_total,
-                                entered_expenses_total, cash_diff, pos_diff, expense_diff, closing_note,
-                                upper_drawer_cash, lower_drawer_cash
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                d.get("id"), cd_uid, b_date, float(d.get("opening_amount") or 0.0),
-                                d.get("opened_at") or get_turkey_now_str(), d.get("opened_by") or "Patron",
-                                d.get("opened_by_role") or "patron", d.get("opening_note") or "",
-                                d.get("status") or "open", d.get("closed_at"), d.get("closed_by"),
-                                d.get("closed_by_role"), d.get("closing_amount"),
-                                d.get("expected_cash"), d.get("expected_pos"), d.get("expected_expenses"),
-                                d.get("counted_cash"), d.get("entered_pos_total"), d.get("entered_expenses_total"),
-                                d.get("cash_diff"), d.get("pos_diff"), d.get("expense_diff"),
-                                d.get("closing_note"), d.get("upper_drawer_cash"), d.get("lower_drawer_cash"),
-                            ),
-                        )
-                        pulled_count += 1
-                except Exception as e:
-                    logger.warning(f"Kasa günlerini buluttan çekme hatası: {e}")
-
-                try:
-                    cm_docs = list(self.firestore_db.collection("cash_movements").stream())
-                    for doc in cm_docs:
-                        d = doc.to_dict() or {}
-                        cm_id = d.get("id")
-                        if not cm_id:
-                            continue
-                        cm_uid = self._resolve_user_id(d.get("user_id"))
-                        conn.execute(
-                            """
-                            INSERT OR REPLACE INTO cash_movements (
-                                id, user_id, cash_day_id, movement_type, category, amount, description,
-                                customer_name, movement_date, note, status, created_by, created_by_role,
-                                synced_to_cloud, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-                            """,
-                            (
-                                cm_id, cm_uid, d.get("cash_day_id"), d.get("movement_type") or "kasa_cikis",
-                                d.get("category") or "genel", float(d.get("amount") or 0.0),
-                                d.get("description") or "", d.get("customer_name"),
-                                normalize_datetime_str(d.get("movement_date") or d.get("created_at")),
-                                d.get("note") or "", d.get("status") or "active",
-                                d.get("created_by") or "Patron", d.get("created_by_role") or "patron",
-                                normalize_datetime_str(d.get("created_at")),
-                            ),
-                        )
-                        pulled_count += 1
-                except Exception as e:
-                    logger.warning(f"Kasa hareketlerini buluttan çekme hatası: {e}")
-
-                try:
-                    cc_docs = list(self.firestore_db.collection("credit_customers").stream())
-                    for doc in cc_docs:
-                        d = doc.to_dict() or {}
-                        cc_id = d.get("id")
-                        if not cc_id:
-                            continue
-                        cc_uid = self._resolve_user_id(d.get("user_id"))
-                        conn.execute(
-                            """
-                            INSERT OR REPLACE INTO credit_customers (id, user_id, name, phone, note, is_active, created_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                cc_id, cc_uid, d.get("name") or "Müşteri", d.get("phone") or "",
-                                d.get("note") or "", int(d.get("is_active", 1)),
-                                normalize_datetime_str(d.get("created_at")),
-                            ),
-                        )
-                        pulled_count += 1
-                    ct_docs = list(self.firestore_db.collection("credit_transactions").stream())
-                    for doc in ct_docs:
-                        d = doc.to_dict() or {}
-                        ct_id = d.get("id")
-                        if not ct_id:
-                            continue
-                        ct_uid = self._resolve_user_id(d.get("user_id"))
-                        conn.execute(
-                            """
-                            INSERT OR REPLACE INTO credit_transactions (
-                                id, user_id, customer_id, sale_id, linked_tx_id, tx_type, payment_method,
-                                amount_kurus, signed_kurus, description, product_summary, tx_date,
-                                status, created_by, created_by_role, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                ct_id, ct_uid, d.get("customer_id"), d.get("sale_id"), d.get("linked_tx_id"),
-                                d.get("tx_type") or "borc", d.get("payment_method") or "nakit",
-                                int(d.get("amount_kurus") or 0), int(d.get("signed_kurus") or 0),
-                                d.get("description") or "", d.get("product_summary") or "",
-                                normalize_datetime_str(d.get("tx_date") or d.get("created_at")),
-                                d.get("status") or "active", d.get("created_by") or "Patron",
-                                d.get("created_by_role") or "patron", normalize_datetime_str(d.get("created_at")),
-                            ),
-                        )
-                        pulled_count += 1
-                except Exception as e:
-                    logger.warning(f"Cari hesapları buluttan çekme hatası: {e}")
-
-                # 7b. Bulutta credit_customers / credit_transactions eksik kalmış eski veresiye satışlarını otomatik kurtar
-                try:
-                    recovered_cc, recovered_ct = self._rebuild_missing_credit_ledger_in_conn(conn)
-                    if recovered_cc or recovered_ct:
-                        pulled_count += len(recovered_cc) + len(recovered_ct)
-                        logger.info(
-                            f"Eski veresiye kayıtları satış geçmişinden kurtarıldı: "
-                            f"{len(recovered_cc)} müşteri, {len(recovered_ct)} cari hareket."
-                        )
-                        def _sync_recovered_credits(cc_list=recovered_cc, ct_list=recovered_ct):
-                            for cc_doc in cc_list:
-                                self._sync_doc_to_cloud("credit_customers", f"u{cc_doc['user_id']}_cc{cc_doc['id']}", cc_doc)
-                            for ct_doc in ct_list:
-                                self._sync_doc_to_cloud("credit_transactions", f"u{ct_doc['user_id']}_ct{ct_doc['id']}", ct_doc)
-                        threading.Thread(target=_sync_recovered_credits, daemon=True).start()
+                    cc_cnt = conn.execute("SELECT COUNT(*) FROM credit_customers").fetchone()[0]
+                    if cc_cnt == 0:
+                        recovered_cc, recovered_ct = self._rebuild_missing_credit_ledger_in_conn(conn)
+                        if recovered_cc or recovered_ct:
+                            pulled_count += len(recovered_cc) + len(recovered_ct)
+                            def _sync_recovered_credits(cc_list=recovered_cc, ct_list=recovered_ct):
+                                for cc_doc in cc_list:
+                                    self._sync_doc_to_cloud("credit_customers", f"u{cc_doc['user_id']}_cc{cc_doc['id']}", cc_doc)
+                                for ct_doc in ct_list:
+                                    self._sync_doc_to_cloud("credit_transactions", f"u{ct_doc['user_id']}_ct{ct_doc['id']}", ct_doc)
+                            threading.Thread(target=_sync_recovered_credits, daemon=True).start()
                 except Exception as e_rec:
                     logger.warning(f"Veresiye kurtarma uyarısı: {e_rec}")
 
-                # 8. UPDATE SQLITE AUTOINCREMENT SEQUENCES
+                # 8. UPDATE SQLITE AUTOINCREMENT SEQUENCES (+ 1-READ bulut MAX(id) koruması)
                 for tbl in ["users", "categories", "products", "sales", "expenses", "cash_days", "cash_movements", "credit_customers", "credit_transactions", "farm_customers", "farm_egg_sales", "farm_feed_purchases"]:
                     try:
                         max_row = conn.execute(f"SELECT MAX(id) as max_id FROM {tbl}").fetchone()
@@ -1439,11 +1797,26 @@ class CloudDatabase:
                     except Exception:
                         pass
 
+                if recent_only and not quota_hit:
+                    for col_name, tbl_name in (
+                        ("sales", "sales"),
+                        ("farm_egg_sales", "farm_egg_sales"),
+                        ("expenses", "expenses"),
+                        ("cash_movements", "cash_movements"),
+                        ("farm_feed_purchases", "farm_feed_purchases"),
+                        ("cash_days", "cash_days"),
+                    ):
+                        self._sync_cloud_max_id(conn, col_name, tbl_name)
+
                 conn.execute("PRAGMA foreign_keys = ON")
 
-            logger.info(f"Firestore'dan {pulled_count} adet kayıt yerel SQLite veritabanına başarıyla senkronize edildi.")
+            logger.info(
+                f"Firestore'dan {pulled_count} adet kayıt yerel SQLite'a aktarıldı "
+                f"(mod={'son_gunler' if recent_only else 'tam_arsiv'}, kota_engeli={quota_hit})."
+            )
         except Exception as exc:
-            logger.error(f"Firestore tam indirme (pull) hatası: {exc}")
+            self._record_quota_if_needed(exc)
+            logger.error(f"Firestore indirme (pull) hatası: {exc}")
 
         return pulled_count
 
@@ -1470,7 +1843,12 @@ class CloudDatabase:
         """Arka plan servisi için SADECE gönderilmemiş verileri Firestore'a aktarır (0 READ)."""
         return self.sync_offline_data_with_firebase(user_id=user_id, allow_pull=False)
 
-    def sync_offline_data_with_firebase(self, user_id: Optional[int] = None, allow_pull: bool = False) -> Dict[str, Any]:
+    def sync_offline_data_with_firebase(
+        self,
+        user_id: Optional[int] = None,
+        allow_pull: bool = False,
+        recent_only: bool = True,
+    ) -> Dict[str, Any]:
         """Yerel SQLite veritabanında henüz buluta gönderilmemiş (synced_to_cloud = 0) kayıtları
         Firebase Firestore'a aktarır (PUSH).
         SQLite bağlantısı ağ çağrıları sırasında kilitli tutulmaz; geçici kopmalarda otomatik yeniden bağlanır.
@@ -1668,14 +2046,15 @@ class CloudDatabase:
                 except Exception as ex:
                     logger.warning(f"Gemini API key Firestore aktarma uyarısı: {ex}")
 
-            # 7. PULL REMOTE CHANGES (Sadece allow_pull True ise ve 60sn cooldown dolmuşsa)
+            # 7. PULL REMOTE CHANGES (Sadece allow_pull True ise, kota engeli yoksa ve 60sn cooldown dolmuşsa)
             pulled_count = 0
             now_ts = time.time()
-            if allow_pull and (now_ts - self._last_pull_timestamp >= 60):
+            if allow_pull and not self._is_quota_blocked() and (now_ts - self._last_pull_timestamp >= 60):
                 try:
-                    pulled_count = self.pull_all_from_firebase(user_id=user_id)
+                    pulled_count = self.pull_all_from_firebase(user_id=user_id, recent_only=recent_only)
                     self._last_pull_timestamp = now_ts
                 except Exception as ex:
+                    self._record_quota_if_needed(ex)
                     logger.warning(f"Firestore senkronizasyon çekme uyarısı: {ex}")
 
             if pushed_count == 0 and pulled_count == 0:
@@ -1871,8 +2250,8 @@ class CloudDatabase:
                     except Exception as ex:
                         logger.warning(f"Yem alım {fp_id} tam senkronizasyon hatası: {ex}")
 
-            # 9. Çift yönlü çekme
-            pulled_count = self.pull_all_from_firebase(user_id=uid)
+            # 9. Çift yönlü çekme (Spark kota dostu — yalnızca güncel dönem)
+            pulled_count = self.pull_all_from_firebase(user_id=uid, recent_only=True)
 
             if pushed_count == 0 and pulled_count == 0:
                 reason = "✅ Tüm verileriniz bulut ile eşitlendi ve güncel."
@@ -2025,10 +2404,10 @@ class CloudDatabase:
         except Exception:
             pass
 
-        # 2. Eğer gerçek ürün yoksa ve Firebase aktifse, hydration'ı açık bağlantı olmadan güvenle çağır
-        if real_count == 0 and not search and self.ensure_firebase():
+        # 2. Eğer gerçek ürün yoksa, ilk yükleme bitmemişse ve kota engeli yoksa hydration'ı çağır
+        if real_count == 0 and not search and not self._hydration_completed and not self._is_quota_blocked() and self.ensure_firebase():
             now_ts = time.time()
-            if now_ts - self._last_pull_timestamp > 10:
+            if now_ts - self._last_pull_timestamp > 30:
                 try:
                     self.ensure_initial_hydration()
                 except Exception as e:
@@ -3481,8 +3860,16 @@ class CloudDatabase:
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         customer_name: Optional[str] = None,
+        include_archive: bool = False,
     ) -> List[Dict[str, Any]]:
         uid = self._resolve_user_id(user_id)
+        # Spark kota dostu isteğe bağlı geçmiş yükleme: yalnızca istenen tarih eski ise Firestore'dan çek!
+        self.ensure_sales_range_hydrated(
+            start_date=start_date,
+            end_date=end_date,
+            user_id=uid,
+            include_archive=include_archive,
+        )
         query = "SELECT * FROM sales WHERE (user_id = ? OR user_id IS NULL)"
         params: list = [uid]
         if start_date:
@@ -3515,17 +3902,18 @@ class CloudDatabase:
 
         sales = _fetch_with_items(query, params)
 
-        # Eğer yerel veritabanında satış bulunamadıysa ve Firestore bağlıysa, otomatik çekmeyi dene
-        if not sales and self.ensure_firebase():
+        # Eğer yerel veritabanında ilk yükleme henüz yapılmadıysa (ve kota engeli yoksa) sadece son günleri çek
+        if not sales and not self._hydration_completed and not self._is_quota_blocked() and self.ensure_firebase():
             with self.db.get_connection() as conn:
                 tot_s = conn.execute("SELECT COUNT(*) FROM sales").fetchone()[0]
             if tot_s == 0:
                 now_ts = time.time()
-                if now_ts - self._last_pull_timestamp > 10:
+                if now_ts - self._last_pull_timestamp > 30:
                     try:
-                        self.pull_all_from_firebase(user_id=uid)
+                        self.pull_all_from_firebase(user_id=uid, recent_only=True)
                         self._last_pull_timestamp = now_ts
-                        self._hydration_completed = True
+                        if not self._is_quota_blocked():
+                            self._hydration_completed = True
                         sales = _fetch_with_items(query, params)
                     except Exception as e_pull:
                         logger.warning(f"get_sales_history Firestore otomatik çekme uyarısı: {e_pull}")
@@ -3576,16 +3964,17 @@ class CloudDatabase:
 
         sales = _fetch_recent(query, params)
 
-        if not sales and self.ensure_firebase():
+        if not sales and not self._hydration_completed and not self._is_quota_blocked() and self.ensure_firebase():
             with self.db.get_connection() as conn:
                 tot_s = conn.execute("SELECT COUNT(*) FROM sales").fetchone()[0]
             if tot_s == 0:
                 now_ts = time.time()
-                if now_ts - self._last_pull_timestamp > 10:
+                if now_ts - self._last_pull_timestamp > 30:
                     try:
-                        self.pull_all_from_firebase(user_id=uid)
+                        self.pull_all_from_firebase(user_id=uid, recent_only=True)
                         self._last_pull_timestamp = now_ts
-                        self._hydration_completed = True
+                        if not self._is_quota_blocked():
+                            self._hydration_completed = True
                         sales = _fetch_recent(query, params)
                     except Exception as e_pull:
                         logger.warning(f"get_recent_sales Firestore otomatik çekme uyarısı: {e_pull}")
@@ -3941,8 +4330,15 @@ class CloudDatabase:
         user_id: Optional[Union[int, str]] = None,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
+        include_archive: bool = False,
     ) -> Dict[str, Any]:
         uid = self._resolve_user_id(user_id)
+        self.ensure_sales_range_hydrated(
+            start_date=start_date,
+            end_date=end_date,
+            user_id=uid,
+            include_archive=include_archive,
+        )
         with self.db.get_connection() as conn:
             sales_query = (
                 "SELECT COUNT(*) as total_transactions, SUM(total_amount) as total_revenue, "
@@ -4461,6 +4857,7 @@ class CloudDatabase:
     ) -> Optional[Dict[str, Any]]:
         uid = self._resolve_user_id(user_id)
         b_date = (business_date or get_turkey_now_str("%Y-%m-%d")).strip()[:10]
+        self.ensure_cash_day_hydrated(b_date, uid)
         with self.db.get_connection() as conn:
             row = conn.execute(
                 """
@@ -5558,6 +5955,7 @@ class CloudDatabase:
         include_cancelled: bool = True,
     ) -> Dict[str, Any]:
         uid = self._resolve_user_id(user_id)
+        self.ensure_cash_movements_range_hydrated(start_date=start_date, end_date=end_date)
         query = "SELECT * FROM cash_movements WHERE (user_id = ? OR user_id IS NULL)"
         params: list = [uid]
         if not include_cancelled:
@@ -6581,6 +6979,7 @@ class CloudDatabase:
         end_date: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         uid = self._resolve_user_id(user_id)
+        self.ensure_expenses_range_hydrated(start_date=start_date, end_date=end_date, user_id=uid)
         with self.db.get_connection() as conn:
             query = "SELECT * FROM expenses WHERE (user_id = ? OR user_id IS NULL)"
             params: list = [uid]
@@ -7289,6 +7688,7 @@ class CloudDatabase:
     ) -> List[Dict[str, Any]]:
         """Yumurta satış kayıtlarını filtreli ve tarih sırasına göre döner."""
         uid = self._resolve_user_id(user_id)
+        self.ensure_farm_eggs_range_hydrated(start_date=start_date, end_date=end_date, user_id=uid)
         query = "SELECT * FROM farm_egg_sales WHERE (user_id = ? OR user_id IS NULL)"
         if not include_cancelled:
             query += " AND COALESCE(status, 'active') != 'cancelled'"
@@ -7329,15 +7729,16 @@ class CloudDatabase:
             rows = conn.execute(query, params).fetchall()
             sales = [dict(r) for r in rows]
 
-            if not sales and self.ensure_firebase():
+            if not sales and not self._hydration_completed and not self._is_quota_blocked() and self.ensure_firebase():
                 tot_es = conn.execute("SELECT COUNT(*) FROM farm_egg_sales").fetchone()[0]
                 if tot_es == 0:
                     now_ts = time.time()
-                    if now_ts - self._last_pull_timestamp > 10:
+                    if now_ts - self._last_pull_timestamp > 30:
                         try:
-                            self.pull_all_from_firebase(user_id=uid)
+                            self.pull_all_from_firebase(user_id=uid, recent_only=True)
                             self._last_pull_timestamp = now_ts
-                            self._hydration_completed = True
+                            if not self._is_quota_blocked():
+                                self._hydration_completed = True
                             rows = conn.execute(query, params).fetchall()
                             sales = [dict(r) for r in rows]
                         except Exception as e_pull:
@@ -7569,15 +7970,16 @@ class CloudDatabase:
             rows = conn.execute(query, params).fetchall()
             purchases = [dict(r) for r in rows]
 
-            if not purchases and self.ensure_firebase():
+            if not purchases and not self._hydration_completed and not self._is_quota_blocked() and self.ensure_firebase():
                 tot_fp = conn.execute("SELECT COUNT(*) FROM farm_feed_purchases").fetchone()[0]
                 if tot_fp == 0:
                     now_ts = time.time()
-                    if now_ts - self._last_pull_timestamp > 10:
+                    if now_ts - self._last_pull_timestamp > 30:
                         try:
-                            self.pull_all_from_firebase(user_id=uid)
+                            self.pull_all_from_firebase(user_id=uid, recent_only=True)
                             self._last_pull_timestamp = now_ts
-                            self._hydration_completed = True
+                            if not self._is_quota_blocked():
+                                self._hydration_completed = True
                             rows = conn.execute(query, params).fetchall()
                             purchases = [dict(r) for r in rows]
                         except Exception as e_pull:

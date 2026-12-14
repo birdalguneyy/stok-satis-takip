@@ -6587,6 +6587,7 @@
 
     let currentStartDate = getTodayYMDStr();
     let currentEndDate = getTodayYMDStr();
+    let _salesIncludeArchive = false;
 
     function openAIKeyModal() {
       const modal = document.getElementById('ai-key-modal-overlay');
@@ -6730,7 +6731,11 @@
       } else if (preset === 'all') {
         currentStartDate = '';
         currentEndDate = '';
+        _salesIncludeArchive = true;
         if (drawer) drawer.style.display = 'none';
+      }
+      if (preset !== 'all') {
+        _salesIncludeArchive = false;
       }
 
       const startInput = document.getElementById('filter-start-date');
@@ -7165,6 +7170,7 @@
       let url = '/api/sales/history?1=1';
       if (currentStartDate) url += '&start_date=' + currentStartDate;
       if (currentEndDate) url += '&end_date=' + currentEndDate;
+      if (_salesIncludeArchive && !currentStartDate && !currentEndDate) url += '&include_archive=1';
 
       try {
         const res = await fetchWithAuth(url);
@@ -7750,6 +7756,7 @@
       let url = '/api/sales/analytics?1=1';
       if (currentStartDate) url += '&start_date=' + currentStartDate;
       if (currentEndDate) url += '&end_date=' + currentEndDate;
+      if (_salesIncludeArchive && !currentStartDate && !currentEndDate) url += '&include_archive=1';
 
       try {
         const res = await fetchWithAuth(url);

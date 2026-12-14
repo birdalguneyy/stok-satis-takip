@@ -817,7 +817,12 @@ def trigger_sync():
     user_id = get_current_user_id()
     if user_id is None:
         return jsonify({"ok": False, "authenticated": False, "message": "Lütfen önce giriş yapınız!"}), 401
-    res = cloud_db.sync_offline_data_with_firebase(user_id=user_id, allow_pull=True)
+    include_archive = str(request.args.get("include_archive") or "").strip().lower() in ("1", "true", "yes")
+    res = cloud_db.sync_offline_data_with_firebase(
+        user_id=user_id,
+        allow_pull=True,
+        recent_only=(not include_archive),
+    )
     notify_data_change(user_id)
     return jsonify({"ok": True, "result": res})
 
@@ -1902,11 +1907,13 @@ def get_sales_history():
         start_date = today_str
         end_date = today_str
 
+    include_archive = str(request.args.get("include_archive") or "").strip().lower() in ("1", "true", "yes")
     history = cloud_db.get_sales_history(
         user_id=user_id,
         start_date=start_date,
         end_date=end_date,
         customer_name=customer_name,
+        include_archive=include_archive,
     )
     return jsonify({"ok": True, "sales": history, "role": actor["role"]})
 
@@ -1921,7 +1928,13 @@ def get_sales_analytics():
         return jsonify({"ok": False, "authenticated": False, "message": "Lütfen önce giriş yapınız!"}), 401
     start_date = request.args.get("start_date")
     end_date = request.args.get("end_date")
-    analytics = cloud_db.get_sales_analytics(user_id=user_id, start_date=start_date, end_date=end_date)
+    include_archive = str(request.args.get("include_archive") or "").strip().lower() in ("1", "true", "yes")
+    analytics = cloud_db.get_sales_analytics(
+        user_id=user_id,
+        start_date=start_date,
+        end_date=end_date,
+        include_archive=include_archive,
+    )
     hours = cloud_db.get_store_hours(user_id=user_id)
     return jsonify({"ok": True, "analytics": analytics, "store_hours": hours})
 

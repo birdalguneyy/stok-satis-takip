@@ -18,7 +18,7 @@ def get_turkey_now_str(fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
 
 
 APP_NAME = "Gallus Mama — Stok & Satış Takip"
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 
 
 def get_app_env() -> str:

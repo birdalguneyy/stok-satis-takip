@@ -363,9 +363,9 @@ class TestGallusDesktopPlatform(unittest.TestCase):
         })
         self.assertTrue(r_tst.get_json().get("blocked_test_event"))
 
-        # 7. Health endpoint includes version 1.0.4 and git_commit field
+        # 7. Health endpoint includes version 1.0.5 and git_commit field
         h_js = self.client.get("/health").get_json()
-        self.assertEqual(h_js["version"], "1.0.4")
+        self.assertEqual(h_js["version"], "1.0.5")
         self.assertIn("git_commit", h_js)
 
     def test_daily_ddmmss_receipt_numbers_and_test_firebase_guard(self):
@@ -450,6 +450,136 @@ class TestGallusDesktopPlatform(unittest.TestCase):
         })
         self.assertGreater(img.width, 100)
         self.assertGreater(img.height, 100)
+
+    def test_spark_recent_hydration_lazy_history_and_quota_guard(self):
+        """Spark plan kota koruması: açılışta sadece son günler çekilmeli, eski geçmiş sadece
+        kullanıcı eski tarih aralığına baktığında 1 kez isteğe bağlı çekilmeli, 429 anında devre kesici devreye girmeli."""
+        class FakeDoc:
+            def __init__(self, doc_id, data):
+                self.id = doc_id
+                self._data = data
+                self.exists = True
+
+            def to_dict(self):
+                return dict(self._data)
+
+        class FakeQuery:
+            def __init__(self, name, docs, read_log, filters=None, order_field=None, desc=False, lim=None):
+                self.name = name
+                self.docs = docs
+                self.read_log = read_log
+                self.filters = list(filters or [])
+                self.order_field = order_field
+                self.desc = desc
+                self.lim = lim
+
+            def where(self, field, op, val):
+                return FakeQuery(self.name, self.docs, self.read_log, self.filters + [(field, op, val)], self.order_field, self.desc, self.lim)
+
+            def order_by(self, field, direction="ASCENDING"):
+                return FakeQuery(self.name, self.docs, self.read_log, self.filters, field, str(direction).upper() == "DESCENDING", self.lim)
+
+            def limit(self, n):
+                return FakeQuery(self.name, self.docs, self.read_log, self.filters, self.order_field, self.desc, n)
+
+            def document(self, doc_id):
+                class FakeDocRef:
+                    def get(_s):
+                        for d in self.docs:
+                            if d.id == doc_id:
+                                return d
+                        m = FakeDoc(doc_id, {})
+                        m.exists = False
+                        return m
+                return FakeDocRef()
+
+            def stream(self):
+                res = []
+                for d in self.docs:
+                    data = d.to_dict()
+                    ok = True
+                    for f, op, val in self.filters:
+                        cur = str(data.get(f) or "")
+                        if op == ">=" and not (cur >= str(val)):
+                            ok = False
+                        elif op == "<=" and not (cur <= str(val)):
+                            ok = False
+                    if ok:
+                        res.append(d)
+                if self.order_field:
+                    res.sort(key=lambda x: x.to_dict().get(self.order_field) or 0, reverse=self.desc)
+                if self.lim is not None:
+                    res = res[:self.lim]
+                self.read_log.append((self.name, list(self.filters), len(res)))
+                return iter(res)
+
+        class FakeFirestore:
+            def __init__(self, collections_map):
+                self.collections_map = collections_map
+                self.read_log = []
+
+            def collection(self, name):
+                return FakeQuery(name, self.collections_map.get(name, []), self.read_log)
+
+        from app.config import get_turkey_now_str
+        today = get_turkey_now_str("%Y-%m-%d")
+        old_day = "2025-11-10"
+
+        fake_db = FakeFirestore({
+            "products": [
+                FakeDoc("u1_p950", {"id": 950, "user_id": 1, "category_id": 1, "name": "Spark Test Mama", "barcode": "8699950", "purchase_price": 100, "sale_price": 150, "stock_quantity": 20, "unit": "adet", "is_active": 1}),
+            ],
+            "sales": [
+                FakeDoc("u1_s5001", {"id": 5001, "user_id": 1, "total_amount": 150.0, "item_count": 1, "sold_at": f"{today} 10:00:00", "status": "active", "items": []}),
+                FakeDoc("u1_s1001", {"id": 1001, "user_id": 1, "total_amount": 999.0, "item_count": 1, "sold_at": f"{old_day} 10:00:00", "status": "active", "items": []}),
+            ],
+        })
+
+        orig_fb = cloud_db.firestore_db
+        orig_quota = cloud_db._firebase_quota_blocked_until
+        orig_since = cloud_db._hydrated_sales_since
+        orig_full = cloud_db._full_sales_archive_hydrated
+        orig_ranges = set(cloud_db._pulled_sales_ranges)
+        try:
+            cloud_db.firestore_db = fake_db
+            cloud_db._firebase_quota_blocked_until = 0.0
+            cloud_db._full_sales_archive_hydrated = False
+            cloud_db._pulled_sales_ranges.clear()
+
+            # 1. Startup hydration (recent_only=True) MUST ONLY pull recent sales, NOT 2025-11-10 archive!
+            cloud_db.pull_all_from_firebase(user_id=1, recent_only=True)
+            with self.db.get_connection() as conn:
+                ids_after_boot = {r["id"] for r in conn.execute("SELECT id FROM sales WHERE id IN (1001, 5001)").fetchall()}
+            self.assertIn(5001, ids_after_boot)
+            self.assertNotIn(1001, ids_after_boot, "Old archived sale MUST NOT be pulled during startup hydration")
+
+            # 2. Querying today's sales MUST trigger ZERO extra Firestore reads
+            reads_before_today = len(fake_db.read_log)
+            cloud_db.get_sales_history(user_id=1, start_date=today, end_date=today)
+            self.assertEqual(len(fake_db.read_log), reads_before_today, "Today sales must come 100% from SQLite (0 Firestore reads)")
+
+            # 3. Querying old date (2025-11-10) lazily pulls ONLY that range once, then caches it!
+            old_sales = cloud_db.get_sales_history(user_id=1, start_date=old_day, end_date=old_day)
+            self.assertTrue(any(s["id"] == 1001 for s in old_sales))
+            reads_after_old_first = len(fake_db.read_log)
+            self.assertGreater(reads_after_old_first, reads_before_today)
+
+            # Second query for same old date MUST cost 0 Firestore reads (cached!)
+            cloud_db.get_sales_history(user_id=1, start_date=old_day, end_date=old_day)
+            self.assertEqual(len(fake_db.read_log), reads_after_old_first, "Cached old date range must cost 0 extra Firestore reads")
+
+            # 4. 429 quota circuit breaker blocks subsequent pulls immediately
+            self.assertTrue(cloud_db._record_quota_if_needed(RuntimeError("429 Quota exceeded.")))
+            self.assertTrue(cloud_db._is_quota_blocked())
+            reads_before_blocked = len(fake_db.read_log)
+            self.assertEqual(cloud_db.pull_all_from_firebase(user_id=1, recent_only=True), 0)
+            self.assertEqual(len(fake_db.read_log), reads_before_blocked)
+        finally:
+            cloud_db.firestore_db = orig_fb
+            cloud_db._firebase_quota_blocked_until = orig_quota
+            cloud_db._hydrated_sales_since = orig_since
+            cloud_db._full_sales_archive_hydrated = orig_full
+            cloud_db._pulled_sales_ranges = orig_ranges
 
 
 if __name__ == "__main__":

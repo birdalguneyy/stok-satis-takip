@@ -1526,6 +1526,15 @@ class CloudDatabase:
                         quota_hit = self._record_quota_if_needed(e)
                         logger.warning(f"Kasa günlerini buluttan çekme hatası: {e}")
 
+                # 3d. PRELOAD PUSH SUBSCRIPTIONS & VAPID (İlk satıştan itibaren bildirimlerin aksamaması için)
+                if not quota_hit:
+                    try:
+                        from app.services.push_service import preload_subscriptions_and_vapid
+
+                        preload_subscriptions_and_vapid()
+                    except Exception as e_push:
+                        logger.debug(f"Push önbellek yükleme uyarısı: {e_push}")
+
                 # 4. PULL RECENT SALES ONLY (Varsayılan son 7 gün — eski satışlar geçmişe bakıldığında lazy çekilir!)
                 if not quota_hit:
                     try:
@@ -2046,16 +2055,21 @@ class CloudDatabase:
                 except Exception as ex:
                     logger.warning(f"Gemini API key Firestore aktarma uyarısı: {ex}")
 
-            # 7. PULL REMOTE CHANGES (Sadece allow_pull True ise, kota engeli yoksa ve 60sn cooldown dolmuşsa)
+            # 7. PULL REMOTE CHANGES (Manuel allow_pull çağrısında eski kota kilidi sıfırlanır)
             pulled_count = 0
             now_ts = time.time()
-            if allow_pull and not self._is_quota_blocked() and (now_ts - self._last_pull_timestamp >= 60):
-                try:
-                    pulled_count = self.pull_all_from_firebase(user_id=user_id, recent_only=recent_only)
-                    self._last_pull_timestamp = now_ts
-                except Exception as ex:
-                    self._record_quota_if_needed(ex)
-                    logger.warning(f"Firestore senkronizasyon çekme uyarısı: {ex}")
+            if allow_pull:
+                self._firebase_quota_blocked_until = 0.0
+                if (now_ts - self._last_pull_timestamp >= 10) or (not self._hydration_completed):
+                    try:
+                        pulled_count = self.pull_all_from_firebase(user_id=user_id, recent_only=recent_only)
+                        self._last_pull_timestamp = now_ts
+                        if not self._is_quota_blocked():
+                            self._hydration_completed = True
+                            self.firebase_last_error = None
+                    except Exception as ex:
+                        self._record_quota_if_needed(ex)
+                        logger.warning(f"Firestore senkronizasyon çekme uyarısı: {ex}")
 
             if pushed_count == 0 and pulled_count == 0:
                 reason = "✅ Tüm verileriniz bulut ile eşitlendi ve güncel."

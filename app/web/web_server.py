@@ -3678,6 +3678,14 @@ def api_push_vapid_public_key():
     return jsonify({"ok": True, "public_key": keys["public_key"]})
 
 
+@app.route("/api/push/status", methods=["GET"])
+def api_push_status():
+    from app.services.push_service import get_push_status_info
+
+    user_id = get_current_user_id()
+    return jsonify(get_push_status_info(user_id=user_id))
+
+
 @app.route("/api/push/subscribe", methods=["POST"])
 def api_push_subscribe():
     user_id = get_current_user_id() or 1

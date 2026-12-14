@@ -238,6 +238,7 @@ def get_vapid_keys() -> Dict[str, str]:
                 logger.warning("VAPID local read error: %s", exc)
 
         cdb = _get_cloud_db()
+        firestore_read_failed = False
         if cdb and cdb.firestore_db:
             try:
                 doc = cdb.firestore_db.collection("system_settings").document("web_push_vapid").get()
@@ -247,7 +248,13 @@ def get_vapid_keys() -> Dict[str, str]:
                         _save_vapid_local(data)
                         return {"public_key": data["public_key"], "private_key": data["private_key"]}
             except Exception as exc:
-                logger.warning("VAPID Firestore read error: %s", exc)
+                firestore_read_failed = True
+                logger.warning("VAPID Firestore read error (mevcut anahtar korunacak, üzerine yazılmayacak): %s", exc)
+
+        # KRİTİK GÜVENLİK: Firestore geçici olarak okunamadıysa (örn. 429 kota/ağ hatası)
+        # yeni VAPID anahtarı üretip Firestore'daki gerçek iPhone anahtarının üzerine ASLA YAZMA!
+        if firestore_read_failed:
+            raise RuntimeError("VAPID anahtarı geçici olarak Firestore'dan okunamadı; mevcut cihaz aboneliklerini korumak için yeni anahtar üretilmedi.")
 
         keys = _generate_vapid_keypair()
         _save_vapid_local(keys)
@@ -345,6 +352,51 @@ def remove_subscription(endpoint: str) -> bool:
     return True
 
 
+def preload_subscriptions_and_vapid() -> int:
+    """Açılışta VAPID anahtarını ve kayıtlı push cihazlarını yerel diske önbellekler.
+    Böylece ilk satıştan itibaren bildirimler Firestore geçici dalgalanmalarından etkilenmez."""
+    try:
+        get_vapid_keys()
+    except Exception as exc:
+        logger.debug("VAPID preload uyarısı: %s", exc)
+    try:
+        subs = list_subscriptions(user_id=None)
+        return len(subs)
+    except Exception as exc:
+        logger.debug("Push abonelik preload uyarısı: %s", exc)
+        return 0
+
+
+def get_push_status_info(user_id: Optional[int] = None) -> Dict[str, Any]:
+    """Bildirim sisteminin salt-okunur tanı bilgilerini döner (gizli anahtar içermez, bildirim göndermez)."""
+    from urllib.parse import urlparse as _urlparse
+
+    subs = list_subscriptions(user_id=user_id)
+    if not subs and user_id is not None:
+        subs = list_subscriptions(user_id=None)
+    hosts = sorted({_urlparse(str(s.get("endpoint") or "")).netloc for s in subs if s.get("endpoint")})
+    vapid_ok = False
+    vapid_prefix = ""
+    try:
+        v = get_vapid_keys()
+        pub = str(v.get("public_key") or "")
+        vapid_ok = bool(pub and v.get("private_key"))
+        vapid_prefix = pub[:16]
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "subscription_count": len(subs),
+        "hosts": hosts,
+        "has_local_subs_cache": _SUBS_FILE.exists(),
+        "has_local_vapid_cache": _VAPID_FILE.exists(),
+        "vapid_ready": vapid_ok,
+        "vapid_public_prefix": vapid_prefix,
+        "real_push_allowed": is_real_push_allowed(),
+        "env": get_app_env(),
+    }
+
+
 def list_subscriptions(user_id: Optional[int] = None) -> List[Dict[str, Any]]:
     """Lists active push subscriptions from Firestore (merged with local cache)."""
     merged: Dict[str, Dict[str, Any]] = {}
@@ -359,8 +411,9 @@ def list_subscriptions(user_id: Optional[int] = None) -> List[Dict[str, Any]]:
                 d = doc.to_dict() or {}
                 if d.get("endpoint") and d.get("keys"):
                     merged[doc.id] = d
-            with _SUBS_LOCK:
-                _save_local_subs(merged)
+            if merged:
+                with _SUBS_LOCK:
+                    _save_local_subs(merged)
         except Exception as exc:
             logger.warning("Push subscription Firestore list error: %s", exc)
 
@@ -453,9 +506,16 @@ def send_push_to_all(
     if not subs and user_id is not None:
         subs = list_subscriptions(user_id=None)
     if not subs:
+        # Geçici ağ/kota hatasında abonelikleri 1 kez daha kontrol et
+        time.sleep(0.6)
+        subs = list_subscriptions(user_id=user_id) or list_subscriptions(user_id=None)
+    if not subs:
         return {"sent": 0, "failed": 0, "removed": 0, "total_subs": 0, "event_id": resolved_event_id, "last_error": "Kayıtlı cihaz bulunamadı"}
 
-    vapid = get_vapid_keys()
+    try:
+        vapid = get_vapid_keys()
+    except Exception as exc:
+        return {"sent": 0, "failed": len(subs), "removed": 0, "total_subs": len(subs), "event_id": resolved_event_id, "last_error": str(exc)}
     priv_key = vapid["private_key"]
     vapid_obj = Vapid.from_pem(priv_key.encode("utf-8")) if "BEGIN " in priv_key else Vapid.from_string(priv_key)
 

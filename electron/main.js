@@ -22,6 +22,7 @@ const { UpdaterService } = require('./services/updater-service');
 const { HardwareManager } = require('./hardware/hardware-manager');
 
 const APP_TITLE = 'Gallus Mama POS';
+app.setName(APP_TITLE);
 const PKG_VERSION = app.getVersion() || '1.0.0';
 
 // Enforce single instance (Section 3)

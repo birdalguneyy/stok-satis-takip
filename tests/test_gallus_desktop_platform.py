@@ -363,9 +363,9 @@ class TestGallusDesktopPlatform(unittest.TestCase):
         })
         self.assertTrue(r_tst.get_json().get("blocked_test_event"))
 
-        # 7. Health endpoint includes version 1.0.3 and git_commit field
+        # 7. Health endpoint includes version 1.0.4 and git_commit field
         h_js = self.client.get("/health").get_json()
-        self.assertEqual(h_js["version"], "1.0.3")
+        self.assertEqual(h_js["version"], "1.0.4")
         self.assertIn("git_commit", h_js)
 
     def test_daily_ddmmss_receipt_numbers_and_test_firebase_guard(self):

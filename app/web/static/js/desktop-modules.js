@@ -214,9 +214,9 @@
                     <td data-label="Zaman">${esc(String(it.device_timestamp || '').slice(0, 19).replace('T', ' '))}</td>
                     <td data-label="Hata">${esc(it.last_error || '—')}</td>
                     <td data-label="İşlem">
-                      ${(it.status === 'failed' || it.status === 'conflict') ? `
-                        <button type="button" class="gm-btn-sm gm-btn-primary" data-retry-q="${it.id}">Tekrar Dene</button>
-                        ${isPatron() ? `<button type="button" class="gm-btn-sm gm-btn-danger" data-dismiss-q="${it.id}">Kapat</button>` : ''}
+                      ${(it.status === 'failed' || it.status === 'conflict' || it.status === 'pending') ? `
+                        ${(it.status === 'failed' || it.status === 'conflict') ? `<button type="button" class="gm-btn-sm gm-btn-primary" data-retry-q="${it.id}">Tekrar Dene</button>` : ''}
+                        <button type="button" class="gm-btn-sm gm-btn-danger" data-cancel-q="${it.id}">✖ İptal Et</button>
                       ` : '—'}
                     </td>
                   </tr>
@@ -356,6 +356,16 @@
         const reason = prompt('Çakışmayı kapatma nedeni:', 'Yönetici incelemesi sonrası kapatıldı');
         if (!reason) return;
         await window.gallusDesktop.dismissConflict(Number(btn.getAttribute('data-dismiss-q')), reason);
+        await renderSystemStatusBody(body);
+      });
+    });
+    body.querySelectorAll('[data-cancel-q]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const qId = Number(btn.getAttribute('data-cancel-q'));
+        if (!confirm(`#${qId} numaralı bekleyen yerel işlemi iptal etmek istiyor musunuz?`)) return;
+        await window.gallusDesktop.cancelQueueItem(qId, 'Sistem Durumu ekranından iptal edildi');
+        toast('✅ Bekleyen yerel işlem iptal edildi.');
+        if (typeof window.loadRecentPOSSales === 'function') window.loadRecentPOSSales();
         await renderSystemStatusBody(body);
       });
     });

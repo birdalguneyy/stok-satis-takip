@@ -808,6 +808,73 @@ class SqliteOfflineStore {
     this._persist();
   }
 
+  cancelQueueItemByUuidOrId(keyOrId, actor = {}, reason = 'Kullanıcı tarafından iptal edildi') {
+    const raw = String(keyOrId == null ? '' : keyOrId).trim();
+    if (!raw) return { ok: false, cancelled: false };
+    const numId = /^\d+$/.test(raw) ? Number(raw) : -1;
+    const item = this._queryOne(
+      `SELECT * FROM offline_queue
+       WHERE (op_uuid = ? OR id = ?) AND status IN ('pending', 'failed', 'conflict')
+       LIMIT 1`,
+      [raw, numId]
+    );
+    if (!item) return { ok: true, cancelled: false };
+
+    const now = new Date().toISOString();
+    let payload = {};
+    try { payload = JSON.parse(item.payload_json || '{}'); } catch (_) {}
+
+    this.db.run('BEGIN TRANSACTION');
+    try {
+      this.db.run(
+        "UPDATE offline_queue SET status = 'cancelled', last_error = ? WHERE id = ?",
+        [String(reason || 'Kullanıcı iptali').slice(0, 300), Number(item.id)]
+      );
+
+      // Revert local stock & veresiye balance projection for cancelled offline sale
+      if (item.op_type === 'sale') {
+        const items = Array.isArray(payload.items) ? payload.items : [];
+        for (const it of items) {
+          const pid = Number(it.product_id || it.id || 0);
+          const qty = Number(it.quantity || 0);
+          if (pid > 0 && qty > 0) {
+            this.db.run(
+              'UPDATE local_products SET stock_quantity = stock_quantity + ?, updated_at = ? WHERE id = ?',
+              [qty, now, pid]
+            );
+          }
+        }
+        const pm = String(payload.payment_method || 'nakit').toLowerCase();
+        const creditAmt = Number(payload.credit_amount || (pm === 'veresiye' ? payload.total_amount : 0) || 0);
+        const custId = Number(payload.customer_id || 0);
+        if (custId > 0 && creditAmt > 0) {
+          this.db.run(
+            'UPDATE local_credit_customers SET balance_kurus = balance_kurus - ?, updated_at = ? WHERE id = ?',
+            [Math.round(creditAmt * 100), now, custId]
+          );
+        }
+      }
+
+      this.appendLocalAudit({
+        action: 'OFFLINE_SALE_CANCELLED',
+        entityType: 'offline_queue',
+        entityId: item.op_uuid,
+        oldValue: { status: item.status, op_type: item.op_type, total_amount: payload.total_amount || null },
+        newValue: { status: 'cancelled' },
+        reason,
+        actorName: actor.name || 'Kullanıcı',
+        actorRole: actor.role || 'patron'
+      });
+
+      this.db.run('COMMIT');
+      this._persist();
+      return { ok: true, cancelled: true, id: item.id, opUuid: item.op_uuid };
+    } catch (err) {
+      try { this.db.run('ROLLBACK'); } catch (_) {}
+      throw err;
+    }
+  }
+
   dismissConflictItem(id, actor = {}, reason = 'Yönetici tarafından kapatıldı') {
     const item = this._queryOne('SELECT * FROM offline_queue WHERE id = ?', [Number(id)]);
     if (!item) return false;

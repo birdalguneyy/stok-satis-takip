@@ -243,6 +243,20 @@ test('LocalDesktopServer serves packaged frontend offline, queues sales, and blo
     const recentJson = await recentRes.json();
     assert.ok(Array.isArray(recentJson.sales) && recentJson.sales[0].idempotency_key === 'off-1', 'Queued sale must appear at top of /api/sales/recent');
 
+    // 3b. Cancelling the queued offline sale removes it from /api/sales/recent and restores local stock
+    assert.equal(store.getLocalProducts()[0].stock_quantity, 9);
+    const cancelRes = await fetch(`${origin}/api/desktop/offline-queue/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idempotency_key: 'off-1', reason: 'Test iptal' })
+    });
+    assert.equal(cancelRes.status, 200);
+    const cancelJson = await cancelRes.json();
+    assert.equal(cancelJson.cancelled, true);
+    assert.equal(store.getLocalProducts()[0].stock_quantity, 10, 'Cancelled offline sale must restore local stock projection');
+    const recentAfterCancel = await (await fetch(`${origin}/api/sales/recent?limit=5`)).json();
+    assert.equal(recentAfterCancel.sales.length, 0, 'Cancelled offline sale must immediately disappear from /api/sales/recent');
+
     // 4. Forbidden offline admin action strictly blocked (HTTP 503)
     const regRes = await fetch(`${origin}/api/auth/register`, {
       method: 'POST',

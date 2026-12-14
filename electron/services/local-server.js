@@ -593,6 +593,26 @@ class LocalDesktopServer {
           return;
         }
 
+        if (pathname === '/api/desktop/offline-queue/cancel' && (req.method || '').toUpperCase() === 'POST') {
+          const bodyBuf = await readRequestBody(req);
+          let payload = {};
+          try { payload = bodyBuf.length ? JSON.parse(bodyBuf.toString('utf8')) : {}; } catch (_) {}
+          const keyOrId = payload.idempotency_key || payload.op_uuid || payload.queue_id || payload.id || '';
+          const actor = {
+            name: req.headers['x-actor-name'] || 'Kullanıcı',
+            role: req.headers['x-actor-role'] || 'patron'
+          };
+          const cancelRes = this.store
+            ? this.store.cancelQueueItemByUuidOrId(keyOrId, actor, payload.reason || 'Kullanıcı tarafından iptal edildi')
+            : { ok: false, cancelled: false };
+          this._sendJson(res, 200, {
+            ok: true,
+            cancelled: Boolean(cancelRes && cancelRes.cancelled),
+            queue: this.store ? this.store.getQueueCounts() : null
+          });
+          return;
+        }
+
         if (pathname.startsWith('/api/') || pathname.startsWith('/uploads/')) {
           await this._handleApiProxy(req, res, parsedUrl);
           return;

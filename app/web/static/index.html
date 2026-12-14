@@ -4982,10 +4982,49 @@
       renderRecentPOSSalesList();
     }
 
-    function removeOfflineQueuedSale(idempotencyKey) {
-      const queue = getPendingSalesQueue().filter(item => item.idempotency_key !== idempotencyKey);
+    async function removeOfflineQueuedSale(idempotencyKey, queueId = null) {
+      const keyStr = String(idempotencyKey || '').trim();
+      const qId = (queueId != null && queueId !== '' && queueId !== 'null' && queueId !== 'undefined') ? Number(queueId) : null;
+
+      // 1. Tarayıcı localStorage kuyruğundan temizle
+      const queue = getPendingSalesQueue().filter(item => String(item.idempotency_key || '') !== keyStr);
       savePendingSalesQueue(queue);
+
+      // 2. Bellek ve localStorage Son 5 İşlem önbelleğinden temizle
+      if (Array.isArray(_recentPOSSalesCache)) {
+        _recentPOSSalesCache = _recentPOSSalesCache.filter(item => {
+          if (!item || !item.is_queued) return true;
+          if (keyStr && String(item.idempotency_key || '') === keyStr) return false;
+          if (qId != null && Number(item.offline_queue_id) === qId) return false;
+          return true;
+        });
+        if (!window._simModeActive) {
+          try {
+            localStorage.setItem(RECENT_SALES_CACHE_KEY, JSON.stringify(_recentPOSSalesCache));
+          } catch (e) {}
+        }
+      }
+
+      // 3. Masaüstü (Electron) SQLite kuyruğundan kalıcı olarak iptal et
+      try {
+        if (window.gallusDesktop && typeof window.gallusDesktop.cancelQueueItem === 'function') {
+          await window.gallusDesktop.cancelQueueItem(keyStr || qId, 'POS Son 5 İşlem panelinden iptal edildi');
+        } else if (window.location && (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost')) {
+          await fetch('/api/desktop/offline-queue/cancel', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ idempotency_key: keyStr, queue_id: qId, reason: 'POS Son 5 İşlem panelinden iptal edildi' })
+          });
+        }
+      } catch (e) {
+        console.warn('Masaüstü bekleyen işlem iptal uyarısı:', e);
+      }
+
       renderRecentPOSSalesList();
+      if (typeof showToast === 'function') {
+        showToast('✅ Bekleyen işlem iptal edildi.');
+      }
+      loadRecentPOSSales();
     }
 
     async function pingServerKeepAlive(manual = false) {
@@ -5234,7 +5273,7 @@
         const reprintBtn = `<button type="button" class="btn btn-secondary" style="width:auto; padding:4px 8px; font-size:0.72rem; border-radius:6px; font-weight:700;" onclick="reprintRecentSale(${idx})" title="80mm Sipariş Bilgi Fişini Tekrar Yazdır">🖨️ Tekrar Yazdır</button>`;
         let actionBtns = '';
         if (isQueued) {
-          actionBtns = `<div style="display:flex; gap:4px; flex-wrap:wrap;">${reprintBtn}<button type="button" class="btn btn-secondary" style="width:auto; padding:4px 8px; font-size:0.72rem; color:var(--danger); border-radius:6px;" onclick="removeOfflineQueuedSale('${sale.idempotency_key}')">✖ İptal</button></div>`;
+          actionBtns = `<div style="display:flex; gap:4px; flex-wrap:wrap;">${reprintBtn}<button type="button" class="btn btn-secondary" style="width:auto; padding:4px 8px; font-size:0.72rem; color:var(--danger); border-radius:6px; font-weight:700;" onclick="removeOfflineQueuedSale('${sale.idempotency_key || ''}', ${sale.offline_queue_id != null ? Number(sale.offline_queue_id) : 'null'})">✖ İptal</button></div>`;
         } else if (isCollection) {
           actionBtns = `<div style="display:flex; gap:4px; flex-wrap:wrap;">${reprintBtn}<button type="button" class="btn btn-secondary" style="width:auto; padding:4px 8px; font-size:0.72rem; color:var(--danger); border-radius:6px; font-weight:700;" onclick="cancelRecentPOSItem('collection', ${sale.id}, ${Number(sale.total_amount || 0)})">🗑️ İptal Et</button></div>`;
         } else {

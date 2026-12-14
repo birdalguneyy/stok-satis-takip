@@ -218,6 +218,13 @@ function registerSecureIpc() {
     return { ok, counts: sqliteStore.getQueueCounts(), items: sqliteStore.listQueueItems(120) };
   });
 
+  handle('desktop:cancel-queue-item', (payload) => {
+    const keyOrId = payload.idempotency_key || payload.op_uuid || payload.id || '';
+    const reason = String(payload.reason || 'Kullanıcı tarafından iptal edildi').slice(0, 200);
+    const res = keyOrId ? sqliteStore.cancelQueueItemByUuidOrId(keyOrId, { name: 'Kullanıcı', role: 'patron' }, reason) : { ok: false, cancelled: false };
+    return { ...res, counts: sqliteStore.getQueueCounts(), items: sqliteStore.listQueueItems(120) };
+  });
+
   handle('desktop:get-local-audits', () => sqliteStore.getLocalAuditLogs(150));
 
   handle('desktop:toggle-fullscreen', () => {

@@ -1,0 +1,281 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const { SettingsStore } = require('../services/settings-store');
+const { SqliteOfflineStore } = require('../services/sqlite-store');
+const { RenderWakeUpService, STATUS } = require('../services/render-wakeup');
+const { OfflineSyncWorker } = require('../services/sync-worker');
+const { LocalDesktopServer } = require('../services/local-server');
+const { HardwareManager } = require('../hardware/hardware-manager');
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+test('SettingsStore persists settings, validates Render URL, and encrypts vault secrets', () => {
+  const dir = makeTempDir('gm-settings-');
+  const store = new SettingsStore(dir);
+  assert.ok(store.get('deviceId').startsWith('gm-win-'));
+  assert.equal(store.get('heartbeatIntervalSec'), 300);
+
+  // Reject unsafe URL, accept valid HTTPS URL
+  store.update({ renderUrl: 'javascript:alert(1)' });
+  assert.equal(store.get('renderUrl'), 'https://stok-satis-takip-3g6s.onrender.com');
+  store.update({ renderUrl: 'https://stok-satis-takip-3g6s.onrender.com/', heartbeatIntervalSec: 180 });
+  assert.equal(store.get('heartbeatIntervalSec'), 180);
+
+  store.setSecret('cam_creds', JSON.stringify({ user: 'admin', pass: 's3cr3t' }));
+  const rawVault = fs.readFileSync(path.join(dir, 'secure-vault.json'), 'utf8');
+  assert.equal(rawVault.includes('s3cr3t'), false, 'Secret must never be stored in plaintext');
+  assert.deepEqual(JSON.parse(store.getSecret('cam_creds')), { user: 'admin', pass: 's3cr3t' });
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('SqliteOfflineStore atomically queues sales/collections, deduplicates UUIDs, persists across restart, and locks audit logs', async () => {
+  const dir = makeTempDir('gm-sqlite-');
+  const dbPath = path.join(dir, 'offline.db');
+  const store = new SqliteOfflineStore(dbPath, { deviceId: 'gm-test-1' });
+  await store.init();
+
+  store.syncProductsCache([
+    { id: 10, name: 'Pro Plan Kedi Maması 15kg', barcode: '8691000', sale_price: 2400, stock_quantity: 5, unit: 'adet' }
+  ]);
+  store.syncCreditCustomersCache([
+    { id: 7, name: 'Ali Yılmaz', phone: '05551112233', balance_kurus: 100000 }
+  ]);
+
+  // Queue offline veresiye sale
+  const saleRes1 = store.enqueueOfflineSale(
+    {
+      idempotency_key: 'sale-uuid-001',
+      total_amount: 2400,
+      payment_method: 'veresiye',
+      customer_id: 7,
+      credit_amount: 2400,
+      items: [{ product_id: 10, quantity: 2, unit_price: 1200 }]
+    },
+    { 'x-gate-token': 'tok' },
+    { name: 'Kasiyer Elif', role: 'calisan' }
+  );
+  assert.equal(saleRes1.deduplicated, false);
+
+  // Duplicate UUID must NOT double-deduct stock or double-queue
+  const saleRes2 = store.enqueueOfflineSale(
+    {
+      idempotency_key: 'sale-uuid-001',
+      total_amount: 2400,
+      payment_method: 'veresiye',
+      customer_id: 7,
+      credit_amount: 2400,
+      items: [{ product_id: 10, quantity: 2, unit_price: 1200 }]
+    },
+    {},
+    { name: 'Kasiyer Elif', role: 'calisan' }
+  );
+  assert.equal(saleRes2.deduplicated, true);
+
+  const prods = store.getLocalProducts();
+  assert.equal(prods[0].stock_quantity, 3, 'Stock should be reduced once (5 - 2 = 3)');
+  const custs = store.getLocalCreditCustomers();
+  assert.equal(custs.customers[0].balance_kurus, 340000, 'Balance should be 1000 + 2400 = 3400 TL');
+
+  // Queue offline collection + dedup
+  const col1 = store.enqueueOfflineCollection(
+    { idempotency_key: 'col-uuid-001', customer_id: 7, amount: 400, payment_method: 'nakit' },
+    {},
+    { name: 'Kasiyer Elif', role: 'calisan' }
+  );
+  assert.equal(col1.deduplicated, false);
+  const col2 = store.enqueueOfflineCollection(
+    { idempotency_key: 'col-uuid-001', customer_id: 7, amount: 400, payment_method: 'nakit' },
+    {},
+    { name: 'Kasiyer Elif', role: 'calisan' }
+  );
+  assert.equal(col2.deduplicated, true);
+  assert.equal(store.getLocalCreditCustomers().customers[0].balance_kurus, 300000);
+
+  // Append-only audit log trigger enforcement
+  assert.throws(() => {
+    store.db.run('DELETE FROM local_audit_logs');
+  }, /Local audit logs cannot be deleted/);
+
+  // Close & reopen to prove queue survives app restart
+  store.close();
+  const store2 = new SqliteOfflineStore(dbPath, { deviceId: 'gm-test-1' });
+  await store2.init();
+  const counts = store2.getQueueCounts();
+  assert.equal(counts.pending, 2);
+  store2.close();
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('RenderWakeUpService deduplicates concurrent wake calls and transitions states cleanly', async () => {
+  let calls = 0;
+  const fakeFetch = async () => {
+    calls += 1;
+    if (calls === 1) {
+      return { ok: false, status: 503, json: async () => ({}) };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, online: true, has_firebase: true, hydration_completed: true })
+    };
+  };
+
+  const svc = new RenderWakeUpService({
+    getRenderUrl: () => 'https://stok-satis-takip-3g6s.onrender.com',
+    fetchImpl: fakeFetch
+  });
+
+  const [r1, r2] = await Promise.all([
+    svc.wake('app_start', { maxRetries: 2, backoffMs: [20, 20], timeoutMs: 2000 }),
+    svc.wake('user_login', { maxRetries: 2, backoffMs: [20, 20], timeoutMs: 2000 })
+  ]);
+
+  assert.equal(r1.status, STATUS.CONNECTED);
+  assert.equal(r2.status, STATUS.CONNECTED);
+  assert.equal(calls, 2, 'Single-flight wake must prevent parallel duplicate pings');
+  svc.stop();
+});
+
+test('OfflineSyncWorker replays queued sales with UUID idempotency and surfaces conflicts without silent overwrite', async () => {
+  const dir = makeTempDir('gm-sync-');
+  const store = new SqliteOfflineStore(path.join(dir, 'sync.db'), { deviceId: 'gm-sync-dev' });
+  await store.init();
+
+  store.enqueueOfflineSale({ idempotency_key: 'ok-sale-1', total_amount: 100, items: [{ product_id: 1, quantity: 1 }] });
+  store.enqueueOfflineSale({ idempotency_key: 'conflict-sale-2', total_amount: 200, items: [{ product_id: 2, quantity: 99 }] });
+
+  const seenKeys = [];
+  const fakeFetch = async (url, init) => {
+    if (url.endsWith('/api/sales')) {
+      const key = init.headers['X-Idempotency-Key'];
+      seenKeys.push(key);
+      if (key === 'ok-sale-1') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, sale_id: 123 }) };
+      }
+      return { ok: false, status: 409, json: async () => ({ ok: false, message: 'Stok çakışması: yetersiz stok' }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+
+  const worker = new OfflineSyncWorker({
+    store,
+    getRenderUrl: () => 'https://stok-satis-takip-3g6s.onrender.com',
+    getAuthHeaders: () => ({ 'X-Gate-Token': 'demo' }),
+    fetchImpl: fakeFetch
+  });
+
+  const summary = await worker.flushAll('test');
+  assert.deepEqual(seenKeys, ['ok-sale-1', 'conflict-sale-2']);
+  assert.equal(summary.synced, 1);
+  assert.equal(summary.conflicts, 1);
+  assert.equal(store.getQueueCounts().conflict, 1);
+  assert.equal(store.getQueueCounts().synced, 1);
+
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('LocalDesktopServer serves packaged frontend offline, queues sales, and blocks forbidden offline privilege actions', async () => {
+  const dir = makeTempDir('gm-server-');
+  const distDir = path.join(dir, 'dist');
+  fs.mkdirSync(distDir, { recursive: true });
+  fs.writeFileSync(path.join(distDir, 'index.html'), '<!doctype html><title>Gallus Test</title>', 'utf8');
+
+  const settings = new SettingsStore(dir);
+  const store = new SqliteOfflineStore(path.join(dir, 'srv.db'), { deviceId: settings.get('deviceId') });
+  await store.init();
+  store.syncProductsCache([{ id: 1, name: 'Test Mama', barcode: '1234', sale_price: 50, stock_quantity: 10, unit: 'adet' }]);
+
+  const server = new LocalDesktopServer({
+    distDir,
+    store,
+    settingsStore: settings,
+    preferredPort: 19420,
+    fetchImpl: async () => { throw new Error('ECONNREFUSED'); }
+  });
+  const origin = await server.start();
+
+  try {
+    // 1. Packaged HTML loads even when Render is down
+    const htmlRes = await fetch(`${origin}/`);
+    assert.equal(htmlRes.status, 200);
+    assert.ok((await htmlRes.text()).includes('Gallus Test'));
+
+    // 2. Offline product read served from SQLite cache
+    const prodRes = await fetch(`${origin}/api/products`);
+    assert.equal(prodRes.status, 200);
+    const prodJson = await prodRes.json();
+    assert.equal(prodJson.offline_cache, true);
+    assert.equal(prodJson.products.length, 1);
+
+    // 3. Offline sale queued safely
+    const saleRes = await fetch(`${origin}/api/sales`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idempotency_key: 'off-1', total_amount: 50, items: [{ product_id: 1, quantity: 1 }] })
+    });
+    assert.equal(saleRes.status, 200);
+    const saleJson = await saleRes.json();
+    assert.equal(saleJson.offline_queued, true);
+
+    // 4. Forbidden offline admin action strictly blocked (HTTP 503)
+    const regRes = await fetch(`${origin}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'hacker@test.com' })
+    });
+    assert.equal(regRes.status, 503);
+    const regJson = await regRes.json();
+    assert.equal(regJson.offline_blocked, true);
+  } finally {
+    await server.stop();
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('HardwareManager reports honest unconfigured statuses, enforces LAN-only camera RTSP, and validates AI movement schema', async () => {
+  const dir = makeTempDir('gm-hw-');
+  const settings = new SettingsStore(dir);
+  const hw = new HardwareManager({ settingsStore: settings });
+
+  const statuses = await hw.getAllStatuses();
+  assert.equal(statuses.scale.status, 'not_configured');
+  assert.equal(statuses.cashDrawer.status, 'not_configured');
+  assert.equal(statuses.camera.status, 'not_configured');
+  assert.equal(statuses.aiVision.status, 'not_configured');
+  assert.equal(statuses.aiVision.safeguards.biometricFaceRecognition, false);
+  assert.equal(statuses.aiVision.safeguards.autoStockDeduction, false);
+
+  // Camera must reject public internet hosts
+  const badCam = hw.camera.saveCredentials({ host: '8.8.8.8', username: 'u', password: 'p' });
+  assert.equal(badCam.ok, false);
+  const goodCam = hw.camera.saveCredentials({ host: '192.168.1.55', username: 'tapo', password: 'secret' });
+  assert.equal(goodCam.ok, true);
+
+  // AI vision bridge must ignore normal human walking and accept shelf product pickup
+  const ignored = hw.aiVision.validateProductMovementEvent({ movement_type: 'human_walking', confidence_score: 0.95 });
+  assert.equal(ignored.valid, false);
+  assert.equal(ignored.ignored, true);
+
+  const validEvt = hw.aiVision.validateProductMovementEvent({
+    movement_type: 'product_taken_from_shelf',
+    camera_id: 'tapo-c200-1',
+    shelf_zone_id: 'raf-A2',
+    confidence_score: 0.62
+  });
+  assert.equal(validEvt.valid, true);
+  assert.equal(validEvt.event.admin_review_status, 'needs_review_low_confidence');
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});

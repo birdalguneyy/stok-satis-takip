@@ -1,0 +1,1087 @@
+rules_version = '2';
+
+// ===============================================================
+// Gallus Mama POS — Cloud Firestore Security Rules (Defense-in-Depth)
+// ===============================================================
+//
+// Architecture Overview:
+//   The Python/Flask backend (Render + local SQLite) connects via the
+//   Firebase Admin SDK (Service Account), which bypasses client-side
+//   Security Rules. These rules enforce defense-in-depth so that NO
+//   unauthenticated client and NO low-privilege/compromised Firebase
+//   Client SDK can read server secrets, enumerate PII, escalate
+//   privileges, or tamper with immutable financial/audit records.
+//
+// Trusted Authority Source (RBAC):
+//   Role authorization derives EXCLUSIVELY from server-minted Firebase
+//   Auth Custom Claims (`request.auth.token.role` in ['patron', 'calisan'])
+//   and optional `request.auth.token.tenant_id` (int). Client-supplied
+//   document fields are NEVER trusted for authorization decisions.
+//
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// 1. CRITICAL SECRET / SERVER-ONLY COLLECTIONS (DENY ALL CLIENT ACCESS)
+//
+// Collection: system_settings
+// Document ID: 'web_push_vapid' | 'gemini' | 'camera_drive_u{userId}'
+// Fields:
+//   - private_key / public_key (VAPID), api_key (Gemini), camera Drive links
+//   - Server-only; zero client read or write access.
+//
+// Collection: push_subscriptions
+// Document ID: sha256 hash of subscription endpoint
+// Fields:
+//   - id, user_id, endpoint, keys { p256dh, auth }, device_label, updated_at
+//   - Server-only; contains push auth secrets.
+//
+// Collection: staff_accounts
+// Document ID: staff account ID
+// Fields:
+//   - Staff PIN hashes, roles, status metadata
+//   - Server-only; zero client read or write access.
+//
+// Collection: desktop_heartbeats
+// Document ID: terminal / desktop instance ID
+// Fields:
+//   - Backend-written terminal liveness telemetry
+//   - Server-only; zero client read or write access.
+//
+// 2. IMMUTABLE / APPEND-ONLY COLLECTIONS (NO CLIENT UPDATE OR DELETE)
+//
+// Collection: audit_logs
+// Document ID: log ID
+// Fields:
+//   - id: int, user_id: int (optional), actor_name: string, actor_role: string,
+//     action: string, entity_type: string, entity_id: string, old_value: string,
+//     new_value: string, reason: string, ip_address: string, created_at: string|timestamp
+//   - Patron read-only; backend Admin SDK writes exclusively (immutable).
+//
+// Collection: credit_transactions
+// Document ID: 'u{userId}_ct{id}'
+// Fields:
+//   - id: int, user_id: int, customer_id: int, sale_id: int (optional),
+//     linked_tx_id: int (optional), tx_type: string ('borc'|'odeme'|'tahsilat'),
+//     payment_method: string (optional), amount_kurus: int (> 0),
+//     signed_kurus: int, description: string, product_summary: string,
+//     tx_date: string|timestamp, status: string ('active'|'cancelled'),
+//     created_by: string, created_by_role: string, created_at: string|timestamp
+//   - Patron & staff read-only; backend Admin SDK handles atomic ledger writes.
+//
+// Collection: hardware_events
+// Document ID: event ID
+// Fields:
+//   - user_id: int, event_type: string, device: string, details: map|string,
+//     created_at: string|timestamp
+//   - Patron read-only; backend Admin SDK writes exclusively (immutable).
+//
+// Collection: ai_product_movement_events
+// Document ID: event ID
+// Fields:
+//   - user_id: int, product_id: int (optional), confidence: number,
+//     clip_ref: string (local path only, never video blobs), created_at: string|timestamp
+//   - Patron read-only; backend Admin SDK writes exclusively (immutable).
+//
+// 3. BUSINESS DATA COLLECTIONS
+//
+// Collection: users
+// Document ID: Firebase Auth UID (or legacy numeric string written by backend)
+// Fields:
+//   - uid: string (required on client create, immutable, == request.auth.uid)
+//   - company_name: string (required, 1..120 chars)
+//   - full_name: string (required, 1..120 chars)
+//   - phone: string (required, 7..25 chars)
+//   - email: string (required, valid email, <= 160 chars)
+//   - role: string ('patron' | 'calisan'; client create restricted to 'calisan'; immutable on update)
+//   - id, password_hash, auth_token, synced_to_cloud: backend-only (forbidden on client create, immutable on update)
+//   - created_at: timestamp|string (immutable on update; recent timestamp on client create)
+//   - updated_at: timestamp|string (optional; recent timestamp on client write)
+//   - SECURITY NOTE: Legacy backend-synced docs may include password_hash/auth_token.
+//     Migrate those secrets to a server-only collection before enabling client reads.
+//
+// Collection: categories
+// Document ID: 'u{userId}_c{id}' or auto ID
+// Fields:
+//   - id: int (optional, > 0, immutable)
+//   - user_id: int (required, > 0, immutable)
+//   - name: string (required, 1..80 chars)
+//   - synced_to_cloud: int (optional, 0|1)
+//   - created_at: timestamp|string (required & recent timestamp on create; immutable on update)
+//   - updated_at: timestamp|string (optional; recent timestamp on write)
+//
+// Collection: products
+// Document ID: 'u{userId}_p{id}' or auto ID
+// Fields:
+//   - id: int (optional, > 0, immutable)
+//   - user_id: int (required, > 0, immutable)
+//   - category_id: int (required, > 0)
+//   - category_name: string (optional, <= 80 chars)
+//   - name: string (required, 1..150 chars)
+//   - barcode: string (required, 1..64 chars)
+//   - purchase_price: number (required, >= 0 && <= 10000000)
+//   - sale_price: number (required, >= 0 && <= 10000000)
+//   - stock_quantity: number (required, >= 0 && <= 10000000)
+//   - critical_stock_level: number (optional, >= 0 && <= 1000000)
+//   - unit: string (required, 'adet' | 'kg')
+//   - image_path: string (optional, empty, scoped '/uploads/products/...' or http(s) URL, <= 500 chars)
+//   - is_active: int (0|1) or bool (optional; soft-delete only)
+//   - synced_to_cloud: int (optional, 0|1)
+//   - created_at: timestamp|string (required & recent timestamp on create; immutable on update)
+//   - updated_at: timestamp|string (optional; recent timestamp on write)
+//
+// Collection: sales
+// Document ID: 'u{userId}_s{id}'
+// Fields:
+//   - id, user_id, total_amount, item_count, sold_at, note, channel,
+//     payment_method, customer_id, customer_name, paid_cash_amount,
+//     paid_pos_amount, credit_amount, overpayment_mode, status,
+//     cancel fields, created_by, created_by_role, idempotency_key, items, created_at
+//   - Patron reads all; staff reads ONLY today's active records.
+//   - All writes via backend Admin SDK (no client create/update/delete).
+//
+// Collection: expenses
+// Document ID: 'u{userId}_e{id}'
+// Fields:
+//   - id, user_id, title, amount, category, payment_method, expense_date,
+//     note, status, cancel fields, created_by, created_by_role, created_at
+//   - Patron read-only; backend Admin SDK handles writes.
+//
+// Collection: cash_days
+// Document ID: 'u{userId}_{YYYY-MM-DD}'
+// Fields:
+//   - id, user_id, business_date, opening_amount, opened_at, opened_by,
+//     status, expected_cash, expected_pos, expected_expenses, counted_cash,
+//     cash_diff, pos_diff, expense_diff, closing_note, upper/lower_drawer_cash
+//   - Patron read-only (protects blind closing expected totals); backend Admin SDK writes.
+//
+// Collection: cash_movements
+// Document ID: 'u{userId}_cm{id}'
+// Fields:
+//   - id, user_id, cash_day_id, movement_type ('tahsilat'|'kasa_giris'|'kasa_cikis'),
+//     category, amount, description, customer_name, movement_date, note,
+//     status, cancel fields, created_by, created_by_role, created_at
+//   - Patron reads all; staff reads ONLY today's active non-'patron_cekis' records.
+//   - All writes via backend Admin SDK.
+//
+// Collection: credit_customers
+// Document ID: 'u{userId}_cc{id}' or auto ID
+// Fields:
+//   - id: int (optional, > 0, immutable)
+//   - user_id: int (required, > 0, immutable)
+//   - name: string (required, 1..120 chars)
+//   - phone: string (optional, <= 25 chars)
+//   - note: string (optional, <= 500 chars)
+//   - is_active: int (0|1) or bool (optional; archive via 0/false)
+//   - created_at: timestamp|string (required & recent timestamp on create; immutable on update)
+//   - updated_at: timestamp|string (optional; recent timestamp on write)
+//   - NOTE: No balance field permitted; balances are derived from credit_transactions.
+//
+// Collection: approval_requests
+// Document ID: request ID
+// Fields:
+//   - user_id: int, uid / staff_uid / requested_by_uid: string, status: string, ...
+//   - Patron reads all; staff reads ONLY own requests; client writes denied.
+//
+// Collections: blind_stock_counts, bag_conversions, staff_sessions,
+//              notification_preferences, notification_events
+// Fields:
+//   - Backend-managed operational/workflow records (with user_id tenant scope).
+//   - Patron read-only; client writes denied.
+//
+// Collection: farm_customers
+// Document ID: 'u{userId}_fc{id}' or auto ID
+// Fields:
+//   - id: int (optional, > 0, immutable), user_id: int (required, > 0, immutable),
+//     name: string (required, 1..120 chars), phone: string (optional, <= 25 chars),
+//     synced_to_cloud: int (0|1), created_at, updated_at
+//   - Patron read/create/update; delete denied.
+//
+// Collection: farm_egg_sales
+// Document ID: 'u{userId}_es{id}' or auto ID
+// Fields:
+//   - id, user_id (immutable), customer_name (1..120), box_count (> 0),
+//     unit_type ('koli'|'adet'), piece_count (>= 0), unit_price (>= 0),
+//     total_amount (>= 0), source, sale_date, note (<= 500),
+//     status ('active'|'cancelled'), cancel fields, synced_to_cloud, created_at, updated_at
+//   - Patron read/create/soft-cancel ('active' -> 'cancelled' only); delete denied.
+//
+// Collection: farm_feed_purchases
+// Document ID: 'u{userId}_fp{id}' or auto ID
+// Fields:
+//   - id, user_id (immutable), bag_count (> 0), bag_weight_kg (> 0),
+//     total_weight_kg (> 0), total_weight_ton (> 0), unit_price (>= 0),
+//     total_amount (>= 0), purchase_date, supplier (<= 150), note (<= 500),
+//     status ('active'|'cancelled'), cancel fields, synced_to_cloud, created_at, updated_at
+//   - Patron read/create/soft-cancel ('active' -> 'cancelled' only); delete denied.
+//
+// Collection: store_settings
+// Document ID: 'u{userId}'
+// Fields:
+//   - user_id: int (required, > 0, immutable)
+//   - weekday_hours: string (required, 1..80 chars)
+//   - weekend_hours: string (required, 1..80 chars)
+//   - updated_at: timestamp|string (optional; recent timestamp on client write)
+//   - Patron read/create/update; delete denied.
+//
+// 4. GALLUS MAMA STOREFRONT COLLECTIONS (NO ANONYMOUS DUMPS / ENUMERATION)
+//
+// Collection: orders
+// Document ID: order ID
+// Fields:
+//   - id, date, customer { fullname, phone, email, city, address, note },
+//     email, uid, paymentMethod, total, totalNumeric (>= 0), earnedPoints (>= 0),
+//     usedPoints (>= 0), pointsApproved (bool), status, approvedAt, items (<= 100), updatedAt
+//   - Patron reads & manages status/points approval; authenticated customer reads own only.
+//   - Order creation & deletion strictly via server Admin SDK.
+//
+// Collection: web_members
+// Document ID: member UID or email
+// Fields:
+//   - email, fullname, phone, city, address, uid, points (>= 0), isActive, createdAt, updatedAt
+//   - Patron reads & manages; authenticated member reads own only (UID or verified email).
+//   - Registration & deletion strictly via server Admin SDK.
+//
+// Collection: newsletter_subscribers
+// Document ID: subscriber email or auto ID
+// Fields:
+//   - email (required, valid email, <= 160, immutable), name (<= 120),
+//     phone (<= 25), source (<= 80), date (immutable), updated_at
+//   - Patron read/manage only; anonymous read/list/spam writes denied.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions — Authentication, RBAC & Tenant Scoping
+    // ===============================================================
+
+    // Check if the request carries a valid Firebase Auth identity
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Trusted server-minted custom claim: Patron (Admin / Store Owner)
+    function isPatron() {
+      return isAuthenticated() &&
+             'role' in request.auth.token &&
+             request.auth.token.role == 'patron';
+    }
+
+    // Trusted server-minted custom claim: Calisan (Cashier / Staff)
+    function isStaff() {
+      return isAuthenticated() &&
+             'role' in request.auth.token &&
+             request.auth.token.role == 'calisan';
+    }
+
+    // Either verified Patron or verified Staff
+    function isPatronOrStaff() {
+      return isPatron() || isStaff();
+    }
+
+    // Safely verify the authenticated user's verified email matches expectedEmail
+    function hasVerifiedEmail(expectedEmail) {
+      return isAuthenticated() &&
+             'email_verified' in request.auth.token &&
+             request.auth.token.email_verified == true &&
+             'email' in request.auth.token &&
+             request.auth.token.email == expectedEmail;
+    }
+
+    // Check if the authenticated user owns the document by document ID
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the authenticated user owns the document via a 'uid' field
+    function isDocOwner() {
+      return isAuthenticated() &&
+             'uid' in resource.data &&
+             resource.data.uid == request.auth.uid;
+    }
+
+    // Verify 'uid' field matches authenticated user on create
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == request.auth.uid;
+    }
+
+    // Ensure 'uid' field is not modified on update
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+             ('uid' in resource.data && request.resource.data.uid == resource.data.uid);
+    }
+
+    // Optional multi-tenant isolation: if the auth token includes an integer
+    // 'tenant_id' claim, the document's 'user_id' MUST match it.
+    function matchesTenant(data) {
+      return !('tenant_id' in request.auth.token) ||
+             ('user_id' in data && data.user_id == request.auth.token.tenant_id);
+    }
+
+    // Check whether an approval_requests document belongs to the calling staff user
+    function isOwnApprovalRequest(data) {
+      return ('uid' in data && data.uid == request.auth.uid) ||
+             ('staff_uid' in data && data.staff_uid == request.auth.uid) ||
+             ('requested_by_uid' in data && data.requested_by_uid == request.auth.uid);
+    }
+
+    // ===============================================================
+    // Helper Functions — Schema, Type, Size & Temporal Validation
+    // ===============================================================
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isNonEmptyString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is string &&
+              data[field].size() >= minLen &&
+              data[field].size() <= maxLen);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 5 &&
+             email.size() <= 160 &&
+             email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+             url.size() >= 10 &&
+             url.size() <= 500 &&
+             (url.matches('^https://.*') || url.matches('^http://.*'));
+    }
+
+    // Scoped product image path: empty, strict local upload path (no '..'), or bounded HTTP(S) URL
+    function isValidProductImagePath(val) {
+      return val == null ||
+             (val is string && val == '') ||
+             (val is string &&
+              val.size() <= 500 &&
+              !val.matches('.*\\.\\..*') &&
+              (val.matches('^/uploads/products/[a-zA-Z0-9_-]+\\.(jpg|jpeg|png|webp)(\\?v=[0-9]+)?$') ||
+               isValidUrl(val)));
+    }
+
+    function isValidFlag(val) {
+      return (val is int && val in [0, 1]) || (val is bool);
+    }
+
+    function isValidSyncFlag(data) {
+      return !('synced_to_cloud' in data) ||
+             (data.synced_to_cloud is int && data.synced_to_cloud in [0, 1]);
+    }
+
+    function isValidOptionalPositiveInt(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is int && data[field] > 0);
+    }
+
+    // Validate timestamp is recent (within last 5 minutes, not in the future)
+    function isRecent(time) {
+      return time is timestamp &&
+             time > request.time - duration.value(5, 'm') &&
+             time <= request.time;
+    }
+
+    // On update: if a timestamp field is modified/added, it must be a recent timestamp
+    function isValidUpdatedTimestamp(field) {
+      return !(field in request.resource.data.diff(resource.data).affectedKeys()) ||
+             (request.resource.data[field] is timestamp && isRecent(request.resource.data[field]));
+    }
+
+    // Validate Firestore timestamp or strict YYYY-MM-DD[T| ]HH:MM:SS date string
+    function isValidDateTime(val) {
+      return (val is timestamp) ||
+             (val is string &&
+              val.size() >= 10 &&
+              val.size() <= 32 &&
+              val.matches('^\\d{4}-\\d{2}-\\d{2}([ T]\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})?)?$'));
+    }
+
+    // Turkey (UTC+3) calendar-day helpers for staff 'today active records' reads
+    function pad2(n) {
+      return n < 10 ? ('0' + string(n)) : string(n);
+    }
+
+    function turkeyTodayPrefix() {
+      let trNow = request.time + duration.value(3, 'h');
+      return string(trNow.year()) + '-' + pad2(trNow.month()) + '-' + pad2(trNow.day());
+    }
+
+    // Matches either a Firestore timestamp within today (UTC+3) or a 'YYYY-MM-DD...' string for today
+    function isTodayTurkeyDate(dtVal) {
+      let trStartUtc = (request.time + duration.value(3, 'h')).date() - duration.value(3, 'h');
+      let todayPrefix = turkeyTodayPrefix();
+      return (dtVal is timestamp &&
+              dtVal >= trStartUtc &&
+              dtVal < trStartUtc + duration.value(24, 'h')) ||
+             (dtVal is string &&
+              dtVal >= todayPrefix &&
+              dtVal < (todayPrefix + 'Z'));
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update rules)
+    // ===============================================================
+
+    // Shared validator for user profile fields (prevents type juggling & 1MB DoS)
+    function isValidUser(data) {
+      return hasRequiredFields(['company_name', 'full_name', 'phone', 'email', 'created_at']) &&
+             isNonEmptyString(data.company_name, 1, 120) &&
+             isNonEmptyString(data.full_name, 1, 120) &&
+             isNonEmptyString(data.phone, 7, 25) &&
+             isValidEmail(data.email) &&
+             (!('role' in data) || (data.role is string && data.role in ['patron', 'calisan'])) &&
+             (!('uid' in data) || isNonEmptyString(data.uid, 1, 128)) &&
+             isValidDateTime(data.created_at) &&
+             (!('updated_at' in data) || data.updated_at == null || isValidDateTime(data.updated_at));
+    }
+
+    // Shared validator for categories
+    function isValidCategory(data) {
+      return hasOnlyAllowedFields(['id', 'user_id', 'name', 'synced_to_cloud', 'created_at', 'updated_at']) &&
+             hasRequiredFields(['user_id', 'name', 'created_at']) &&
+             isValidOptionalPositiveInt(data, 'id') &&
+             data.user_id is int && data.user_id > 0 &&
+             isNonEmptyString(data.name, 1, 80) &&
+             isValidSyncFlag(data) &&
+             isValidDateTime(data.created_at) &&
+             (!('updated_at' in data) || data.updated_at == null || isValidDateTime(data.updated_at));
+    }
+
+    // Shared validator for products (enforces stock_quantity >= 0, sale_price >= 0, strict bounds)
+    function isValidProduct(data) {
+      return hasOnlyAllowedFields([
+               'id', 'user_id', 'category_id', 'category_name', 'name', 'barcode',
+               'purchase_price', 'sale_price', 'stock_quantity', 'critical_stock_level',
+               'unit', 'image_path', 'is_active', 'synced_to_cloud', 'created_at', 'updated_at'
+             ]) &&
+             hasRequiredFields([
+               'user_id', 'category_id', 'name', 'barcode',
+               'purchase_price', 'sale_price', 'stock_quantity', 'unit', 'created_at'
+             ]) &&
+             isValidOptionalPositiveInt(data, 'id') &&
+             data.user_id is int && data.user_id > 0 &&
+             data.category_id is int && data.category_id > 0 &&
+             isValidOptionalString(data, 'category_name', 0, 80) &&
+             isNonEmptyString(data.name, 1, 150) &&
+             isNonEmptyString(data.barcode, 1, 64) &&
+             data.purchase_price is number && data.purchase_price >= 0 && data.purchase_price <= 10000000 &&
+             data.sale_price is number && data.sale_price >= 0 && data.sale_price <= 10000000 &&
+             data.stock_quantity is number && data.stock_quantity >= 0 && data.stock_quantity <= 10000000 &&
+             (!('critical_stock_level' in data) ||
+              (data.critical_stock_level is number &&
+               data.critical_stock_level >= 0 &&
+               data.critical_stock_level <= 1000000)) &&
+             data.unit is string && data.unit in ['adet', 'kg'] &&
+             (!('image_path' in data) || isValidProductImagePath(data.image_path)) &&
+             (!('is_active' in data) || isValidFlag(data.is_active)) &&
+             isValidSyncFlag(data) &&
+             isValidDateTime(data.created_at) &&
+             (!('updated_at' in data) || data.updated_at == null || isValidDateTime(data.updated_at));
+    }
+
+    // Shared validator for credit_customers (no mutable balance field allowed!)
+    function isValidCreditCustomer(data) {
+      return hasOnlyAllowedFields(['id', 'user_id', 'name', 'phone', 'note', 'is_active', 'created_at', 'updated_at']) &&
+             hasRequiredFields(['user_id', 'name', 'created_at']) &&
+             isValidOptionalPositiveInt(data, 'id') &&
+             data.user_id is int && data.user_id > 0 &&
+             isNonEmptyString(data.name, 1, 120) &&
+             isValidOptionalString(data, 'phone', 0, 25) &&
+             isValidOptionalString(data, 'note', 0, 500) &&
+             (!('is_active' in data) || isValidFlag(data.is_active)) &&
+             isValidDateTime(data.created_at) &&
+             (!('updated_at' in data) || data.updated_at == null || isValidDateTime(data.updated_at));
+    }
+
+    // Shared validator for farm_customers
+    function isValidFarmCustomer(data) {
+      return hasOnlyAllowedFields(['id', 'user_id', 'name', 'phone', 'synced_to_cloud', 'created_at', 'updated_at']) &&
+             hasRequiredFields(['user_id', 'name', 'created_at']) &&
+             isValidOptionalPositiveInt(data, 'id') &&
+             data.user_id is int && data.user_id > 0 &&
+             isNonEmptyString(data.name, 1, 120) &&
+             isValidOptionalString(data, 'phone', 0, 25) &&
+             isValidSyncFlag(data) &&
+             isValidDateTime(data.created_at) &&
+             (!('updated_at' in data) || data.updated_at == null || isValidDateTime(data.updated_at));
+    }
+
+    // Shared validator for farm_egg_sales
+    function isValidFarmEggSale(data) {
+      return hasOnlyAllowedFields([
+               'id', 'user_id', 'customer_name', 'box_count', 'unit_type', 'piece_count',
+               'unit_price', 'total_amount', 'source', 'sale_date', 'note', 'status',
+               'cancelled_at', 'cancelled_by', 'cancelled_by_role', 'cancel_reason',
+               'cancel_note', 'synced_to_cloud', 'created_at', 'updated_at'
+             ]) &&
+             hasRequiredFields([
+               'user_id', 'customer_name', 'box_count', 'unit_type', 'piece_count',
+               'unit_price', 'total_amount', 'source', 'sale_date', 'status', 'created_at'
+             ]) &&
+             isValidOptionalPositiveInt(data, 'id') &&
+             data.user_id is int && data.user_id > 0 &&
+             isNonEmptyString(data.customer_name, 1, 120) &&
+             data.box_count is number && data.box_count > 0 && data.box_count <= 1000000 &&
+             data.unit_type is string && data.unit_type in ['koli', 'adet'] &&
+             data.piece_count is number && data.piece_count >= 0 && data.piece_count <= 30000000 &&
+             data.unit_price is number && data.unit_price >= 0 && data.unit_price <= 10000000 &&
+             data.total_amount is number && data.total_amount >= 0 && data.total_amount <= 100000000 &&
+             data.source is string && data.source in ['Ciftlik', 'Çiftlik', 'Dükkan', 'Dukkan'] &&
+             isValidDateTime(data.sale_date) &&
+             isValidOptionalString(data, 'note', 0, 500) &&
+             data.status is string && data.status in ['active', 'cancelled'] &&
+             (!('cancelled_at' in data) || data.cancelled_at == null || isValidDateTime(data.cancelled_at)) &&
+             isValidOptionalString(data, 'cancelled_by', 0, 120) &&
+             (!('cancelled_by_role' in data) || data.cancelled_by_role == null ||
+              (data.cancelled_by_role is string && data.cancelled_by_role in ['patron', 'calisan'])) &&
+             isValidOptionalString(data, 'cancel_reason', 0, 200) &&
+             isValidOptionalString(data, 'cancel_note', 0, 500) &&
+             isValidSyncFlag(data) &&
+             isValidDateTime(data.created_at) &&
+             (!('updated_at' in data) || data.updated_at == null || isValidDateTime(data.updated_at));
+    }
+
+    // Shared validator for farm_feed_purchases
+    function isValidFarmFeedPurchase(data) {
+      return hasOnlyAllowedFields([
+               'id', 'user_id', 'bag_count', 'bag_weight_kg', 'total_weight_kg',
+               'total_weight_ton', 'unit_price', 'total_amount', 'purchase_date',
+               'supplier', 'note', 'status', 'cancelled_at', 'cancelled_by',
+               'cancelled_by_role', 'cancel_reason', 'cancel_note',
+               'synced_to_cloud', 'created_at', 'updated_at'
+             ]) &&
+             hasRequiredFields([
+               'user_id', 'bag_count', 'bag_weight_kg', 'total_weight_kg',
+               'total_weight_ton', 'unit_price', 'total_amount', 'purchase_date',
+               'status', 'created_at'
+             ]) &&
+             isValidOptionalPositiveInt(data, 'id') &&
+             data.user_id is int && data.user_id > 0 &&
+             data.bag_count is number && data.bag_count > 0 && data.bag_count <= 1000000 &&
+             data.bag_weight_kg is number && data.bag_weight_kg > 0 && data.bag_weight_kg <= 1000 &&
+             data.total_weight_kg is number && data.total_weight_kg > 0 && data.total_weight_kg <= 100000000 &&
+             data.total_weight_ton is number && data.total_weight_ton > 0 && data.total_weight_ton <= 100000 &&
+             data.unit_price is number && data.unit_price >= 0 && data.unit_price <= 10000000 &&
+             data.total_amount is number && data.total_amount >= 0 && data.total_amount <= 100000000 &&
+             isValidDateTime(data.purchase_date) &&
+             isValidOptionalString(data, 'supplier', 0, 150) &&
+             isValidOptionalString(data, 'note', 0, 500) &&
+             data.status is string && data.status in ['active', 'cancelled'] &&
+             (!('cancelled_at' in data) || data.cancelled_at == null || isValidDateTime(data.cancelled_at)) &&
+             isValidOptionalString(data, 'cancelled_by', 0, 120) &&
+             (!('cancelled_by_role' in data) || data.cancelled_by_role == null ||
+              (data.cancelled_by_role is string && data.cancelled_by_role in ['patron', 'calisan'])) &&
+             isValidOptionalString(data, 'cancel_reason', 0, 200) &&
+             isValidOptionalString(data, 'cancel_note', 0, 500) &&
+             isValidSyncFlag(data) &&
+             isValidDateTime(data.created_at) &&
+             (!('updated_at' in data) || data.updated_at == null || isValidDateTime(data.updated_at));
+    }
+
+    // Shared validator for store_settings
+    function isValidStoreSettings(data) {
+      return hasOnlyAllowedFields(['user_id', 'weekday_hours', 'weekend_hours', 'updated_at']) &&
+             hasRequiredFields(['user_id', 'weekday_hours', 'weekend_hours']) &&
+             data.user_id is int && data.user_id > 0 &&
+             isNonEmptyString(data.weekday_hours, 1, 80) &&
+             isNonEmptyString(data.weekend_hours, 1, 80) &&
+             (!('updated_at' in data) || data.updated_at == null || isValidDateTime(data.updated_at));
+    }
+
+    // Validator for Patron order fulfillment / points approval updates
+    function isValidOrderUpdate(data) {
+      let validStatuses = [
+        'Onay Bekliyor', 'Onaylandı', 'Hazırlanıyor',
+        'Kargoda', 'Teslim Edildi', 'İptal Edildi'
+      ];
+      return request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['status', 'pointsApproved', 'approvedAt', 'updatedAt']) &&
+             (!('status' in resource.data) ||
+              !(resource.data.status in ['Teslim Edildi', 'İptal Edildi'])) &&
+             data.status is string && data.status in validStatuses &&
+             (!('pointsApproved' in data) || data.pointsApproved is bool) &&
+             // Once points are approved, prevent toggling back to false from client
+             (!('pointsApproved' in resource.data && resource.data.pointsApproved == true) ||
+              data.pointsApproved == true) &&
+             isValidUpdatedTimestamp('approvedAt') &&
+             isValidUpdatedTimestamp('updatedAt') &&
+             (!('approvedAt' in data) || data.approvedAt == null || isValidDateTime(data.approvedAt)) &&
+             (!('updatedAt' in data) || data.updatedAt == null || isValidDateTime(data.updatedAt)) &&
+             (!('totalNumeric' in data) || (data.totalNumeric is number && data.totalNumeric >= 0)) &&
+             (!('earnedPoints' in data) || (data.earnedPoints is number && data.earnedPoints >= 0)) &&
+             (!('usedPoints' in data) || (data.usedPoints is number && data.usedPoints >= 0)) &&
+             (!('items' in data) || (data.items is list && data.items.size() <= 100));
+    }
+
+    // Validator for Patron web_members profile/points updates
+    function isValidWebMemberUpdate(data) {
+      return request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['fullname', 'phone', 'city', 'address', 'points', 'isActive', 'updatedAt']) &&
+             isValidOptionalString(data, 'fullname', 1, 120) &&
+             isValidOptionalString(data, 'phone', 0, 25) &&
+             isValidOptionalString(data, 'city', 0, 80) &&
+             isValidOptionalString(data, 'address', 0, 400) &&
+             (!('points' in data) || (data.points is number && data.points >= 0 && data.points <= 10000000)) &&
+             (!('isActive' in data) || data.isActive is bool) &&
+             isValidUpdatedTimestamp('updatedAt') &&
+             (!('updatedAt' in data) || data.updatedAt == null || isValidDateTime(data.updatedAt));
+    }
+
+    // Shared validator for newsletter_subscribers
+    function isValidNewsletterSubscriber(data) {
+      return hasOnlyAllowedFields(['email', 'name', 'phone', 'source', 'date', 'updated_at']) &&
+             hasRequiredFields(['email']) &&
+             isValidEmail(data.email) &&
+             isValidOptionalString(data, 'name', 0, 120) &&
+             isValidOptionalString(data, 'phone', 0, 25) &&
+             isValidOptionalString(data, 'source', 0, 80) &&
+             (!('date' in data) || data.date == null || isValidDateTime(data.date)) &&
+             (!('updated_at' in data) || data.updated_at == null || isValidDateTime(data.updated_at));
+    }
+
+    // ===============================================================
+    // 1. CRITICAL SECRET / SERVER-ONLY COLLECTIONS
+    //    Accessed exclusively by backend Admin SDK; deny ALL clients.
+    // ===============================================================
+
+    match /system_settings/{docId} {
+      allow read, write: if false;
+    }
+
+    match /push_subscriptions/{subId} {
+      allow read, write: if false;
+    }
+
+    match /staff_accounts/{staffId} {
+      allow read, write: if false;
+    }
+
+    match /desktop_heartbeats/{heartbeatId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 2. IMMUTABLE / APPEND-ONLY COLLECTIONS
+    //    Backend Admin SDK writes exclusively; update/delete ALWAYS false.
+    // ===============================================================
+
+    match /audit_logs/{logId} {
+      allow read: if isPatron() && matchesTenant(resource.data);
+      allow create: if false;
+      allow update, delete: if false;
+    }
+
+    match /credit_transactions/{txId} {
+      allow read: if isPatronOrStaff() && matchesTenant(resource.data);
+      allow create: if false;
+      allow update, delete: if false;
+    }
+
+    match /hardware_events/{eventId} {
+      allow read: if isPatron() && matchesTenant(resource.data);
+      allow create: if false;
+      allow update, delete: if false;
+    }
+
+    match /ai_product_movement_events/{eventId} {
+      allow read: if isPatron() && matchesTenant(resource.data);
+      allow create: if false;
+      allow update, delete: if false;
+    }
+
+    // ===============================================================
+    // 3. BUSINESS DATA COLLECTIONS
+    // ===============================================================
+
+    // Users: strict PII separation (owner or patron only); NO client creation
+    // of 'patron' role and NO client role/credential modification.
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isPatron();
+
+      allow create: if isPatronOrStaff() &&
+                       isOwner(userId) &&
+                       !userId.matches('^[0-9]+$') &&
+                       hasOnlyAllowedFields([
+                         'uid', 'company_name', 'full_name', 'phone',
+                         'email', 'role', 'created_at', 'updated_at'
+                       ]) &&
+                       hasRequiredFields(['uid', 'role']) &&
+                       uidUnchanged() &&
+                       request.resource.data.uid == request.auth.uid &&
+                       request.resource.data.role == 'calisan' &&
+                       request.resource.data.created_at is timestamp &&
+                       isRecent(request.resource.data.created_at) &&
+                       (!('updated_at' in request.resource.data) ||
+                        (request.resource.data.updated_at is timestamp &&
+                         isRecent(request.resource.data.updated_at))) &&
+                       isValidUser(request.resource.data);
+
+      allow update: if (isPatron() || (isStaff() && isOwner(userId))) &&
+                       hasOnlyAllowedFields([
+                         'id', 'uid', 'company_name', 'full_name', 'phone',
+                         'email', 'role', 'password_hash', 'auth_token',
+                         'synced_to_cloud', 'created_at', 'updated_at'
+                       ]) &&
+                       uidNotModified() &&
+                       areImmutableFieldsUnchanged([
+                         'id', 'uid', 'role', 'password_hash',
+                         'auth_token', 'synced_to_cloud', 'created_at'
+                       ]) &&
+                       request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly(['company_name', 'full_name', 'phone', 'email', 'updated_at']) &&
+                       isValidUpdatedTimestamp('updated_at') &&
+                       isValidUser(request.resource.data);
+
+      allow delete: if false;
+    }
+
+    // Categories: Patron & staff read; Patron-only validated create/update; no hard delete.
+    match /categories/{categoryId} {
+      allow read: if isPatronOrStaff() && matchesTenant(resource.data);
+
+      allow create: if isPatron() &&
+                       matchesTenant(request.resource.data) &&
+                       isValidCategory(request.resource.data) &&
+                       request.resource.data.created_at is timestamp &&
+                       isRecent(request.resource.data.created_at) &&
+                       (!('updated_at' in request.resource.data) ||
+                        (request.resource.data.updated_at is timestamp &&
+                         isRecent(request.resource.data.updated_at)));
+
+      allow update: if isPatron() &&
+                       matchesTenant(resource.data) &&
+                       matchesTenant(request.resource.data) &&
+                       isValidCategory(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['id', 'user_id', 'created_at']) &&
+                       isValidUpdatedTimestamp('updated_at');
+
+      allow delete: if false;
+    }
+
+    // Products: Patron & staff read; Patron-only validated create/update (soft-delete via is_active: 0).
+    match /products/{productId} {
+      allow read: if isPatronOrStaff() && matchesTenant(resource.data);
+
+      allow create: if isPatron() &&
+                       matchesTenant(request.resource.data) &&
+                       isValidProduct(request.resource.data) &&
+                       request.resource.data.created_at is timestamp &&
+                       isRecent(request.resource.data.created_at) &&
+                       (!('updated_at' in request.resource.data) ||
+                        (request.resource.data.updated_at is timestamp &&
+                         isRecent(request.resource.data.updated_at)));
+
+      allow update: if isPatron() &&
+                       matchesTenant(resource.data) &&
+                       matchesTenant(request.resource.data) &&
+                       isValidProduct(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['id', 'user_id', 'created_at']) &&
+                       isValidUpdatedTimestamp('updated_at');
+
+      allow delete: if false;
+    }
+
+    // Sales: Patron reads all; staff reads ONLY today's active sales.
+    // All POS sales and cancellations go through backend Admin SDK (atomic stock + ledger + audit).
+    match /sales/{saleId} {
+      allow read: if (isPatron() && matchesTenant(resource.data)) ||
+                     (isStaff() &&
+                      matchesTenant(resource.data) &&
+                      'status' in resource.data &&
+                      resource.data.status == 'active' &&
+                      'sold_at' in resource.data &&
+                      isTodayTurkeyDate(resource.data.sold_at));
+      allow create, update, delete: if false;
+    }
+
+    // Expenses: Patron-only read; backend Admin SDK writes exclusively.
+    match /expenses/{expenseId} {
+      allow read: if isPatron() && matchesTenant(resource.data);
+      allow create, update, delete: if false;
+    }
+
+    // Cash Days: Patron-only read (protects blind closing expected totals); backend Admin SDK writes.
+    match /cash_days/{cashDayId} {
+      allow read: if isPatron() && matchesTenant(resource.data);
+      allow create, update, delete: if false;
+    }
+
+    // Cash Movements: Patron reads all; staff reads ONLY today's active non-patron-withdrawal records.
+    match /cash_movements/{movementId} {
+      allow read: if (isPatron() && matchesTenant(resource.data)) ||
+                     (isStaff() &&
+                      matchesTenant(resource.data) &&
+                      'status' in resource.data &&
+                      resource.data.status == 'active' &&
+                      (!('category' in resource.data) || resource.data.category != 'patron_cekis') &&
+                      'movement_date' in resource.data &&
+                      isTodayTurkeyDate(resource.data.movement_date));
+      allow create, update, delete: if false;
+    }
+
+    // Credit Customers: Patron & staff read; Patron-only create/update (no balance field); archive only.
+    match /credit_customers/{customerId} {
+      allow read: if isPatronOrStaff() && matchesTenant(resource.data);
+
+      allow create: if isPatron() &&
+                       matchesTenant(request.resource.data) &&
+                       isValidCreditCustomer(request.resource.data) &&
+                       request.resource.data.created_at is timestamp &&
+                       isRecent(request.resource.data.created_at) &&
+                       (!('updated_at' in request.resource.data) ||
+                        (request.resource.data.updated_at is timestamp &&
+                         isRecent(request.resource.data.updated_at)));
+
+      allow update: if isPatron() &&
+                       matchesTenant(resource.data) &&
+                       matchesTenant(request.resource.data) &&
+                       isValidCreditCustomer(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['id', 'user_id', 'created_at']) &&
+                       isValidUpdatedTimestamp('updated_at');
+
+      allow delete: if false;
+    }
+
+    // Operational / Workflow Collections (backend Admin SDK writes exclusively)
+    match /approval_requests/{requestId} {
+      allow read: if (isPatron() && matchesTenant(resource.data)) ||
+                     (isStaff() &&
+                      matchesTenant(resource.data) &&
+                      isOwnApprovalRequest(resource.data));
+      allow create, update, delete: if false;
+    }
+
+    match /blind_stock_counts/{countId} {
+      allow read: if isPatron() && matchesTenant(resource.data);
+      allow create, update, delete: if false;
+    }
+
+    match /bag_conversions/{conversionId} {
+      allow read: if isPatron() && matchesTenant(resource.data);
+      allow create, update, delete: if false;
+    }
+
+    match /staff_sessions/{sessionId} {
+      allow read: if isPatron() && matchesTenant(resource.data);
+      allow create, update, delete: if false;
+    }
+
+    match /notification_preferences/{prefId} {
+      allow read: if isPatron() && matchesTenant(resource.data);
+      allow create, update, delete: if false;
+    }
+
+    match /notification_events/{eventId} {
+      allow read: if isPatron() && matchesTenant(resource.data);
+      allow create, update, delete: if false;
+    }
+
+    // Farm & Store Settings Collections (Patron only)
+    match /farm_customers/{customerId} {
+      allow read: if isPatron() && matchesTenant(resource.data);
+
+      allow create: if isPatron() &&
+                       matchesTenant(request.resource.data) &&
+                       isValidFarmCustomer(request.resource.data) &&
+                       request.resource.data.created_at is timestamp &&
+                       isRecent(request.resource.data.created_at) &&
+                       (!('updated_at' in request.resource.data) ||
+                        (request.resource.data.updated_at is timestamp &&
+                         isRecent(request.resource.data.updated_at)));
+
+      allow update: if isPatron() &&
+                       matchesTenant(resource.data) &&
+                       matchesTenant(request.resource.data) &&
+                       isValidFarmCustomer(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['id', 'user_id', 'created_at']) &&
+                       isValidUpdatedTimestamp('updated_at');
+
+      allow delete: if false;
+    }
+
+    match /farm_egg_sales/{saleId} {
+      allow read: if isPatron() && matchesTenant(resource.data);
+
+      allow create: if isPatron() &&
+                       matchesTenant(request.resource.data) &&
+                       isValidFarmEggSale(request.resource.data) &&
+                       request.resource.data.status == 'active' &&
+                       !request.resource.data.keys().hasAny([
+                         'cancelled_at', 'cancelled_by', 'cancelled_by_role',
+                         'cancel_reason', 'cancel_note'
+                       ]) &&
+                       request.resource.data.created_at is timestamp &&
+                       isRecent(request.resource.data.created_at) &&
+                       (!('updated_at' in request.resource.data) ||
+                        (request.resource.data.updated_at is timestamp &&
+                         isRecent(request.resource.data.updated_at)));
+
+      // Soft-cancel only ('active' -> 'cancelled'); financial amounts remain immutable
+      allow update: if isPatron() &&
+                       matchesTenant(resource.data) &&
+                       matchesTenant(request.resource.data) &&
+                       isValidFarmEggSale(request.resource.data) &&
+                       (!('status' in resource.data) || resource.data.status == 'active') &&
+                       request.resource.data.status == 'cancelled' &&
+                       'cancel_reason' in request.resource.data &&
+                       isNonEmptyString(request.resource.data.cancel_reason, 1, 200) &&
+                       areImmutableFieldsUnchanged([
+                         'id', 'user_id', 'customer_name', 'box_count', 'unit_type',
+                         'piece_count', 'unit_price', 'total_amount', 'source',
+                         'sale_date', 'note', 'created_at'
+                       ]) &&
+                       request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly([
+                           'status', 'cancelled_at', 'cancelled_by', 'cancelled_by_role',
+                           'cancel_reason', 'cancel_note', 'updated_at'
+                         ]) &&
+                       isValidUpdatedTimestamp('cancelled_at') &&
+                       isValidUpdatedTimestamp('updated_at');
+
+      allow delete: if false;
+    }
+
+    match /farm_feed_purchases/{purchaseId} {
+      allow read: if isPatron() && matchesTenant(resource.data);
+
+      allow create: if isPatron() &&
+                       matchesTenant(request.resource.data) &&
+                       isValidFarmFeedPurchase(request.resource.data) &&
+                       request.resource.data.status == 'active' &&
+                       !request.resource.data.keys().hasAny([
+                         'cancelled_at', 'cancelled_by', 'cancelled_by_role',
+                         'cancel_reason', 'cancel_note'
+                       ]) &&
+                       request.resource.data.created_at is timestamp &&
+                       isRecent(request.resource.data.created_at) &&
+                       (!('updated_at' in request.resource.data) ||
+                        (request.resource.data.updated_at is timestamp &&
+                         isRecent(request.resource.data.updated_at)));
+
+      // Soft-cancel only ('active' -> 'cancelled'); financial amounts remain immutable
+      allow update: if isPatron() &&
+                       matchesTenant(resource.data) &&
+                       matchesTenant(request.resource.data) &&
+                       isValidFarmFeedPurchase(request.resource.data) &&
+                       (!('status' in resource.data) || resource.data.status == 'active') &&
+                       request.resource.data.status == 'cancelled' &&
+                       'cancel_reason' in request.resource.data &&
+                       isNonEmptyString(request.resource.data.cancel_reason, 1, 200) &&
+                       areImmutableFieldsUnchanged([
+                         'id', 'user_id', 'bag_count', 'bag_weight_kg', 'total_weight_kg',
+                         'total_weight_ton', 'unit_price', 'total_amount', 'purchase_date',
+                         'supplier', 'note', 'created_at'
+                       ]) &&
+                       request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly([
+                           'status', 'cancelled_at', 'cancelled_by', 'cancelled_by_role',
+                           'cancel_reason', 'cancel_note', 'updated_at'
+                         ]) &&
+                       isValidUpdatedTimestamp('cancelled_at') &&
+                       isValidUpdatedTimestamp('updated_at');
+
+      allow delete: if false;
+    }
+
+    match /store_settings/{settingId} {
+      allow read: if isPatron() && matchesTenant(resource.data);
+
+      allow create: if isPatron() &&
+                       matchesTenant(request.resource.data) &&
+                       isValidStoreSettings(request.resource.data) &&
+                       (!('updated_at' in request.resource.data) ||
+                        (request.resource.data.updated_at is timestamp &&
+                         isRecent(request.resource.data.updated_at)));
+
+      allow update: if isPatron() &&
+                       matchesTenant(resource.data) &&
+                       matchesTenant(request.resource.data) &&
+                       isValidStoreSettings(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['user_id']) &&
+                       isValidUpdatedTimestamp('updated_at');
+
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // 4. GALLUS MAMA STOREFRONT COLLECTIONS
+    //    No anonymous dumps/enumeration; strict PII isolation.
+    // ===============================================================
+
+    match /orders/{orderId} {
+      allow read: if isPatron() ||
+                     isDocOwner() ||
+                     ('customer' in resource.data &&
+                      resource.data.customer is map &&
+                      'email' in resource.data.customer &&
+                      hasVerifiedEmail(resource.data.customer.email));
+      // Order creation & deletion strictly handled via storefront backend (Admin SDK)
+      allow create: if false;
+      allow update: if isPatron() && isValidOrderUpdate(request.resource.data);
+      allow delete: if false;
+    }
+
+    match /web_members/{memberId} {
+      allow read: if isPatron() ||
+                     isOwner(memberId) ||
+                     isDocOwner() ||
+                     ('email' in resource.data &&
+                      hasVerifiedEmail(resource.data.email));
+      // Registration & deletion strictly handled via storefront backend (Admin SDK)
+      allow create: if false;
+      allow update: if isPatron() && isValidWebMemberUpdate(request.resource.data);
+      allow delete: if false;
+    }
+
+    match /newsletter_subscribers/{subscriberId} {
+      allow read: if isPatron();
+
+      allow create: if isPatron() &&
+                       isValidNewsletterSubscriber(request.resource.data) &&
+                       (!('date' in request.resource.data) ||
+                        (request.resource.data.date is timestamp &&
+                         isRecent(request.resource.data.date))) &&
+                       (!('updated_at' in request.resource.data) ||
+                        (request.resource.data.updated_at is timestamp &&
+                         isRecent(request.resource.data.updated_at)));
+
+      allow update: if isPatron() &&
+                       isValidNewsletterSubscriber(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['email', 'date']) &&
+                       isValidUpdatedTimestamp('updated_at');
+
+      allow delete: if isPatron();
+    }
+
+    // ===============================================================
+    // 5. DEFAULT DENY CATCH-ALL (ALL UNDECLARED COLLECTIONS & SUBCOLLECTIONS)
+    // ===============================================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

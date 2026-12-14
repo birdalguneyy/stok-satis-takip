@@ -1,0 +1,93 @@
+{
+  "name": "gallus-mama-desktop",
+  "version": "1.0.0",
+  "description": "Gallus Mama POS — Güvenli, Çevrimdışı Destekli Windows Masaüstü ve Hibrit Bulut POS Uygulaması",
+  "author": "Gallus Mama",
+  "license": "UNLICENSED",
+  "private": true,
+  "main": "electron/main.js",
+  "scripts": {
+    "dev": "node scripts/dev-web.js",
+    "build": "node scripts/build-desktop-assets.js",
+    "electron:dev": "node scripts/build-desktop-assets.js && electron .",
+    "electron:build": "node scripts/build-desktop-assets.js && electron-builder --win nsis portable --x64 --publish never",
+    "electron:pack": "node scripts/build-desktop-assets.js && electron-builder --win --dir --x64 --publish never",
+    "test:electron": "node --test electron/tests/*.test.js"
+  },
+  "dependencies": {
+    "electron-updater": "^6.6.2",
+    "sql.js": "^1.13.0"
+  },
+  "devDependencies": {
+    "electron": "^35.2.0",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.gallusmama.desktop",
+    "productName": "Gallus Mama POS",
+    "copyright": "Copyright © 2026 Gallus Mama",
+    "directories": {
+      "output": "release",
+      "buildResources": "assets/icons"
+    },
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/sql.js/dist/sql-wasm.wasm"
+    ],
+    "files": [
+      "package.json",
+      "electron/**/*",
+      "!electron/tests/**/*",
+      "desktop-dist/**/*",
+      "assets/icons/gallus_mama.ico",
+      "node_modules/**/*",
+      "!**/*.map",
+      "!firebase_credentials.json",
+      "!data/**/*",
+      "!.env*",
+      "!*.db*"
+    ],
+    "win": {
+      "icon": "assets/icons/gallus_mama.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "requestedExecutionLevel": "asInvoker"
+    },
+    "nsis": {
+      "artifactName": "Gallus-Mama-Setup-${version}.exe",
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Gallus Mama POS",
+      "deleteAppDataOnUninstall": false,
+      "installerIcon": "assets/icons/gallus_mama.ico",
+      "uninstallerIcon": "assets/icons/gallus_mama.ico",
+      "uninstallDisplayName": "Gallus Mama POS"
+    },
+    "portable": {
+      "artifactName": "Gallus-Mama-Portable-${version}.exe"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "birdalguneyy",
+        "repo": "stok-satis-takip",
+        "releaseType": "release"
+      }
+    ]
+  }
+}

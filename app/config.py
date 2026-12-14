@@ -17,8 +17,8 @@ def get_turkey_now_str(fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
     return datetime.now(TURKEY_TZ).strftime(fmt)
 
 
-APP_NAME = "Stok & Satış Takip"
-APP_VERSION = "0.1.0"
+APP_NAME = "Gallus Mama — Stok & Satış Takip"
+APP_VERSION = "1.0.0"
 
 if getattr(sys, "frozen", False):
     # PyInstaller executable mode: save persistent database in %APPDATA%\StokSatisTakip

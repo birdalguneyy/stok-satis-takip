@@ -1,0 +1,574 @@
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.txt': 'text/plain; charset=utf-8',
+  '.woff2': 'font/woff2'
+};
+
+// Security: Actions strictly prohibited while offline (Section 7)
+const OFFLINE_FORBIDDEN_PATTERNS = [
+  { method: 'POST', pattern: /^\/api\/auth\/register/i, reason: 'İnternet yokken yeni kullanıcı/yönetici oluşturulamaz.' },
+  { method: 'POST', pattern: /^\/api\/staff\/accounts/i, reason: 'İnternet yokken personel yetkileri değiştirilemez.' },
+  { method: 'PUT', pattern: /^\/api\/staff\/accounts/i, reason: 'İnternet yokken personel yetkileri değiştirilemez.' },
+  { method: 'POST', pattern: /^\/api\/firebase\//i, reason: 'İnternet yokken güvenlik/Firebase ayarları değiştirilemez.' },
+  { method: 'POST', pattern: /^\/api\/settings\//i, reason: 'İnternet yokken sistem güvenlik ayarları değiştirilemez.' },
+  { method: 'POST', pattern: /^\/api\/credit\/customers\/merge/i, reason: 'İnternet yokken müşteri hesapları birleştirilemez.' },
+  { method: 'POST', pattern: /^\/api\/credit\/customers\/\d+\/archive/i, reason: 'İnternet yokken müşteri hesapları arşivlenemez.' },
+  { method: 'POST', pattern: /^\/api\/day\/reopen/i, reason: 'İnternet yokken kapanan gün yeniden açılamaz.' }
+];
+
+const OFFLINE_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours max offline session validity
+
+function readRequestBody(req, maxBytes = 10 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error('PAYLOAD_TOO_LARGE'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+class LocalDesktopServer {
+  constructor(options = {}) {
+    this.distDir = options.distDir;
+    this.store = options.store;
+    this.settingsStore = options.settingsStore;
+    this.wakeUpService = options.wakeUpService;
+    this.syncWorker = options.syncWorker;
+    this.fetchImpl = options.fetchImpl || global.fetch;
+    this.preferredPort = options.preferredPort || 18420;
+    this.isDev = Boolean(options.isDev);
+
+    this.server = null;
+    this.port = null;
+    this.origin = null;
+    this._lastAuthHeaders = {};
+  }
+
+  getAuthHeaders() {
+    return { ...this._lastAuthHeaders };
+  }
+
+  _captureAuthHeaders(req) {
+    const gateToken = req.headers['x-gate-token'] || this._extractCookie(req.headers.cookie, 'stok_gate_token');
+    const auth = req.headers.authorization;
+    const actorName = req.headers['x-actor-name'];
+    if (gateToken) this._lastAuthHeaders['X-Gate-Token'] = String(gateToken);
+    if (auth) this._lastAuthHeaders.Authorization = String(auth);
+    if (actorName) this._lastAuthHeaders['X-Actor-Name'] = String(actorName);
+  }
+
+  _extractCookie(cookieHeader, name) {
+    if (!cookieHeader) return '';
+    const parts = String(cookieHeader).split(';');
+    for (const part of parts) {
+      const idx = part.indexOf('=');
+      if (idx > 0 && part.slice(0, idx).trim() === name) {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      }
+    }
+    return '';
+  }
+
+  _buildCspHeader() {
+    return [
+      "default-src 'self'",
+      "script-src 'self' 'unsafe-inline' https://unpkg.com",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data: blob: https://stok-satis-takip-3g6s.onrender.com",
+      "connect-src 'self' https://stok-satis-takip-3g6s.onrender.com http://127.0.0.1:* http://localhost:*",
+      "font-src 'self' data:",
+      "media-src 'self' blob:",
+      "object-src 'none'",
+      "base-uri 'self'",
+      "frame-ancestors 'self'"
+    ].join('; ');
+  }
+
+  _sendJson(res, statusCode, payload, extraHeaders = {}) {
+    const body = Buffer.from(JSON.stringify(payload), 'utf8');
+    res.writeHead(statusCode, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': body.length,
+      'Cache-Control': 'no-store, no-cache, must-revalidate',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'SAMEORIGIN',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      ...extraHeaders
+    });
+    res.end(body);
+  }
+
+  _serveStaticFile(req, res, urlPath) {
+    let rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+    if (rel.startsWith('static/')) {
+      rel = rel.slice('static/'.length);
+    }
+    // Path traversal guard
+    const safeRel = path.normalize(rel).replace(/^(\.\.(\/|\\|$))+/, '');
+    const fullPath = path.resolve(this.distDir, safeRel);
+    if (!fullPath.startsWith(path.resolve(this.distDir))) {
+      this._sendJson(res, 403, { ok: false, message: 'Forbidden' });
+      return;
+    }
+    if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not Found');
+      return;
+    }
+
+    const ext = path.extname(fullPath).toLowerCase();
+    const mime = MIME_TYPES[ext] || 'application/octet-stream';
+    const data = fs.readFileSync(fullPath);
+    const headers = {
+      'Content-Type': mime,
+      'Content-Length': data.length,
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'SAMEORIGIN',
+      'Referrer-Policy': 'strict-origin-when-cross-origin',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      'Cache-Control': ext === '.html' || ext === '.js' ? 'no-store, no-cache' : 'public, max-age=86400'
+    };
+    if (ext === '.html') {
+      headers['Content-Security-Policy'] = this._buildCspHeader();
+    }
+    res.writeHead(200, headers);
+    res.end(data);
+  }
+
+  _saveOfflinePinSession(pin, respJson) {
+    if (!pin || !respJson || !respJson.ok || !respJson.token) return;
+    const salt = crypto.randomBytes(16).toString('hex');
+    const pinHash = crypto.scryptSync(String(pin), salt, 32).toString('hex');
+    const existingRaw = this.settingsStore.getSecret('offline_pin_sessions');
+    let sessions = {};
+    if (existingRaw) {
+      try { sessions = JSON.parse(existingRaw) || {}; } catch (_) { sessions = {}; }
+    }
+    const roleKey = `${respJson.role || 'calisan'}:${(respJson.actor_name || 'user').toLowerCase()}`;
+    sessions[roleKey] = {
+      salt,
+      pinHash,
+      token: respJson.token,
+      role: respJson.role || 'calisan',
+      actor_name: respJson.actor_name || 'Kullanıcı',
+      is_master: Boolean(respJson.is_master),
+      permissions: Array.isArray(respJson.permissions) ? respJson.permissions : [],
+      expiresAt: Date.now() + OFFLINE_SESSION_TTL_MS,
+      savedAt: new Date().toISOString()
+    };
+    this.settingsStore.setSecret('offline_pin_sessions', JSON.stringify(sessions));
+  }
+
+  _verifyOfflinePin(pin) {
+    const raw = this.settingsStore.getSecret('offline_pin_sessions');
+    if (!raw) return null;
+    let sessions = {};
+    try { sessions = JSON.parse(raw) || {}; } catch (_) { return null; }
+    const now = Date.now();
+    for (const entry of Object.values(sessions)) {
+      if (!entry || !entry.salt || !entry.pinHash) continue;
+      if (Number(entry.expiresAt || 0) < now) continue;
+      const calc = crypto.scryptSync(String(pin), entry.salt, 32).toString('hex');
+      if (crypto.timingSafeEqual(Buffer.from(calc, 'hex'), Buffer.from(entry.pinHash, 'hex'))) {
+        // Offline permissions are strictly bounded (never allow admin user/role mutation offline)
+        const restrictedPerms = (entry.permissions || []).filter(
+          (p) => !['users:manage', 'settings:manage', 'day:reopen'].includes(p)
+        );
+        return {
+          ok: true,
+          offline_auth: true,
+          token: entry.token,
+          role: entry.role,
+          is_master: Boolean(entry.is_master),
+          actor_name: entry.actor_name,
+          permissions: restrictedPerms,
+          offline_expires_at: new Date(entry.expiresAt).toISOString(),
+          message: `Çevrimdışı oturum doğrulandı (${entry.actor_name}). Yetkiler çevrimdışı güvenlik sınırındadır.`
+        };
+      }
+    }
+    return null;
+  }
+
+  _handleOfflineReadFallback(pathname, searchParams, res) {
+    const lastSync = this.store.getMeta('last_sync_at') || null;
+    const hdrs = {
+      'X-Gallus-Offline-Cache': '1',
+      ...(lastSync ? { 'X-Gallus-Last-Sync': lastSync } : {})
+    };
+
+    if (pathname === '/api/products') {
+      const search = searchParams.get('search') || '';
+      const products = this.store.getLocalProducts(search);
+      this._sendJson(res, 200, {
+        ok: true,
+        offline_cache: true,
+        last_sync_at: lastSync,
+        stock_warning: 'İnternet bağlantısı yok: stoklar son senkronizasyon anına ve yerel satışlara aittir.',
+        products
+      }, hdrs);
+      return true;
+    }
+
+    const barcodeMatch = pathname.match(/^\/api\/products\/barcode\/(.+)$/);
+    if (barcodeMatch) {
+      const prod = this.store.getLocalProductByBarcode(decodeURIComponent(barcodeMatch[1]));
+      if (prod) {
+        this._sendJson(res, 200, { ok: true, offline_cache: true, last_sync_at: lastSync, product: prod }, hdrs);
+      } else {
+        this._sendJson(res, 404, { ok: false, offline_cache: true, message: 'Barkod yerel önbellekte bulunamadı.' }, hdrs);
+      }
+      return true;
+    }
+
+    if (pathname === '/api/credit/customers') {
+      const search = searchParams.get('search') || '';
+      this._sendJson(res, 200, this.store.getLocalCreditCustomers(search), hdrs);
+      return true;
+    }
+
+    if (pathname === '/api/gate/status') {
+      const cached = this.store.getCachedResponse('GET:/api/gate/status');
+      if (cached && cached.data) {
+        this._sendJson(res, 200, { ...cached.data, offline_cache: true }, hdrs);
+        return true;
+      }
+    }
+
+    const cacheKey = `GET:${pathname}${searchParams.toString() ? '?' + searchParams.toString() : ''}`;
+    const cached = this.store.getCachedResponse(cacheKey) || this.store.getCachedResponse(`GET:${pathname}`);
+    if (cached && cached.data) {
+      this._sendJson(res, 200, { ...cached.data, offline_cache: true, last_sync_at: cached.updatedAt }, hdrs);
+      return true;
+    }
+
+    return false;
+  }
+
+  _handleOfflineWriteFallback(req, pathname, bodyBuf, res) {
+    const method = (req.method || 'POST').toUpperCase();
+    for (const rule of OFFLINE_FORBIDDEN_PATTERNS) {
+      if (rule.method === method && rule.pattern.test(pathname)) {
+        this.store.appendLocalAudit({
+          action: 'OFFLINE_FORBIDDEN_ACTION',
+          entityType: 'security',
+          entityId: pathname,
+          reason: rule.reason,
+          actorName: req.headers['x-actor-name'] || 'Kullanıcı',
+          actorRole: 'unknown'
+        });
+        this._sendJson(res, 503, {
+          ok: false,
+          offline_blocked: true,
+          message: `🔒 ${rule.reason}`
+        });
+        return true;
+      }
+    }
+
+    let payload = {};
+    try { payload = bodyBuf.length ? JSON.parse(bodyBuf.toString('utf8')) : {}; } catch (_) { payload = {}; }
+    const actor = {
+      name: req.headers['x-actor-name'] || 'Kasiyer',
+      role: req.headers['x-actor-role'] || 'calisan'
+    };
+
+    if (method === 'POST' && pathname === '/api/gate/verify') {
+      const verified = this._verifyOfflinePin(payload.pin || '');
+      if (verified) {
+        this.store.appendLocalAudit({
+          action: 'OFFLINE_AUTH_LOGIN',
+          entityType: 'security',
+          entityId: 'gate',
+          newValue: { actor_name: verified.actor_name, role: verified.role },
+          reason: 'Çevrimdışı süreli oturum girişi',
+          actorName: verified.actor_name,
+          actorRole: verified.role
+        });
+        this._lastAuthHeaders['X-Gate-Token'] = verified.token;
+        this._sendJson(res, 200, verified, {
+          'Set-Cookie': `stok_gate_token=${verified.token}; Path=/; Max-Age=86400; SameSite=Lax`
+        });
+        return true;
+      }
+      this._sendJson(res, 503, {
+        ok: false,
+        offline_auth_unavailable: true,
+        message: '⚠️ Sunucuya ulaşılamıyor ve geçerli süreli çevrimdışı oturum bulunamadı. İlk giriş için internet bağlantısı gerekir.'
+      });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/sales') {
+      const qRes = this.store.enqueueOfflineSale(payload, req.headers, actor);
+      this._sendJson(res, 200, {
+        ok: true,
+        offline_queued: true,
+        deduplicated: qRes.deduplicated,
+        idempotency_key: qRes.opUuid,
+        queue_id: qRes.queueId,
+        sale_id: `OFFLINE-${qRes.queueId || qRes.opUuid.slice(0, 8)}`,
+        message: qRes.deduplicated
+          ? 'ℹ️ Bu çevrimdışı satış zaten yerel kuyrukta kayıtlı (mükerrer kayıt engellendi).'
+          : '📦 İnternet yok — satış yerel SQLite kuyruğuna güvenle kaydedildi, bağlantı gelince otomatik senkronize edilecek.'
+      });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/credit/collections') {
+      const qRes = this.store.enqueueOfflineCollection(payload, req.headers, actor);
+      this._sendJson(res, 200, {
+        ok: true,
+        offline_queued: true,
+        deduplicated: qRes.deduplicated,
+        idempotency_key: qRes.opUuid,
+        queue_id: qRes.queueId,
+        message: qRes.deduplicated
+          ? 'ℹ️ Bu tahsilat zaten yerel kuyrukta kayıtlı.'
+          : '📦 Çevrimdışı tahsilat yerel kuyruğa kaydedildi; bağlantı geldiğinde senkronize edilecek.'
+      });
+      return true;
+    }
+
+    if (method === 'POST' && (pathname === '/api/stock-counts/submit' || pathname === '/api/cash-day/open' || pathname === '/api/cash-day/close')) {
+      const opType = pathname.includes('stock-counts') ? 'blind_stock_count' : 'cash_day';
+      const qRes = this.store.enqueueGenericOperation({ opType, method, endpoint: pathname, payload, headers: req.headers, actor });
+      this._sendJson(res, 200, {
+        ok: true,
+        offline_queued: true,
+        deduplicated: qRes.deduplicated,
+        idempotency_key: qRes.opUuid,
+        queue_id: qRes.queueId,
+        message: '📦 İşlem yerel SQLite kuyruğuna alındı; internet bağlantısı gelince otomatik gönderilecek.'
+      });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/notifications/dispatch') {
+      const nRes = this.store.enqueueNotification({
+        eventUuid: payload.event_uuid,
+        eventType: payload.event_type || 'desktop_event',
+        title: payload.title || 'Gallus Mama POS Bildirimi',
+        body: payload.body || '',
+        url: payload.url || '/',
+        tag: payload.tag || 'desktop-event',
+        metadata: payload.metadata || {}
+      });
+      this._sendJson(res, 200, { ok: true, offline_queued: true, ...nRes });
+      return true;
+    }
+
+    this._sendJson(res, 503, {
+      ok: false,
+      offline: true,
+      message: '⚠️ Sunucuya şu an ulaşılamıyor. Bu işlem çevrimdışı modda desteklenmiyor; bağlantı sağlandığında tekrar deneyiniz.'
+    });
+    return true;
+  }
+
+  _updateLocalCacheFromResponse(pathname, searchParams, jsonData) {
+    if (!jsonData || typeof jsonData !== 'object') return;
+    try {
+      if (pathname === '/api/products' && !searchParams.get('search') && Array.isArray(jsonData.products)) {
+        this.store.syncProductsCache(jsonData.products);
+      } else if (pathname === '/api/credit/customers' && !searchParams.get('search') && Array.isArray(jsonData.customers)) {
+        this.store.syncCreditCustomersCache(jsonData.customers);
+      } else if (
+        pathname === '/api/categories' ||
+        pathname === '/api/cash-day/status' ||
+        pathname === '/api/sales/recent' ||
+        pathname === '/api/gate/status' ||
+        pathname === '/api/info'
+      ) {
+        const key = `GET:${pathname}${searchParams.toString() ? '?' + searchParams.toString() : ''}`;
+        this.store.cacheResponse(key, pathname, jsonData);
+      }
+    } catch (_) {
+      // Never break live request flow on cache write warning
+    }
+  }
+
+  async _handleApiProxy(req, res, parsedUrl) {
+    this._captureAuthHeaders(req);
+    const method = (req.method || 'GET').toUpperCase();
+    const pathname = parsedUrl.pathname;
+    const isBodyMethod = !['GET', 'HEAD'].includes(method);
+    const bodyBuf = isBodyMethod ? await readRequestBody(req) : Buffer.alloc(0);
+
+    const renderBase = String(this.settingsStore.get('renderUrl') || '').replace(/\/+$/, '');
+    const targetUrl = `${renderBase}${pathname}${parsedUrl.search || ''}`;
+
+    // Build clean upstream headers
+    const fwdHeaders = {
+      'User-Agent': 'GallusMamaDesktop/1.0.0',
+      'X-Platform': 'electron-desktop',
+      'X-Device-Id': this.settingsStore.get('deviceId') || 'gm-desktop'
+    };
+    const passList = ['authorization', 'x-gate-token', 'x-gate-pin', 'x-actor-name', 'content-type', 'cookie', 'accept', 'x-idempotency-key'];
+    for (const h of passList) {
+      if (req.headers[h]) fwdHeaders[h] = req.headers[h];
+    }
+
+    // Use shorter timeout if wakeUpService already knows we are offline so UI never stalls
+    const wakeState = this.wakeUpService ? this.wakeUpService.getStatus().status : 'connected';
+    const timeoutMs = wakeState === 'offline' ? 4000 : 18000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const upstream = await this.fetchImpl(targetUrl, {
+        method,
+        headers: fwdHeaders,
+        body: isBodyMethod && bodyBuf.length > 0 ? bodyBuf : undefined,
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+
+      // If Render is cold-starting (502/503/504), trigger background wake-up & use offline cache/queue!
+      if ([502, 503, 504].includes(upstream.status)) {
+        if (this.wakeUpService) {
+          this.wakeUpService.wake('upstream_cold_start').catch(() => {});
+        }
+        if (method === 'GET' && this._handleOfflineReadFallback(pathname, parsedUrl.searchParams, res)) return;
+        if (isBodyMethod && this._handleOfflineWriteFallback(req, pathname, bodyBuf, res)) return;
+      }
+
+      const ct = upstream.headers.get('content-type') || 'application/octet-stream';
+      const respBuf = Buffer.from(await upstream.arrayBuffer());
+
+      // Intercept JSON responses for caching + login wake-up/offline session refresh
+      if (ct.includes('application/json')) {
+        try {
+          const parsed = JSON.parse(respBuf.toString('utf8'));
+          if (upstream.ok && method === 'GET') {
+            this._updateLocalCacheFromResponse(pathname, parsedUrl.searchParams, parsed);
+          }
+          if (upstream.ok && method === 'POST' && pathname === '/api/gate/verify' && parsed.ok) {
+            const reqJson = JSON.parse(bodyBuf.toString('utf8') || '{}');
+            this._saveOfflinePinSession(reqJson.pin, parsed);
+            this._lastAuthHeaders['X-Gate-Token'] = parsed.token;
+            if (this.wakeUpService) {
+              this.wakeUpService.wake('user_login', { maxRetries: 1 }).catch(() => {});
+            }
+            if (this.syncWorker) {
+              this.syncWorker.flushAll('user_login').catch(() => {});
+            }
+          }
+          if (upstream.ok && method === 'POST' && pathname === '/api/auth/login' && parsed.ok && parsed.user && parsed.user.auth_token) {
+            this._lastAuthHeaders.Authorization = `Bearer ${parsed.user.auth_token}`;
+            if (this.wakeUpService) {
+              this.wakeUpService.wake('user_login', { maxRetries: 1 }).catch(() => {});
+            }
+          }
+        } catch (_) {}
+      }
+
+      const outHeaders = {
+        'Content-Type': ct,
+        'Content-Length': respBuf.length,
+        'Cache-Control': 'no-store, no-cache',
+        'X-Content-Type-Options': 'nosniff',
+        'Cross-Origin-Resource-Policy': 'same-origin'
+      };
+      const setCookies = typeof upstream.headers.getSetCookie === 'function' ? upstream.headers.getSetCookie() : [];
+      if (setCookies.length) {
+        outHeaders['Set-Cookie'] = setCookies.map((c) => c.replace(/;\s*Domain=[^;]+/gi, '').replace(/;\s*Secure/gi, ''));
+      }
+      res.writeHead(upstream.status, outHeaders);
+      res.end(respBuf);
+    } catch (err) {
+      clearTimeout(timer);
+      if (this.wakeUpService) {
+        this.wakeUpService.wake('network_fallback', { maxRetries: 1 }).catch(() => {});
+      }
+      if (method === 'GET' && this._handleOfflineReadFallback(pathname, parsedUrl.searchParams, res)) return;
+      if (isBodyMethod && this._handleOfflineWriteFallback(req, pathname, bodyBuf, res)) return;
+      this._sendJson(res, 503, {
+        ok: false,
+        offline: true,
+        message: '⚠️ Sunucu şu an erişilemiyor ve bu veri yerel önbellekte bulunamadı.'
+      });
+    }
+  }
+
+  async start() {
+    this.server = http.createServer(async (req, res) => {
+      try {
+        const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+        const pathname = parsedUrl.pathname;
+
+        if (pathname === '/health' || pathname === '/ping') {
+          this._sendJson(res, 200, {
+            ok: true,
+            desktop_loopback: true,
+            render_status: this.wakeUpService ? this.wakeUpService.getStatus() : null,
+            queue: this.store ? this.store.getQueueCounts() : null
+          });
+          return;
+        }
+
+        if (pathname.startsWith('/api/') || pathname.startsWith('/uploads/')) {
+          await this._handleApiProxy(req, res, parsedUrl);
+          return;
+        }
+
+        this._serveStaticFile(req, res, pathname);
+      } catch (err) {
+        this._sendJson(res, 500, { ok: false, message: 'Yerel sunucu hatası' });
+      }
+    });
+
+    const tryListen = (port) =>
+      new Promise((resolve, reject) => {
+        this.server.once('error', reject);
+        this.server.listen(port, '127.0.0.1', () => {
+          this.server.removeAllListeners('error');
+          const addr = this.server.address();
+          this.port = addr.port;
+          this.origin = `http://127.0.0.1:${this.port}`;
+          resolve(this.origin);
+        });
+      });
+
+    for (let p = this.preferredPort; p < this.preferredPort + 10; p++) {
+      try {
+        return await tryListen(p);
+      } catch (_) {}
+    }
+    return tryListen(0);
+  }
+
+  async stop() {
+    if (!this.server) return;
+    await new Promise((resolve) => this.server.close(() => resolve()));
+    this.server = null;
+  }
+}
+
+module.exports = {
+  LocalDesktopServer
+};

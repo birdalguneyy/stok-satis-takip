@@ -472,41 +472,71 @@ def send_push_to_all(
     failed = 0
     removed = 0
     last_error = ""
+    deliveries: List[Dict[str, Any]] = []
+
+    from urllib.parse import urlparse as _urlparse
 
     for sub in subs:
         sub_info = {
             "endpoint": sub["endpoint"],
             "keys": sub["keys"],
         }
+        ep_host = _urlparse(sub["endpoint"]).netloc
+        push_headers: Dict[str, str] = {"Urgency": "high"}
         try:
-            webpush(
+            resp = webpush(
                 subscription_info=sub_info,
                 data=payload,
                 vapid_private_key=vapid_obj,
                 vapid_claims={"sub": _VAPID_CLAIMS_SUB},
                 ttl=3600,
+                timeout=15,
+                headers=push_headers,
             )
+            http_status = getattr(resp, "status_code", 201)
             sent += 1
+            deliveries.append({
+                "host": ep_host,
+                "status": http_status,
+                "ok": True,
+                "device_label": str(sub.get("device_label") or "")[:60],
+            })
         except WebPushException as exc:
             status = getattr(getattr(exc, "response", None), "status_code", None)
+            resp_body = str(getattr(getattr(exc, "response", None), "text", "") or "")[:160]
             if status in (404, 410):
                 remove_subscription(sub["endpoint"])
                 removed += 1
                 last_error = f"Abonelik süresi dolmuş (HTTP {status}), cihaz yenilenmeli."
             else:
-                logger.warning("WebPush gönderim hatası (status=%s): %s", status, exc)
+                logger.warning("WebPush gönderim hatası (host=%s, status=%s): %s", ep_host, status, exc)
                 failed += 1
-                last_error = f"Push sunucusu hatası (HTTP {status or '?'})"
+                last_error = f"Push sunucusu hatası ({ep_host} HTTP {status or '?'})"
+            deliveries.append({
+                "host": ep_host,
+                "status": status,
+                "ok": False,
+                "error": resp_body or last_error,
+                "device_label": str(sub.get("device_label") or "")[:60],
+            })
         except Exception as exc:
-            logger.warning("WebPush beklenmeyen hata: %s", exc)
+            logger.warning("WebPush beklenmeyen hata (host=%s): %s", ep_host, exc)
             failed += 1
             last_error = str(exc)
+            deliveries.append({
+                "host": ep_host,
+                "status": None,
+                "ok": False,
+                "error": str(exc)[:160],
+                "device_label": str(sub.get("device_label") or "")[:60],
+            })
 
     return {
         "sent": sent,
         "failed": failed,
         "removed": removed,
         "total_subs": len(subs),
+        "deliveries": deliveries,
         "event_id": resolved_event_id,
         "last_error": last_error,
     }

@@ -80,7 +80,12 @@ self.addEventListener('push', (event) => {
   };
 
   event.waitUntil(
-    self.registration.showNotification(payload.title, options)
+    self.registration.showNotification(payload.title || 'Gallus Mama POS', options).catch(() =>
+      self.registration.showNotification(payload.title || 'Gallus Mama POS', {
+        body: payload.body || '',
+        data: { url: payload.url || '/' }
+      })
+    )
   );
 });
 

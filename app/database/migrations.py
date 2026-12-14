@@ -3,7 +3,7 @@ from pathlib import Path
 from app.database.connection import Database
 from app.database.seed_data import seed_demo_products
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 DEFAULT_CATEGORIES = ("Genel", "Gıda", "İçecek", "Temizlik", "Elektronik")
 
@@ -230,7 +230,10 @@ def _ensure_security_infrastructure(conn) -> None:
         """
     )
 
-    # 5. Şema sürümünü güncelle
+    # 5. Gallus Mama Desktop & İleri Operasyonel Tablolar (Geriye Dönük Uyumlu v8)
+    _ensure_gallus_desktop_schema(conn)
+
+    # 6. Şema sürümünü güncelle
     try:
         v_row = conn.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
         if v_row is None:
@@ -239,6 +242,309 @@ def _ensure_security_infrastructure(conn) -> None:
             conn.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION,))
     except Exception:
         pass
+
+
+def _ensure_gallus_desktop_schema(conn) -> None:
+    """Gallus Mama Desktop, gelişmiş veresiye, kör stok sayımı, personel oturumu,
+    yönetici onayı, bildirim tercihleri ve gelecek donanım/AI tablolarını ekler."""
+    # Mevcut tablolara geriye dönük uyumlu kolonlar
+    for col, col_def in (
+        ("due_date", "TEXT"),
+        ("archived_at", "TEXT"),
+        ("merged_into_id", "INTEGER"),
+        ("preferred_products", "TEXT"),
+        ("loyalty_opt_in", "INTEGER NOT NULL DEFAULT 0"),
+        ("communication_consent", "INTEGER NOT NULL DEFAULT 0"),
+        ("updated_at", "TEXT"),
+    ):
+        _ensure_column(conn, "credit_customers", col, col_def)
+
+    for col, col_def in (
+        ("tx_uuid", "TEXT"),
+        ("entry_subtype", "TEXT NOT NULL DEFAULT 'standard'"),
+        ("prev_balance_kurus", "INTEGER"),
+        ("new_balance_kurus", "INTEGER"),
+        ("edit_reason", "TEXT"),
+        ("device_id", "TEXT"),
+        ("original_created_at", "TEXT"),
+        ("due_date", "TEXT"),
+        ("idempotency_key", "TEXT"),
+    ):
+        _ensure_column(conn, "credit_transactions", col, col_def)
+    try:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_credit_tx_idem ON credit_transactions(idempotency_key)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_credit_tx_uuid ON credit_transactions(tx_uuid)")
+    except Exception:
+        pass
+
+    for col, col_def in (
+        ("event_uuid", "TEXT"),
+        ("device_id", "TEXT"),
+        ("device_timestamp", "TEXT"),
+        ("server_timestamp", "TEXT"),
+    ):
+        _ensure_column(conn, "audit_logs", col, col_def)
+
+    for col, col_def in (
+        ("device_id", "TEXT"),
+        ("device_timestamp", "TEXT"),
+        ("manual_discount", "REAL NOT NULL DEFAULT 0"),
+    ):
+        _ensure_column(conn, "sales", col, col_def)
+
+    for col, col_def in (
+        ("bag_weight_kg", "REAL NOT NULL DEFAULT 0"),
+        ("parent_product_id", "INTEGER"),
+        ("shelf_zone", "TEXT"),
+    ):
+        _ensure_column(conn, "products", col, col_def)
+
+    # Personel bireysel hesapları (ortak hesap kullanımını önlemek için)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS staff_accounts (
+            id                         INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id                    INTEGER REFERENCES users(id),
+            full_name                  TEXT NOT NULL,
+            username                   TEXT NOT NULL,
+            pin_hash                   TEXT NOT NULL,
+            pin_salt                   TEXT NOT NULL,
+            role                       TEXT NOT NULL DEFAULT 'calisan',
+            is_active                  INTEGER NOT NULL DEFAULT 1,
+            can_create_credit_customer INTEGER NOT NULL DEFAULT 1,
+            last_login_at              TEXT,
+            last_logout_at             TEXT,
+            created_at                 TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            updated_at                 TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            UNIQUE(user_id, username)
+        )
+        """
+    )
+
+    # Personel giriş/çıkış oturum kayıtları
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS staff_sessions (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id     INTEGER REFERENCES users(id),
+            staff_id    INTEGER REFERENCES staff_accounts(id),
+            staff_name  TEXT NOT NULL,
+            role        TEXT NOT NULL,
+            device_id   TEXT,
+            ip_address  TEXT,
+            login_at    TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            logout_at   TEXT
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_staff_sessions_login ON staff_sessions(login_at)")
+
+    # Yönetici uzaktan onay mekanizması (PWA / Desktop onay veya ret)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS approval_requests (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_uuid      TEXT NOT NULL UNIQUE,
+            user_id           INTEGER REFERENCES users(id),
+            action_type       TEXT NOT NULL,
+            entity_type       TEXT NOT NULL,
+            entity_id         TEXT,
+            title             TEXT NOT NULL,
+            payload_json      TEXT,
+            reason            TEXT NOT NULL,
+            requested_by      TEXT NOT NULL,
+            requested_by_role TEXT NOT NULL DEFAULT 'calisan',
+            device_id         TEXT,
+            status            TEXT NOT NULL DEFAULT 'pending',
+            decided_by        TEXT,
+            decided_by_role   TEXT,
+            decided_at        TEXT,
+            decision_note     TEXT,
+            created_at        TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_approvals_status ON approval_requests(status, created_at)")
+
+    # Kör stok sayımı oturumları ve satırları
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS blind_stock_counts (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            count_uuid      TEXT NOT NULL UNIQUE,
+            user_id         INTEGER REFERENCES users(id),
+            mode            TEXT NOT NULL DEFAULT 'full',
+            category_id     INTEGER,
+            status          TEXT NOT NULL DEFAULT 'submitted',
+            counted_by      TEXT NOT NULL,
+            counted_by_role TEXT NOT NULL DEFAULT 'calisan',
+            device_id       TEXT,
+            notes           TEXT,
+            submitted_at    TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            reviewed_by     TEXT,
+            reviewed_at     TEXT,
+            idempotency_key TEXT
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_bsc_status ON blind_stock_counts(status, submitted_at)")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS blind_stock_count_items (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            count_id        INTEGER NOT NULL REFERENCES blind_stock_counts(id) ON DELETE CASCADE,
+            product_id      INTEGER NOT NULL REFERENCES products(id),
+            product_name    TEXT NOT NULL,
+            unit            TEXT NOT NULL DEFAULT 'adet',
+            expected_stock  REAL NOT NULL,
+            counted_stock   REAL,
+            diff_qty        REAL,
+            unit_cost       REAL NOT NULL DEFAULT 0,
+            diff_value_tl   REAL NOT NULL DEFAULT 0,
+            item_status     TEXT NOT NULL DEFAULT 'not_counted',
+            resolved_by     TEXT,
+            resolved_at     TEXT,
+            resolution_note TEXT
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_bsci_count ON blind_stock_count_items(count_id)")
+
+    # Kapalı çuval -> açık mama (kg) stok dönüşüm kayıtları
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bag_conversions (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversion_uuid   TEXT NOT NULL UNIQUE,
+            user_id           INTEGER REFERENCES users(id),
+            closed_product_id INTEGER NOT NULL REFERENCES products(id),
+            open_product_id   INTEGER NOT NULL REFERENCES products(id),
+            bags_opened       REAL NOT NULL CHECK (bags_opened > 0),
+            kg_per_bag        REAL NOT NULL CHECK (kg_per_bag > 0),
+            total_kg_added    REAL NOT NULL CHECK (total_kg_added > 0),
+            actor_name        TEXT NOT NULL,
+            actor_role        TEXT NOT NULL DEFAULT 'patron',
+            device_id         TEXT,
+            note              TEXT,
+            created_at        TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        )
+        """
+    )
+
+    # Bildirim tercihleri ve benzersiz olay kimlikli bildirim geçmişi
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS notification_preferences (
+            user_id    INTEGER NOT NULL,
+            event_type TEXT NOT NULL,
+            enabled    INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            PRIMARY KEY (user_id, event_type)
+        )
+        """
+    )
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS notification_events (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_uuid       TEXT NOT NULL UNIQUE,
+            user_id          INTEGER,
+            event_type       TEXT NOT NULL,
+            title            TEXT NOT NULL,
+            body             TEXT NOT NULL,
+            url              TEXT DEFAULT '/',
+            tag              TEXT,
+            device_id        TEXT,
+            metadata_json    TEXT,
+            push_sent        INTEGER NOT NULL DEFAULT 0,
+            push_result_json TEXT,
+            device_timestamp TEXT,
+            created_at       TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_notif_events_created ON notification_events(created_at)")
+
+    # Masaüstü PC bağlantı & heartbeat izleme
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS desktop_heartbeats (
+            device_id           TEXT PRIMARY KEY,
+            user_id             INTEGER,
+            hostname            TEXT,
+            app_version         TEXT,
+            last_seen_at        TEXT NOT NULL,
+            last_sync_at        TEXT,
+            pending_queue_count INTEGER NOT NULL DEFAULT 0,
+            failed_queue_count  INTEGER NOT NULL DEFAULT 0,
+            hardware_status_json TEXT,
+            ip_address          TEXT
+        )
+        """
+    )
+
+    # Sistem politikaları (örn. ortak personel hesabı engeli)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS security_policies (
+            user_id    INTEGER NOT NULL,
+            policy_key TEXT NOT NULL,
+            policy_val TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            PRIMARY KEY (user_id, policy_key)
+        )
+        """
+    )
+
+    # Gelecek donanım & yerel yapay zekâ ürün hareketi şemaları (Bölüm 12 & 13)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS hardware_events (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_uuid       TEXT NOT NULL UNIQUE,
+            user_id          INTEGER,
+            device_id        TEXT,
+            hardware_type    TEXT NOT NULL,
+            event_type       TEXT NOT NULL,
+            severity         TEXT NOT NULL DEFAULT 'info',
+            sensor_verified  INTEGER NOT NULL DEFAULT 0,
+            authorized       INTEGER NOT NULL DEFAULT 0,
+            open_duration_ms INTEGER,
+            linked_sale_id   INTEGER,
+            camera_clip_ref  TEXT,
+            payload_json     TEXT,
+            device_timestamp TEXT,
+            created_at       TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        )
+        """
+    )
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ai_product_movement_events (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_uuid          TEXT NOT NULL UNIQUE,
+            user_id             INTEGER,
+            occurred_at         TEXT NOT NULL,
+            camera_id           TEXT NOT NULL,
+            shelf_zone_id       TEXT NOT NULL,
+            movement_type       TEXT NOT NULL,
+            product_class       TEXT,
+            confidence_score    REAL NOT NULL DEFAULT 0,
+            pre_event_video_ref TEXT,
+            post_event_video_ref TEXT,
+            linked_sale_id      INTEGER,
+            sale_match_status   TEXT NOT NULL DEFAULT 'unmatched',
+            admin_review_status TEXT NOT NULL DEFAULT 'pending_review',
+            reviewed_by         TEXT,
+            reviewed_at         TEXT,
+            review_note         TEXT,
+            created_at          TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        )
+        """
+    )
 
 
 def _seed_categories(conn) -> None:

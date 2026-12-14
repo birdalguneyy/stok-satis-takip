@@ -43,6 +43,10 @@ ROLE_PERMISSIONS: Dict[str, set[str]] = {
         "cash:in",
         "credit:view",
         "credit:collect",
+        "credit:customer_create",
+        "stock:count_blind",
+        "stock:bag_convert",
+        "approvals:request",
     },
     ROLE_PATRON: {
         "sale:create",
@@ -65,7 +69,19 @@ ROLE_PERMISSIONS: Dict[str, set[str]] = {
         "cash:cancel",
         "credit:view",
         "credit:collect",
+        "credit:customer_create",
+        "credit:manage",
+        "credit:adjust",
+        "credit:archive",
+        "credit:merge",
         "credit:cancel",
+        "stock:count_blind",
+        "stock:count_review",
+        "stock:bag_convert",
+        "approvals:request",
+        "approvals:decide",
+        "notifications:manage",
+        "hardware:manage",
         "report:view",
         "profit:view",
         "cancelled_report:view",
@@ -292,22 +308,30 @@ def log_audit(
     actor: Optional[Dict[str, Any]] = None,
     user_id: Optional[int] = None,
     ip_address: Optional[str] = None,
+    device_id: Optional[str] = None,
+    device_timestamp: Optional[str] = None,
+    event_uuid: Optional[str] = None,
     db: Optional[Database] = None,
     conn=None,
 ) -> Optional[int]:
     """Tüm modüllerin kullanabileceği tek merkezi denetim kaydı (audit log) fonksiyonu.
 
     Kayıtlar sadece eklenebilir (append-only); veritabanı trigger'ları UPDATE ve DELETE
-    işlemlerini engeller.
+    işlemlerini engeller. Çevrimdışı olaylarda cihaz zamanı ile sunucu zamanı ayrı saklanır.
     """
+    import uuid as _uuid
+
     act = actor or {}
     actor_name = str(act.get("name") or "Sistem").strip()
     actor_role = normalize_role(act.get("role")) if act.get("role") else ROLE_PATRON
     uid = user_id if user_id is not None else act.get("user_id")
     ip = (ip_address or act.get("ip_address") or "").strip() or None
+    dev_id = (device_id or act.get("device_id") or "").strip() or None
     now = get_turkey_now_str()
+    dev_ts = (device_timestamp or act.get("device_timestamp") or "").strip() or now
+    ev_uuid = (event_uuid or "").strip() or str(_uuid.uuid4())
 
-    params = (
+    params_ext = (
         uid,
         actor_name,
         actor_role,
@@ -319,24 +343,41 @@ def log_audit(
         (reason or "").strip() or None,
         ip,
         now,
+        ev_uuid,
+        dev_id,
+        dev_ts,
+        now,
     )
 
-    sql = """
+    sql_ext = """
+        INSERT INTO audit_logs (
+            user_id, actor_name, actor_role, action, entity_type, entity_id,
+            old_value, new_value, reason, ip_address, created_at,
+            event_uuid, device_id, device_timestamp, server_timestamp
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """
+    sql_legacy = """
         INSERT INTO audit_logs (
             user_id, actor_name, actor_role, action, entity_type, entity_id,
             old_value, new_value, reason, ip_address, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """
 
+    def _exec(c):
+        try:
+            cur = c.execute(sql_ext, params_ext)
+            return cur.lastrowid
+        except Exception:
+            cur = c.execute(sql_legacy, params_ext[:11])
+            return cur.lastrowid
+
     try:
         if conn is not None:
-            cur = conn.execute(sql, params)
-            return cur.lastrowid
+            return _exec(conn)
 
         target_db = db or Database()
         with target_db.get_connection() as c:
-            cur = c.execute(sql, params)
-            return cur.lastrowid
+            return _exec(c)
     except Exception as exc:
         logger.warning("Audit log yazma uyarısı (%s/%s): %s", action, entity_type, exc)
         return None

@@ -162,7 +162,7 @@ class CloudDatabase:
         self._farm_sale_lock = threading.Lock()
         self._recent_farm_sale_hashes: Dict[str, tuple[float, int, str]] = {}
 
-        self._init_firebase_optional()
+        self._init_firebase_optional() if os.environ.get("GALLUS_DISABLE_FIREBASE_AUTO_INIT") != "1" else None
         try:
             self._cleanup_duplicate_farm_egg_sales()
             self.sync_shop_egg_sales_to_farm()
@@ -551,7 +551,7 @@ class CloudDatabase:
         with self._firebase_lock:
             if self.firestore_db is not None:
                 return True
-            self._init_firebase_optional()
+            self._init_firebase_optional() if os.environ.get("GALLUS_DISABLE_FIREBASE_AUTO_INIT") != "1" else None
             return self.firestore_db is not None
 
     def ensure_initial_hydration(self, force: bool = False) -> bool:
@@ -1698,7 +1698,7 @@ class CloudDatabase:
         """Kullanıcının TÜM ürünlerini, kategorilerini, satışlarını ve kullanıcı kaydını
         synced_to_cloud değerine bakılmaksızın Firestore'a tam olarak eşitler."""
         if not self.firestore_db:
-            self._init_firebase_optional()
+            self._init_firebase_optional() if os.environ.get("GALLUS_DISABLE_FIREBASE_AUTO_INIT") != "1" else None
 
         if not self.firestore_db:
             err_msg = self.firebase_last_error or "Kimlik bilgisi bulunamadı."
@@ -6029,8 +6029,12 @@ class CloudDatabase:
         tx_date: Optional[str] = None,
         user_id: Optional[int] = None,
         actor: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
+        device_id: Optional[str] = None,
     ) -> tuple[bool, str, Optional[Dict[str, Any]]]:
         """Cari müşteriden borç ödemesi (Tahsilat - Nakit veya POS) alır; clear_remaining_debt=True ise kalan borcu iskonto ile sıfırlar."""
+        import uuid as _uuid
+
         amt_k = to_kurus(amount)
         if amt_k <= 0:
             return False, "Tahsilat tutarı 0'dan büyük olmalıdır!", None
@@ -6038,17 +6042,47 @@ class CloudDatabase:
         pm_raw = str(payment_method or "nakit").strip().lower()
         if pm_raw == "pos":
             pm_raw = "kart"
-        if pm_raw not in ("nakit", "kart"):
-            return False, "Tahsilat ödeme tipi 'nakit' veya 'POS (kart)' olmalıdır!", None
+        if pm_raw not in ("nakit", "kart", "havale"):
+            return False, "Tahsilat ödeme tipi 'nakit', 'POS (kart)' veya 'havale' olmalıdır!", None
 
         uid = self._resolve_user_id(user_id)
         now = normalize_datetime_str(tx_date) if tx_date else get_turkey_now_str()
+        orig_now = get_turkey_now_str()
         act = actor or {"name": "Patron", "role": "patron", "user_id": uid}
         created_by = str(act.get("name") or "Patron")
         created_by_role = normalize_role(act.get("role"))
         clean_note = str(note or "").strip()
+        idem_key = str(idempotency_key or "").strip() or None
+        tx_uuid = idem_key or str(_uuid.uuid4())
+        dev_id = (device_id or act.get("device_id") or "").strip() or None
 
         with self.db.get_connection() as conn:
+            if idem_key:
+                try:
+                    dup = conn.execute(
+                        "SELECT id, customer_id, amount_kurus, payment_method, tx_date FROM credit_transactions WHERE idempotency_key = ? LIMIT 1",
+                        (idem_key,),
+                    ).fetchone()
+                    if dup:
+                        bal_row = conn.execute(
+                            "SELECT COALESCE(SUM(signed_kurus), 0) AS bal FROM credit_transactions WHERE customer_id = ? AND COALESCE(status, 'active') != 'cancelled'",
+                            (int(dup["customer_id"]),),
+                        ).fetchone()
+                        cur_bal_k = int(bal_row["bal"] or 0)
+                        return True, "Bu tahsilat daha önce işlenmiş (mükerrer kayıt engellendi).", {
+                            "id": dup["id"],
+                            "customer_id": int(dup["customer_id"]),
+                            "amount": from_kurus(int(dup["amount_kurus"] or 0)),
+                            "amount_kurus": int(dup["amount_kurus"] or 0),
+                            "payment_method": dup["payment_method"],
+                            "tx_date": dup["tx_date"],
+                            "new_balance": from_kurus(cur_bal_k),
+                            "new_balance_kurus": cur_bal_k,
+                            "deduplicated": True,
+                        }
+                except Exception:
+                    pass
+
             c_row = conn.execute(
                 "SELECT * FROM credit_customers WHERE id = ? AND (user_id = ? OR user_id IS NULL)",
                 (int(customer_id), uid),
@@ -6062,22 +6096,41 @@ class CloudDatabase:
             ).fetchone()
             prev_bal_k = int(prev_bal_row["bal"] or 0)
 
-            pm_label = "Nakit" if pm_raw == "nakit" else "POS"
+            pm_label = "Nakit" if pm_raw == "nakit" else ("Havale/EFT" if pm_raw == "havale" else "POS")
             desc = f"Tahsilat ({pm_label})" + (f" — {clean_note}" if clean_note else "")
-            cur = conn.execute(
-                """
-                INSERT INTO credit_transactions (
-                    user_id, customer_id, sale_id, tx_type, payment_method,
-                    amount_kurus, signed_kurus, description, product_summary,
-                    tx_date, status, created_by, created_by_role, created_at
-                ) VALUES (?, ?, NULL, 'tahsilat', ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
-                """,
-                (
-                    uid, int(customer_id), pm_raw,
-                    amt_k, -amt_k, desc, f"Tahsilat ({pm_label})",
-                    now, created_by, created_by_role, now,
-                ),
-            )
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO credit_transactions (
+                        user_id, customer_id, sale_id, tx_type, payment_method,
+                        amount_kurus, signed_kurus, description, product_summary,
+                        tx_date, status, created_by, created_by_role, created_at,
+                        tx_uuid, entry_subtype, prev_balance_kurus, new_balance_kurus,
+                        device_id, original_created_at, idempotency_key
+                    ) VALUES (?, ?, NULL, 'tahsilat', ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 'collection', ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        uid, int(customer_id), pm_raw,
+                        amt_k, -amt_k, desc, f"Tahsilat ({pm_label})",
+                        now, created_by, created_by_role, orig_now,
+                        tx_uuid, prev_bal_k, prev_bal_k - amt_k, dev_id, orig_now, idem_key,
+                    ),
+                )
+            except Exception:
+                cur = conn.execute(
+                    """
+                    INSERT INTO credit_transactions (
+                        user_id, customer_id, sale_id, tx_type, payment_method,
+                        amount_kurus, signed_kurus, description, product_summary,
+                        tx_date, status, created_by, created_by_role, created_at
+                    ) VALUES (?, ?, NULL, 'tahsilat', ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+                    """,
+                    (
+                        uid, int(customer_id), pm_raw,
+                        amt_k, -amt_k, desc, f"Tahsilat ({pm_label})",
+                        now, created_by, created_by_role, orig_now,
+                    ),
+                )
             tx_id = cur.lastrowid
 
             discount_k = 0

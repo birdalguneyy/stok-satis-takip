@@ -1,0 +1,320 @@
+import os
+import unittest
+from unittest.mock import patch
+
+os.environ["GALLUS_DISABLE_FIREBASE_AUTO_INIT"] = "1"
+
+from app.config import DATA_DIR, STAFF_PIN, get_turkey_now_str
+from app.database.connection import Database
+from app.database.migrations import run_migrations
+from app.web.web_server import (
+    EXPECTED_GATE_TOKEN,
+    EXPECTED_STAFF_GATE_TOKEN,
+    app,
+    blocked_ips,
+    cloud_db,
+    failed_pin_attempts,
+)
+
+
+class TestGallusDesktopPlatform(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.test_db_path = DATA_DIR / "test_gallus_desktop_platform.db"
+        if cls.test_db_path.exists():
+            cls.test_db_path.unlink()
+        cls.db = Database.reset_instance(cls.test_db_path)
+        run_migrations()
+        cloud_db.db = cls.db
+        cloud_db.firestore_db = None
+        cls.client = app.test_client()
+        cls.patron_headers = {
+            "X-Gate-Token": EXPECTED_GATE_TOKEN,
+            "User-Agent": "Mozilla/5.0",
+            "X-Actor-Name": "Patron Birdal",
+            "X-Device-Id": "gm-win-test-1",
+        }
+        cls.staff_headers = {
+            "X-Gate-Token": EXPECTED_STAFF_GATE_TOKEN,
+            "User-Agent": "Mozilla/5.0",
+            "X-Actor-Name": "Kasiyer Elif",
+            "X-Device-Id": "gm-win-test-1",
+        }
+
+    @classmethod
+    def tearDownClass(cls):
+        Database.reset_instance()
+        if cls.test_db_path.exists():
+            try:
+                cls.test_db_path.unlink()
+            except Exception:
+                pass
+
+    def setUp(self):
+        failed_pin_attempts.clear()
+        blocked_ips.clear()
+        with self.db.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO users (id, company_name, full_name, phone, email, password_hash, role)
+                VALUES (1, 'Gallus Mama', 'Patron Birdal', '05550001122', 'patron@gallus.local', '', 'patron')
+                """
+            )
+            for tbl in (
+                "blind_stock_count_items",
+                "blind_stock_counts",
+                "bag_conversions",
+                "approval_requests",
+                "staff_sessions",
+                "staff_accounts",
+                "security_policies",
+                "notification_preferences",
+                "notification_events",
+                "desktop_heartbeats",
+                "hardware_events",
+                "ai_product_movement_events",
+                "credit_transactions",
+                "sale_items",
+                "sales",
+                "credit_customers",
+                "cash_movements",
+                "cash_days",
+            ):
+                conn.execute(f"DELETE FROM {tbl}")
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO products (
+                    id, user_id, category_id, name, barcode, purchase_price, sale_price,
+                    stock_quantity, critical_stock_level, unit, is_active, synced_to_cloud
+                ) VALUES
+                    (901, 1, 1, 'Pro Plan Kapalı Çuval 15kg', '8690901', 1500.0, 2100.0, 10.0, 2.0, 'adet', 1, 1),
+                    (902, 1, 1, 'Pro Plan Açık Mama (Kg)', '8690902', 100.0, 160.0, 8.5, 5.0, 'kg', 1, 1)
+                """
+            )
+        cloud_db.open_cash_day(opening_amount=500.0, user_id=1, actor={"name": "Patron Birdal", "role": "patron"})
+
+    def test_health_endpoint_lightweight_and_safe(self):
+        res = self.client.get("/health")
+        self.assertEqual(res.status_code, 200)
+        js = res.get_json()
+        self.assertTrue(js["ok"])
+        self.assertEqual(js["status"], "ok")
+        self.assertIn("version", js)
+        self.assertNotIn("private_key", str(js))
+
+    @patch("app.services.operations_security_service.send_push_to_all", return_value={"sent": 1, "failed": 0})
+    def test_veresiye_admin_ledger_security_and_rbac(self, _mock_push):
+        # 1. Create two customers
+        r1 = self.client.post("/api/credit/customers", headers=self.patron_headers, json={"name": "Ahmet Demir", "phone": "05321112233"})
+        c1 = r1.get_json()["customer"]["id"]
+        r2 = self.client.post("/api/credit/customers", headers=self.patron_headers, json={"name": "Ahmet D.", "phone": "05321112233"})
+        c2 = r2.get_json()["customer"]["id"]
+
+        # 2. Staff MUST be blocked from editing customer / adjusting debt / archiving / merging
+        for method, path, body in (
+            ("PUT", f"/api/credit/customers/{c1}", {"name": "Hacked"}),
+            ("POST", f"/api/credit/customers/{c1}/adjust", {"adjustment_type": "debt_writeoff", "amount": 50, "reason": "Silme denemesi"}),
+            ("POST", f"/api/credit/customers/{c1}/archive", {"archive": True}),
+            ("POST", "/api/credit/customers/merge", {"source_customer_id": c2, "target_customer_id": c1}),
+        ):
+            r_deny = self.client.open(path, method=method, headers=self.staff_headers, json=body)
+            self.assertEqual(r_deny.status_code, 403, f"Staff must be denied on {method} {path}")
+
+        # 3. Patron edits profile + sets overdue due_date & adds manual debt (300 TL) + discount (50 TL)
+        r_upd = self.client.put(f"/api/credit/customers/{c1}", headers=self.patron_headers, json={"due_date": "2026-01-01", "note": "Sadık müşteri"})
+        self.assertEqual(r_upd.status_code, 200)
+
+        r_add = self.client.post(f"/api/credit/customers/{c1}/adjust", headers=self.patron_headers, json={
+            "adjustment_type": "manual_debt", "amount": 300.0, "reason": "Devir borç girişi"
+        })
+        self.assertEqual(r_add.status_code, 200)
+        self.assertEqual(r_add.get_json()["adjustment"]["new_balance"], 300.0)
+
+        r_disc = self.client.post(f"/api/credit/customers/{c1}/adjust", headers=self.patron_headers, json={
+            "adjustment_type": "discount", "amount": 50.0, "reason": "Patron iskontosu"
+        })
+        self.assertEqual(r_disc.status_code, 200)
+        self.assertEqual(r_disc.get_json()["adjustment"]["new_balance"], 250.0)
+
+        # CRITICAL: Debt adjustment must NOT affect cash register or product stock!
+        cash_sm = cloud_db.get_cash_summary(user_id=1)
+        self.assertEqual(cash_sm["expected_cash"], 500.0)
+        self.assertEqual(cash_sm["credit_collections_cash"], 0.0)
+        with self.db.get_connection() as conn:
+            st = conn.execute("SELECT stock_quantity FROM products WHERE id = 901").fetchone()["stock_quantity"]
+        self.assertEqual(st, 10.0)
+
+        # 4. Duplicate collection prevention via idempotency_key
+        r_col1 = self.client.post("/api/credit/collections", headers=self.staff_headers, json={
+            "customer_id": c1, "amount": 100.0, "payment_method": "nakit", "idempotency_key": "col-idem-100"
+        })
+        self.assertEqual(r_col1.status_code, 200)
+        r_col2 = self.client.post("/api/credit/collections", headers=self.staff_headers, json={
+            "customer_id": c1, "amount": 100.0, "payment_method": "nakit", "idempotency_key": "col-idem-100"
+        })
+        self.assertEqual(r_col2.status_code, 200)
+        self.assertTrue(r_col2.get_json()["collection"].get("deduplicated"))
+        # Balance must be 250 - 100 = 150 (NOT 50!)
+        detail = cloud_db.get_credit_customer_detail(c1, user_id=1)
+        self.assertEqual(detail["customer"]["balance"], 150.0)
+        # Cash collection must be 100 TL (expected cash = 500 + 100 = 600)
+        self.assertEqual(cloud_db.get_cash_summary(user_id=1)["expected_cash"], 600.0)
+
+        # 5. Merge c2 (with 75 TL debt) into c1 -> c1 becomes 225 TL, c2 archived without deletion
+        self.client.post(f"/api/credit/customers/{c2}/adjust", headers=self.patron_headers, json={
+            "adjustment_type": "manual_debt", "amount": 75.0, "reason": "Eski hesap bakiyesi"
+        })
+        r_merge = self.client.post("/api/credit/customers/merge", headers=self.patron_headers, json={
+            "source_customer_id": c2, "target_customer_id": c1, "reason": "Çift kayıt birleştirme"
+        })
+        self.assertEqual(r_merge.status_code, 200)
+        self.assertEqual(r_merge.get_json()["merge"]["new_target_balance"], 225.0)
+
+        # 6. Admin summary + WhatsApp reminder + CSV export
+        r_sum = self.client.get("/api/credit/reports/summary?filter=overdue", headers=self.patron_headers)
+        self.assertEqual(r_sum.status_code, 200)
+        sjs = r_sum.get_json()
+        self.assertEqual(sjs["summary"]["overdue_count"], 1)
+        self.assertEqual(sjs["summary"]["today_collections"], 100.0)
+
+        r_wa = self.client.get(f"/api/credit/customers/{c1}/whatsapp-message", headers=self.patron_headers)
+        self.assertEqual(r_wa.status_code, 200)
+        wa = r_wa.get_json()["whatsapp"]
+        self.assertFalse(wa["auto_send"])
+        self.assertTrue(wa["wa_url"].startswith("https://wa.me/905321112233?text="))
+        self.assertIn("Gallus Mama", wa["message"])
+
+        r_csv = self.client.get("/api/credit/reports/export", headers=self.patron_headers)
+        self.assertEqual(r_csv.status_code, 200)
+        self.assertIn("Ahmet Demir", r_csv.get_data(as_text=True))
+
+    @patch("app.services.operations_security_service.send_push_to_all", return_value={"sent": 1, "failed": 0})
+    def test_blind_stock_count_and_bag_conversion(self, _mock_push):
+        # 1. Staff must NOT receive expected_stock in blind mode
+        r_staff = self.client.get("/api/stock-counts/products?mode=full", headers=self.staff_headers)
+        self.assertEqual(r_staff.status_code, 200)
+        prods = r_staff.get_json()["products"]
+        self.assertTrue(len(prods) >= 2)
+        for p in prods:
+            self.assertNotIn("expected_stock", p)
+            self.assertNotIn("stock_quantity", p)
+
+        # 2. Staff submits blind count: product 901 counted as 8 (expected 10 -> diff -2), product 902 NOT COUNTED (None)
+        r_sub = self.client.post("/api/stock-counts/submit", headers=self.staff_headers, json={
+            "mode": "full",
+            "items": [
+                {"product_id": 901, "counted_stock": 8},
+                {"product_id": 902, "counted_stock": None},
+            ],
+            "notes": "Akşam kör sayımı",
+        })
+        self.assertEqual(r_sub.status_code, 200)
+        sub_res = r_sub.get_json()["result"]
+        self.assertEqual(sub_res["counted_items"], 1)
+        self.assertEqual(sub_res["not_counted_items"], 1)
+        self.assertNotIn("discrepancy_count", sub_res)
+
+        # Real stock must NOT be overwritten automatically!
+        with self.db.get_connection() as conn:
+            self.assertEqual(conn.execute("SELECT stock_quantity FROM products WHERE id = 901").fetchone()["stock_quantity"], 10.0)
+            self.assertEqual(conn.execute("SELECT stock_quantity FROM products WHERE id = 902").fetchone()["stock_quantity"], 8.5)
+
+        # 3. Patron views full details: expected, counted, diff, TL value, not_counted preserved
+        cid = sub_res["id"]
+        self.assertEqual(self.client.get(f"/api/stock-counts/{cid}", headers=self.staff_headers).status_code, 403)
+        r_det = self.client.get(f"/api/stock-counts/{cid}", headers=self.patron_headers)
+        self.assertEqual(r_det.status_code, 200)
+        items = {it["product_id"]: it for it in r_det.get_json()["items"]}
+        self.assertEqual(items[901]["item_status"], "discrepancy")
+        self.assertEqual(items[901]["diff_qty"], -2.0)
+        self.assertEqual(items[901]["diff_value_tl"], -3000.0)
+        self.assertEqual(items[902]["item_status"], "not_counted")
+        self.assertIsNone(items[902]["counted_stock"])
+
+        # 4. Patron approves stock adjustment for 901 -> stock updates to 8.0
+        r_res = self.client.post(f"/api/stock-counts/{cid}/resolve", headers=self.patron_headers, json={
+            "item_id": items[901]["id"], "action": "approve_adjust", "note": "Patron sayımı teyit etti"
+        })
+        self.assertEqual(r_res.status_code, 200)
+        with self.db.get_connection() as conn:
+            self.assertEqual(conn.execute("SELECT stock_quantity FROM products WHERE id = 901").fetchone()["stock_quantity"], 8.0)
+
+        # 5. Closed bag -> open kg mama conversion (open 2 bags of 15kg -> 901: 8->6, 902: 8.5->38.5)
+        r_conv = self.client.post("/api/products/bag-conversion", headers=self.staff_headers, json={
+            "closed_product_id": 901, "open_product_id": 902, "bags_opened": 2, "kg_per_bag": 15, "note": "Açık kovaya aktarıldı"
+        })
+        self.assertEqual(r_conv.status_code, 200)
+        conv = r_conv.get_json()["conversion"]
+        self.assertEqual(conv["new_closed_stock"], 6.0)
+        self.assertEqual(conv["new_open_stock"], 38.5)
+
+    @patch("app.services.operations_security_service.send_push_to_all", return_value={"sent": 1, "failed": 0})
+    def test_staff_accounts_approvals_notifications_heartbeat_and_ai_schema(self, mock_push):
+        # 1. Create personal staff account & disable shared staff PIN
+        r_st = self.client.post("/api/staff/accounts", headers=self.patron_headers, json={
+            "full_name": "Zeynep Kasiyer", "username": "zeynep", "pin": "7788", "role": "calisan"
+        })
+        self.assertEqual(r_st.status_code, 200)
+        self.client.post("/api/staff/accounts", headers=self.patron_headers, json={"disallow_shared_staff_login": True})
+
+        # Shared STAFF_PIN must now be rejected (403)
+        r_shared = self.client.post("/api/gate/verify", headers={"User-Agent": "Mozilla/5.0"}, json={"pin": STAFF_PIN})
+        self.assertEqual(r_shared.status_code, 403)
+
+        # Personal PIN works!
+        r_pers = self.client.post("/api/gate/verify", headers={"User-Agent": "Mozilla/5.0"}, json={"pin": "7788"})
+        self.assertEqual(r_pers.status_code, 200)
+        self.assertEqual(r_pers.get_json()["actor_name"], "Zeynep Kasiyer")
+
+        # 2. Remote approval workflow
+        r_req = self.client.post("/api/approvals", headers=self.staff_headers, json={
+            "action_type": "sale_return", "entity_type": "sale", "entity_id": "42",
+            "title": "42 No'lu Satış İadesi", "reason": "Müşteri yanlış mama almış"
+        })
+        self.assertEqual(r_req.status_code, 200)
+        apr_id = r_req.get_json()["approval"]["id"]
+        # Staff cannot approve own request
+        self.assertEqual(
+            self.client.post(f"/api/approvals/{apr_id}/decide", headers=self.staff_headers, json={"decision": "approved"}).status_code,
+            403,
+        )
+        # Patron approves remotely
+        r_dec = self.client.post(f"/api/approvals/{apr_id}/decide", headers=self.patron_headers, json={"decision": "approved", "note": "Onaylandı"})
+        self.assertEqual(r_dec.status_code, 200)
+        self.assertEqual(r_dec.get_json()["approval"]["status"], "approved")
+
+        # 3. Notification preference toggle & UUID deduplication
+        self.client.post("/api/notifications/preferences", headers=self.patron_headers, json={"preferences": {"credit_sale": True}})
+        r_n1 = self.client.post("/api/notifications/dispatch", headers=self.patron_headers, json={
+            "event_uuid": "evt-unique-001", "event_type": "credit_sale", "title": "Veresiye", "body": "Test"
+        })
+        self.assertFalse(r_n1.get_json()["deduplicated"])
+        r_n2 = self.client.post("/api/notifications/dispatch", headers=self.patron_headers, json={
+            "event_uuid": "evt-unique-001", "event_type": "credit_sale", "title": "Veresiye", "body": "Test"
+        })
+        self.assertTrue(r_n2.get_json()["deduplicated"])
+
+        # 4. Desktop Heartbeat & Status
+        r_hb = self.client.post("/api/desktop/heartbeat", headers=self.patron_headers, json={
+            "device_id": "gm-shop-pc-1", "hostname": "GALLUS-KASA", "app_version": "1.0.0", "pending_queue_count": 0
+        })
+        self.assertEqual(r_hb.status_code, 200)
+        r_ds = self.client.get("/api/desktop/status", headers=self.patron_headers)
+        self.assertEqual(r_ds.get_json()["primary_device"]["connection_state"], "online")
+
+        # 5. AI Vision schema: ignore walking, accept low-confidence shelf pickup without changing stock
+        r_walk = self.client.post("/api/ai/product-movements", headers=self.patron_headers, json={"movement_type": "human_walking"})
+        self.assertTrue(r_walk.get_json()["event"]["ignored"])
+        r_pick = self.client.post("/api/ai/product-movements", headers=self.patron_headers, json={
+            "movement_type": "product_taken_from_shelf", "camera_id": "tapo-1", "shelf_zone_id": "raf-1", "confidence_score": 0.55
+        })
+        self.assertEqual(r_pick.get_json()["event"]["admin_review_status"], "needs_review_low_confidence")
+
+        # 6. Audit CSV export
+        r_acsv = self.client.get("/api/audit-logs/export", headers=self.patron_headers)
+        self.assertEqual(r_acsv.status_code, 200)
+        self.assertIn("APPROVAL_APPROVED", r_acsv.get_data(as_text=True))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -22,6 +22,7 @@ from flask import Flask, jsonify, request, send_from_directory
 
 import hashlib
 from app.config import (
+    APP_VERSION,
     DATA_DIR,
     GATE_PIN,
     HIGH_AMOUNT_WARNING_THRESHOLD,
@@ -241,6 +242,9 @@ def add_security_headers(response):
     response.headers["X-Frame-Options"] = "SAMEORIGIN"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'self'; object-src 'none'; base-uri 'self'")
+    if request.path.startswith("/api/"):
+        response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
     if (
         request.path == "/"
         or request.path.endswith(".html")
@@ -291,15 +295,18 @@ def robots_txt():
 @app.route("/ping", methods=["GET", "HEAD"])
 @app.route("/health", methods=["GET", "HEAD"])
 def health_ping():
-    """Render.com uyku önleyici (keep-alive) ve sunucu/bulut sağlık kontrolü."""
+    """Render.com uyku önleyici (keep-alive) ve hafif, güvenli sunucu/bulut sağlık kontrolü."""
     has_fb = bool(cloud_db.ensure_firebase())
     if has_fb and not cloud_db._hydration_completed:
         threading.Thread(target=cloud_db.ensure_initial_hydration, daemon=True).start()
     return jsonify({
         "ok": True,
+        "status": "ok",
         "online": True,
+        "version": APP_VERSION,
         "has_firebase": has_fb,
         "hydration_completed": bool(cloud_db._hydration_completed),
+        "server_time": get_turkey_now_str(),
         "timestamp": time.time(),
     })
 
@@ -317,6 +324,62 @@ def gate_verify():
     data = request.json or {}
     pin = str(data.get("pin", "")).strip()
     actor_name_in = str(data.get("actor_name", "")).strip()
+    device_id = (request.headers.get("X-Device-Id") or "").strip()[:80] or None
+    ops_service = getattr(_desktop_bp, "ops_service", None) if "_desktop_bp" in globals() else None
+
+    # 1. Bireysel personel hesapları kontrolü (varsa ortak hesap yerine kişi bazlı oturum açılır)
+    if ops_service is not None:
+        try:
+            staff_acct = ops_service.verify_staff_pin(pin)
+        except Exception:
+            staff_acct = None
+        if staff_acct:
+            record_successful_pin_attempt(client_ip)
+            s_role = staff_acct["role"]
+            token = EXPECTED_GATE_TOKEN if s_role == ROLE_PATRON else EXPECTED_STAFF_GATE_TOKEN
+            actor = build_actor(name=staff_acct["full_name"], role=s_role, ip_address=client_ip)
+            log_audit(
+                action="AUTH_PIN_LOGIN",
+                entity_type="security",
+                entity_id="staff_account",
+                new_value={"role": s_role, "actor_name": actor["name"], "staff_id": staff_acct["id"], "username": staff_acct["username"]},
+                actor=actor,
+                ip_address=client_ip,
+                device_id=device_id,
+                db=cloud_db.db,
+            )
+            try:
+                ops_service.record_staff_login(
+                    staff_name=actor["name"], role=s_role, staff_id=staff_acct["id"],
+                    device_id=device_id, ip_address=client_ip,
+                )
+                ops_service.dispatch_event_notification(
+                    event_type="staff_login",
+                    title=f"👤 Personel Giriş Yaptı: {actor['name']}",
+                    body=f"Hesap: {staff_acct['username']} ({s_role}) | Saat: {get_turkey_now_str('%H:%M')}",
+                    url="/?open=audit",
+                    tag="staff-login",
+                    device_id=device_id,
+                    async_send=True,
+                )
+            except Exception:
+                pass
+            perms = get_permissions_for_role(s_role)
+            if s_role == ROLE_CALISAN and not staff_acct.get("can_create_credit_customer", True):
+                perms = [p for p in perms if p != "credit:customer_create"]
+            resp = jsonify({
+                "ok": True,
+                "token": token,
+                "role": s_role,
+                "is_master": s_role == ROLE_PATRON,
+                "actor_name": actor["name"],
+                "staff_id": staff_acct["id"],
+                "permissions": perms,
+                "message": f"Hoş geldiniz, {actor['name']}!",
+            })
+            resp.set_cookie("stok_gate_token", token, max_age=86400 * 30, httponly=False, samesite="Lax")
+            return resp
+
     if pin in VALID_GATE_PINS:
         record_successful_pin_attempt(client_ip)
         token = EXPECTED_GATE_TOKEN
@@ -329,8 +392,14 @@ def gate_verify():
             new_value={"role": ROLE_PATRON, "actor_name": actor["name"], "is_master": is_master},
             actor=actor,
             ip_address=client_ip,
+            device_id=device_id,
             db=cloud_db.db,
         )
+        if ops_service is not None:
+            try:
+                ops_service.record_staff_login(staff_name=actor["name"], role=ROLE_PATRON, device_id=device_id, ip_address=client_ip)
+            except Exception:
+                pass
         resp = jsonify({
             "ok": True,
             "token": token,
@@ -350,6 +419,16 @@ def gate_verify():
         return resp
 
     if STAFF_PIN and pin == str(STAFF_PIN).strip():
+        if ops_service is not None:
+            try:
+                if ops_service.get_security_policy("disallow_shared_staff_login", "false").lower() == "true":
+                    return jsonify({
+                        "ok": False,
+                        "shared_login_disabled": True,
+                        "message": "🔒 Ortak çalışan PIN kodu yönetici tarafından kapatılmıştır. Lütfen kendi kişisel personel PIN kodunuzla giriş yapınız.",
+                    }), 403
+            except Exception:
+                pass
         record_successful_pin_attempt(client_ip)
         token = EXPECTED_STAFF_GATE_TOKEN
         actor = build_actor(name=actor_name_in or "Çalışan", role=ROLE_CALISAN, ip_address=client_ip)
@@ -360,8 +439,23 @@ def gate_verify():
             new_value={"role": ROLE_CALISAN, "actor_name": actor["name"], "is_master": False},
             actor=actor,
             ip_address=client_ip,
+            device_id=device_id,
             db=cloud_db.db,
         )
+        if ops_service is not None:
+            try:
+                ops_service.record_staff_login(staff_name=actor["name"], role=ROLE_CALISAN, device_id=device_id, ip_address=client_ip)
+                ops_service.dispatch_event_notification(
+                    event_type="staff_login",
+                    title=f"👤 Personel Giriş Yaptı: {actor['name']}",
+                    body=f"Rol: Çalışan | Saat: {get_turkey_now_str('%H:%M')}",
+                    url="/?open=audit",
+                    tag="staff-login",
+                    device_id=device_id,
+                    async_send=True,
+                )
+            except Exception:
+                pass
         resp = jsonify({
             "ok": True,
             "token": token,
@@ -2756,9 +2850,24 @@ def add_credit_collection_route():
         tx_date=tx_date,
         user_id=user_id,
         actor=actor,
+        idempotency_key=data.get("idempotency_key") or request.headers.get("X-Idempotency-Key"),
+        device_id=(request.headers.get("X-Device-Id") or "").strip()[:80] or None,
     )
     if ok:
         notify_data_change(user_id)
+        try:
+            if "_desktop_bp" in globals() and hasattr(_desktop_bp, "ops_service") and not (rec or {}).get("deduplicated"):
+                _desktop_bp.ops_service.dispatch_event_notification(
+                    event_type="credit_collection",
+                    title=f"💵 Veresiye Tahsilatı: {val_check['value']:,.2f} ₺",
+                    body=f"Müşteri: {(rec or {}).get('customer_name') or customer_id} | İşlem: {actor.get('name')} | Yöntem: {data.get('payment_method', 'nakit')}",
+                    url=f"/?open=credit&customer_id={customer_id}",
+                    tag=f"credit-col-{customer_id}",
+                    user_id=user_id,
+                    async_send=True,
+                )
+        except Exception:
+            pass
     return jsonify({
         "ok": ok,
         "message": msg,
@@ -3593,11 +3702,26 @@ def handle_camera_drive_config():
     return jsonify({"ok": True, "config": cfg})
 
 
+from app.web.desktop_api import create_desktop_blueprint
+
+_desktop_bp = create_desktop_blueprint(
+    cloud_db=cloud_db,
+    get_current_user_id=get_current_user_id,
+    get_current_actor=get_current_actor,
+    enforce_permission=enforce_permission,
+    notify_data_change=notify_data_change,
+    get_client_ip=get_client_ip,
+)
+app.register_blueprint(_desktop_bp)
+
+
 _bg_sync_started = False
 _bg_sync_lock = threading.Lock()
 
 def start_background_sync_if_needed():
     global _bg_sync_started
+    if os.environ.get("GALLUS_DISABLE_FIREBASE_AUTO_INIT") == "1":
+        return
     with _bg_sync_lock:
         if not _bg_sync_started:
             _bg_sync_started = True

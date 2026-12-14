@@ -3,6 +3,23 @@
 const EventEmitter = require('events');
 const crypto = require('crypto');
 
+function mergeHeadersCaseInsensitive(...sources) {
+  const map = new Map();
+  for (const src of sources) {
+    if (!src || typeof src !== 'object') continue;
+    for (const [k, v] of Object.entries(src)) {
+      if (v == null || v === '') continue;
+      const lower = String(k).toLowerCase();
+      map.set(lower, [k, String(v)]);
+    }
+  }
+  const out = {};
+  for (const [k, v] of map.values()) {
+    out[k] = v;
+  }
+  return out;
+}
+
 class OfflineSyncWorker extends EventEmitter {
   constructor(options = {}) {
     super();
@@ -69,16 +86,20 @@ class OfflineSyncWorker extends EventEmitter {
         summary.processed += 1;
         let savedHeaders = {};
         try { savedHeaders = JSON.parse(op.headers_json || '{}'); } catch (_) {}
-        const mergedHeaders = {
-          'Content-Type': 'application/json',
-          'User-Agent': 'GallusMamaDesktop/1.0.0',
-          'X-Device-Id': this.getDeviceId(),
-          'X-Device-Timestamp': op.device_timestamp || op.created_at,
-          'X-Offline-Sync': '1',
-          'X-Idempotency-Key': op.op_uuid,
-          ...defaultAuth,
-          ...savedHeaders
-        };
+        // Deduplicate case-insensitive header keys (prevents X-Gate-Token + x-gate-token comma-join HTTP 401!)
+        // Fresh defaultAuth wins over stale savedHeaders so re-login fixes expired sessions.
+        const mergedHeaders = mergeHeadersCaseInsensitive(
+          {
+            'Content-Type': 'application/json',
+            'User-Agent': 'GallusMamaDesktop/1.0.2',
+            'X-Device-Id': this.getDeviceId(),
+            'X-Device-Timestamp': op.device_timestamp || op.created_at,
+            'X-Offline-Sync': '1',
+            'X-Idempotency-Key': op.op_uuid
+          },
+          savedHeaders,
+          defaultAuth
+        );
 
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 15000);
@@ -118,6 +139,13 @@ class OfflineSyncWorker extends EventEmitter {
               metadata: { op_uuid: op.op_uuid, op_type: op.op_type, http_status: res.status }
             });
             continue;
+          }
+
+          // 401 auth error: pause without burning permanent failure; user login will refresh token & flush
+          if (res.status === 401) {
+            const errMsg = resJson.message || 'Oturum doğrulaması gerekiyor (HTTP 401)';
+            this.store.markQueueRetry(op.id, Number(op.retry_count || 0), errMsg, 30000);
+            break;
           }
 
           // Transient error -> exponential backoff retry (max 6 retries)

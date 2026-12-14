@@ -151,12 +151,19 @@ test('OfflineSyncWorker replays queued sales with UUID idempotency and surfaces 
   const store = new SqliteOfflineStore(path.join(dir, 'sync.db'), { deviceId: 'gm-sync-dev' });
   await store.init();
 
-  store.enqueueOfflineSale({ idempotency_key: 'ok-sale-1', total_amount: 100, items: [{ product_id: 1, quantity: 1 }] });
+  store.enqueueOfflineSale(
+    { idempotency_key: 'ok-sale-1', total_amount: 100, items: [{ product_id: 1, quantity: 1 }] },
+    { 'x-gate-token': 'stale-or-same-token', authorization: 'Bearer old-tok' }
+  );
   store.enqueueOfflineSale({ idempotency_key: 'conflict-sale-2', total_amount: 200, items: [{ product_id: 2, quantity: 99 }] });
 
   const seenKeys = [];
   const fakeFetch = async (url, init) => {
     if (url.endsWith('/api/sales')) {
+      // Ensure NO duplicate case-insensitive auth headers (prevents X-Gate-Token comma-join HTTP 401!)
+      const gateHeaderKeys = Object.keys(init.headers).filter((k) => k.toLowerCase() === 'x-gate-token');
+      assert.equal(gateHeaderKeys.length, 1, 'Must never emit duplicate X-Gate-Token / x-gate-token headers');
+      assert.equal(init.headers[gateHeaderKeys[0]], 'demo', 'Fresh defaultAuth token must win over saved lowercase header');
       const key = init.headers['X-Idempotency-Key'];
       seenKeys.push(key);
       if (key === 'ok-sale-1') {
@@ -218,15 +225,23 @@ test('LocalDesktopServer serves packaged frontend offline, queues sales, and blo
     assert.equal(prodJson.offline_cache, true);
     assert.equal(prodJson.products.length, 1);
 
-    // 3. Offline sale queued safely
+    // 3. Offline sale queued safely and immediately surfaced in recent_sales & /api/sales/recent
     const saleRes = await fetch(`${origin}/api/sales`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ idempotency_key: 'off-1', total_amount: 50, items: [{ product_id: 1, quantity: 1 }] })
+      body: JSON.stringify({ idempotency_key: 'off-1', total_amount: 50, items: [{ product_id: 1, product_name: 'Test Mama', quantity: 1 }] })
     });
     assert.equal(saleRes.status, 200);
     const saleJson = await saleRes.json();
     assert.equal(saleJson.offline_queued, true);
+    assert.equal(saleJson.queued_offline, true);
+    assert.ok(Array.isArray(saleJson.recent_sales) && saleJson.recent_sales.length >= 1, 'Offline sale must appear in recent_sales immediately');
+    assert.equal(saleJson.recent_sales[0].idempotency_key, 'off-1');
+
+    const recentRes = await fetch(`${origin}/api/sales/recent?limit=5`);
+    assert.equal(recentRes.status, 200);
+    const recentJson = await recentRes.json();
+    assert.ok(Array.isArray(recentJson.sales) && recentJson.sales[0].idempotency_key === 'off-1', 'Queued sale must appear at top of /api/sales/recent');
 
     // 4. Forbidden offline admin action strictly blocked (HTTP 503)
     const regRes = await fetch(`${origin}/api/auth/register`, {

@@ -697,6 +697,54 @@ class SqliteOfflineStore {
     return purged;
   }
 
+  getRecentQueuedSales(limit = 5) {
+    const safeLimit = Math.max(1, Math.min(Number(limit || 5), 25));
+    const rows = this._queryAll(
+      `SELECT id, op_uuid, payload_json, status, last_error, created_at
+       FROM offline_queue
+       WHERE op_type = 'sale' AND status IN ('pending', 'failed', 'conflict')
+       ORDER BY id DESC LIMIT ?`,
+      [safeLimit]
+    );
+    return rows.map((r) => {
+      let payload = {};
+      try { payload = JSON.parse(r.payload_json || '{}'); } catch (_) {}
+      const rawDt = String(payload.sold_at || r.created_at || '').replace('T', ' ');
+      let dd = '00';
+      let mm = '00';
+      if (/^\d{4}-\d{2}-\d{2}/.test(rawDt)) {
+        dd = rawDt.slice(8, 10);
+        mm = rawDt.slice(5, 7);
+      } else {
+        const d = new Date();
+        dd = String(d.getDate()).padStart(2, '0');
+        mm = String(d.getMonth() + 1).padStart(2, '0');
+      }
+      const seq = String(r.id || 1).padStart(2, '0');
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      return {
+        id: null,
+        offline_queue_id: r.id,
+        is_queued: true,
+        queue_status: r.status,
+        queue_error: r.last_error || null,
+        entry_type: 'sale',
+        idempotency_key: r.op_uuid,
+        receipt_no: `${dd}${mm}-OFF-${seq}`,
+        sold_at: rawDt,
+        channel: payload.channel || 'magaza',
+        payment_method: payload.payment_method || 'nakit',
+        customer_id: payload.customer_id || null,
+        customer_name: payload.customer_name || null,
+        total_amount: Number(payload.total_amount || 0),
+        item_count: items.reduce((acc, it) => acc + Number(it.quantity || 1), 0) || items.length || 1,
+        note: payload.note || 'Kuyrukta Bekleyen Satış',
+        items,
+        synced_to_cloud: 0
+      };
+    });
+  }
+
   getPendingQueueItems(limit = 50) {
     const nowIso = new Date().toISOString();
     return this._queryAll(

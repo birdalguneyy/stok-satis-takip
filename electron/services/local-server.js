@@ -214,6 +214,21 @@ class LocalDesktopServer {
     return null;
   }
 
+  _mergeQueuedSalesIntoRecent(baseSales = [], limit = 5) {
+    const safeLimit = Math.max(1, Math.min(Number(limit || 5), 50));
+    const serverSales = Array.isArray(baseSales) ? baseSales : [];
+    const queuedSales = this.store && typeof this.store.getRecentQueuedSales === 'function'
+      ? this.store.getRecentQueuedSales(safeLimit)
+      : [];
+    const seenKeys = new Set(
+      serverSales
+        .map((s) => s && s.idempotency_key ? String(s.idempotency_key) : '')
+        .filter(Boolean)
+    );
+    const freshQueued = queuedSales.filter((q) => !q.idempotency_key || !seenKeys.has(String(q.idempotency_key)));
+    return [...freshQueued, ...serverSales].slice(0, safeLimit);
+  }
+
   _handleOfflineReadFallback(pathname, searchParams, res) {
     const lastSync = this.store.getMeta('last_sync_at') || null;
     const hdrs = {
@@ -261,6 +276,19 @@ class LocalDesktopServer {
 
     const cacheKey = `GET:${pathname}${searchParams.toString() ? '?' + searchParams.toString() : ''}`;
     const cached = this.store.getCachedResponse(cacheKey) || this.store.getCachedResponse(`GET:${pathname}`);
+    if (pathname === '/api/sales/recent') {
+      const limit = Number(searchParams.get('limit') || 5);
+      const baseSales = (cached && cached.data && Array.isArray(cached.data.sales)) ? cached.data.sales : [];
+      const merged = this._mergeQueuedSalesIntoRecent(baseSales, limit);
+      this._sendJson(res, 200, {
+        ...(cached && cached.data ? cached.data : { ok: true, has_firebase: false }),
+        ok: true,
+        offline_cache: true,
+        last_sync_at: (cached && cached.updatedAt) || lastSync,
+        sales: merged
+      }, hdrs);
+      return true;
+    }
     if (cached && cached.data) {
       this._sendJson(res, 200, { ...cached.data, offline_cache: true, last_sync_at: cached.updatedAt }, hdrs);
       return true;
@@ -330,14 +358,19 @@ class LocalDesktopServer {
       const mm = String(nowD.getMonth() + 1).padStart(2, '0');
       const offSeq = String(qRes.queueId || 1).padStart(2, '0');
       const offReceiptNo = `${dd}${mm}-OFF-${offSeq}`;
+      const cachedRecent = this.store.getCachedResponse('GET:/api/sales/recent?limit=5') || this.store.getCachedResponse('GET:/api/sales/recent');
+      const baseRecent = (cachedRecent && cachedRecent.data && Array.isArray(cachedRecent.data.sales)) ? cachedRecent.data.sales : [];
+      const mergedRecent = this._mergeQueuedSalesIntoRecent(baseRecent, 5);
       this._sendJson(res, 200, {
         ok: true,
         offline_queued: true,
+        queued_offline: true,
         deduplicated: qRes.deduplicated,
         idempotency_key: qRes.opUuid,
         queue_id: qRes.queueId,
         sale_id: `OFFLINE-${qRes.queueId || qRes.opUuid.slice(0, 8)}`,
         receipt_no: offReceiptNo,
+        recent_sales: mergedRecent,
         message: qRes.deduplicated
           ? 'ℹ️ Bu çevrimdışı satış zaten yerel kuyrukta kayıtlı (mükerrer kayıt engellendi).'
           : '📦 İnternet yok — satış yerel SQLite kuyruğuna güvenle kaydedildi, bağlantı gelince otomatik senkronize edilecek.'
@@ -439,9 +472,17 @@ class LocalDesktopServer {
       if (req.headers[h]) fwdHeaders[h] = req.headers[h];
     }
 
-    // Use shorter timeout if wakeUpService already knows we are offline so UI never stalls
-    const wakeState = this.wakeUpService ? this.wakeUpService.getStatus().status : 'connected';
-    const timeoutMs = wakeState === 'offline' ? 4000 : 18000;
+    // Use generous timeouts for Render cold-start / Firestore sync latency; only short-circuit when confirmed offline
+    const wakeInfo = this.wakeUpService ? this.wakeUpService.getStatus() : { status: 'connected', internetOnline: true };
+    const isCriticalWrite = method === 'POST' && (
+      pathname === '/api/sales' ||
+      pathname === '/api/sales/online' ||
+      pathname === '/api/credit/collections' ||
+      pathname.startsWith('/api/cash-day/')
+    );
+    const timeoutMs = isCriticalWrite
+      ? 32000
+      : ((wakeInfo.status === 'offline' && wakeInfo.internetOnline === false) ? 8000 : 25000);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -464,14 +505,29 @@ class LocalDesktopServer {
       }
 
       const ct = upstream.headers.get('content-type') || 'application/octet-stream';
-      const respBuf = Buffer.from(await upstream.arrayBuffer());
+      let respBuf = Buffer.from(await upstream.arrayBuffer());
 
-      // Intercept JSON responses for caching + login wake-up/offline session refresh
+      // Intercept JSON responses for caching + login wake-up/offline session refresh + queued sales injection
       if (ct.includes('application/json')) {
         try {
           const parsed = JSON.parse(respBuf.toString('utf8'));
           if (upstream.ok && method === 'GET') {
             this._updateLocalCacheFromResponse(pathname, parsedUrl.searchParams, parsed);
+            if (pathname === '/api/sales/recent' && Array.isArray(parsed.sales)) {
+              const limit = Number(parsedUrl.searchParams.get('limit') || 5);
+              const merged = this._mergeQueuedSalesIntoRecent(parsed.sales, limit);
+              if (merged.length !== parsed.sales.length || merged.some((x) => x && x.is_queued)) {
+                parsed.sales = merged;
+                respBuf = Buffer.from(JSON.stringify(parsed), 'utf8');
+              }
+            }
+          }
+          if (upstream.ok && method === 'POST' && pathname === '/api/sales' && parsed.ok && Array.isArray(parsed.recent_sales)) {
+            this._updateLocalCacheFromResponse('/api/sales/recent', new URLSearchParams('limit=5'), {
+              ok: true,
+              has_firebase: Boolean(parsed.has_firebase),
+              sales: parsed.recent_sales
+            });
           }
           if (upstream.ok && method === 'POST' && pathname === '/api/gate/verify' && parsed.ok) {
             const reqJson = JSON.parse(bodyBuf.toString('utf8') || '{}');

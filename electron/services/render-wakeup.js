@@ -85,7 +85,7 @@ class RenderWakeUpService extends EventEmitter {
     this.emit('status-changed', this.getStatus());
   }
 
-  async _pingHealthOnce(timeoutMs = 12000) {
+  async _pingHealthOnce(timeoutMs = 20000) {
     const baseUrl = String(this.getRenderUrl() || '').replace(/\/+$/, '');
     const url = `${baseUrl}/health`;
     const controller = new AbortController();
@@ -135,7 +135,7 @@ class RenderWakeUpService extends EventEmitter {
 
     const maxRetries = Number.isInteger(options.maxRetries) ? options.maxRetries : 3;
     const backoffSchedule = options.backoffMs || [2500, 5000, 10000];
-    const timeoutMs = options.timeoutMs || 12000;
+    const timeoutMs = options.timeoutMs || 20000;
 
     this._activeWakePromise = (async () => {
       this._setStatus(this.state.status === STATUS.CONNECTED ? STATUS.CONNECTED : STATUS.WAKING, {

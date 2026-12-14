@@ -1,0 +1,355 @@
+/* Gallus Mama Desktop & Web/PWA Shared Modules Styling
+ * Strictly inherits Light / Dark / Warm theme variables from index.html
+ * Follows modern-web-guidance (dialog, responsive-table, security)
+ */
+
+/* Mandatory modal scroll containment (modern-web-guidance: dialog) */
+dialog.gm-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.gm-dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(15, 23, 42, 0.78);
+  backdrop-filter: blur(8px);
+}
+
+dialog.gm-dialog {
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--card);
+  color: var(--text);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  padding: 0;
+  width: min(94vw, 940px);
+  max-height: 90dvh;
+  margin: auto;
+  overflow: hidden;
+}
+
+dialog.gm-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.gm-dialog-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--card-subtle);
+  flex-shrink: 0;
+}
+
+.gm-dialog-title {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 800;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.gm-close-btn {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  border-radius: 10px;
+  width: 34px;
+  height: 34px;
+  font-size: 1.25rem;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.gm-close-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.gm-dialog-body {
+  padding: 16px 18px;
+  overflow-y: auto;
+  flex: 1;
+  min-height: 0;
+}
+
+/* Mobile-safe tabs inside dialogs */
+.gm-tabs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 10px;
+}
+
+.gm-tab-btn {
+  padding: 7px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--card-subtle);
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.gm-tab-btn.active {
+  background: var(--pill-active-bg, var(--accent));
+  color: #fff;
+  border-color: transparent;
+}
+
+/* KPI Grid */
+.gm-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.gm-kpi-card {
+  background: var(--card-subtle);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+}
+
+.gm-kpi-label {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  font-weight: 600;
+  margin-bottom: 3px;
+}
+
+.gm-kpi-val {
+  font-size: 1rem;
+  font-weight: 800;
+  color: var(--text);
+}
+
+/* Status Grid */
+.gm-status-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.gm-status-card {
+  background: var(--card-subtle);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.gm-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 999px;
+  width: fit-content;
+}
+
+.gm-pill-ok { background: var(--success-soft); color: var(--success); border: 1px solid rgba(16, 185, 129, 0.3); }
+.gm-pill-warn { background: rgba(245, 158, 11, 0.14); color: var(--warning); border: 1px solid rgba(245, 158, 11, 0.35); }
+.gm-pill-err { background: var(--danger-soft); color: var(--danger); border: 1px solid rgba(239, 68, 68, 0.3); }
+.gm-pill-muted { background: var(--badge-bg); color: var(--text-muted); border: 1px solid var(--border); }
+
+/* Responsive Table Wrapper (modern-web-guidance: responsive-table) */
+.gm-table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(440px, 55dvh);
+  container-type: inline-size;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--card);
+}
+
+.gm-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.8rem;
+}
+
+.gm-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  background: var(--card-subtle);
+}
+
+.gm-table th,
+.gm-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.gm-table th {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+@container (width < 560px) {
+  .gm-table.gm-stackable,
+  .gm-table.gm-stackable thead,
+  .gm-table.gm-stackable tbody,
+  .gm-table.gm-stackable tr,
+  .gm-table.gm-stackable th,
+  .gm-table.gm-stackable td {
+    display: block;
+  }
+
+  .gm-table.gm-stackable thead {
+    display: none;
+  }
+
+  .gm-table.gm-stackable tr {
+    margin-block-end: 10px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 6px 8px;
+    background: var(--card-subtle);
+  }
+
+  .gm-table.gm-stackable td {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    border-bottom: 1px dashed var(--border);
+    padding: 5px 4px;
+    text-align: right;
+  }
+
+  .gm-table.gm-stackable td:last-child {
+    border-bottom: none;
+  }
+
+  .gm-table.gm-stackable td::before {
+    content: attr(data-label);
+    font-weight: 700;
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    text-align: left;
+    flex-shrink: 0;
+  }
+}
+
+/* Forms inside dialogs */
+.gm-form-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.gm-input,
+.gm-select,
+.gm-textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--input-border);
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 0.84rem;
+}
+
+.gm-textarea {
+  min-height: 76px;
+  resize: vertical;
+}
+
+.gm-section-box {
+  background: var(--card-subtle);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px;
+  margin-bottom: 12px;
+}
+
+.gm-offline-banner {
+  display: none;
+  background: linear-gradient(90deg, rgba(245, 158, 11, 0.18), rgba(239, 68, 68, 0.14));
+  border-bottom: 1px solid rgba(245, 158, 11, 0.45);
+  color: var(--text);
+  padding: 8px 16px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-align: center;
+}
+
+.gm-offline-banner.visible {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.gm-btn-sm {
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  font-size: 0.76rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.gm-btn-sm:hover {
+  border-color: var(--accent);
+}
+
+.gm-btn-primary {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+
+.gm-btn-success {
+  background: var(--success);
+  color: #fff;
+  border-color: var(--success);
+}
+
+.gm-btn-danger {
+  background: var(--danger);
+  color: #fff;
+  border-color: var(--danger);
+}
+
+@media (max-width: 600px) {
+  dialog.gm-dialog {
+    width: 98vw;
+    max-height: 94dvh;
+    border-radius: 14px;
+  }
+  .gm-dialog-header,
+  .gm-dialog-body {
+    padding: 12px;
+  }
+}

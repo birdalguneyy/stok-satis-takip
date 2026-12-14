@@ -430,6 +430,8 @@ async function bootstrap() {
     deviceId: settingsStore.get('deviceId')
   });
   await sqliteStore.init();
+  // Prevent replaying stale (>24h) or old test notifications on Electron restart
+  sqliteStore.purgeStaleNotificationsOnStartup(24);
 
   hardwareManager = new HardwareManager({
     settingsStore,

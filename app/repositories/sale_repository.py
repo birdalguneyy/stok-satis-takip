@@ -156,6 +156,7 @@ class SaleRepository:
                 total_amount=total_amount,
                 channel=ch,
                 customer_name=cust_name,
+                event_id=f"local_sale:{sale_id}",
             )
         except Exception:
             pass

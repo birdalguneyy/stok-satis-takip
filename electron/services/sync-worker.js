@@ -151,8 +151,9 @@ class OfflineSyncWorker extends EventEmitter {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              'User-Agent': 'GallusMamaDesktop/1.0.0',
+              'User-Agent': 'GallusMamaDesktop/1.0.1',
               'X-Device-Id': this.getDeviceId(),
+              'X-Idempotency-Key': n.event_uuid,
               ...defaultAuth
             },
             body: JSON.stringify({
@@ -169,8 +170,11 @@ class OfflineSyncWorker extends EventEmitter {
           });
           clearTimeout(timer);
           if (res.ok) {
+            const nj = await res.json().catch(() => ({}));
             this.store.markNotificationSent(n.id);
-            summary.notificationsSent += 1;
+            if (!nj.deduplicated && !nj.coalesced && !nj.blocked_test_event && !nj.ignored) {
+              summary.notificationsSent += 1;
+            }
           } else {
             this.store.markNotificationFailed(n.id, Number(n.retry_count || 0) + 1, `HTTP ${res.status}`);
           }

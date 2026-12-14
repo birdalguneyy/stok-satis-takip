@@ -48,6 +48,19 @@ rules_version = '2';
 //   - Backend-written terminal liveness telemetry
 //   - Server-only; zero client read or write access.
 //
+// Collection: sent_notification_events
+// Document ID: event_id hash
+// Fields:
+//   - Sent Web Push event_id hashes and dispatch timestamps for cross-worker
+//     and cross-restart idempotent deduplication
+//   - Server-only; zero client read or write access.
+//
+// Collection: notification_coalesce
+// Document ID: coalesce bucket key
+// Fields:
+//   - Coalescing window timestamps for repeated hardware/camera error alerts
+//   - Server-only; zero client read or write access.
+//
 // 2. IMMUTABLE / APPEND-ONLY COLLECTIONS (NO CLIENT UPDATE OR DELETE)
 //
 // Collection: audit_logs
@@ -680,6 +693,14 @@ service cloud.firestore {
     }
 
     match /desktop_heartbeats/{heartbeatId} {
+      allow read, write: if false;
+    }
+
+    match /sent_notification_events/{eventHashId} {
+      allow read, write: if false;
+    }
+
+    match /notification_coalesce/{coalesceKey} {
       allow read, write: if false;
     }
 

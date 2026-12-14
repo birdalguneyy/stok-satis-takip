@@ -97,7 +97,7 @@ class RenderWakeUpService extends EventEmitter {
         headers: {
           'Accept': 'application/json',
           'Cache-Control': 'no-cache',
-          'User-Agent': 'GallusMamaDesktop/1.0.0'
+          'User-Agent': 'GallusMamaDesktop/1.0.1'
         },
         signal: controller.signal
       });
@@ -207,7 +207,7 @@ class RenderWakeUpService extends EventEmitter {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'User-Agent': 'GallusMamaDesktop/1.0.0',
+          'User-Agent': 'GallusMamaDesktop/1.0.1',
           ...authHeaders
         },
         body: JSON.stringify({

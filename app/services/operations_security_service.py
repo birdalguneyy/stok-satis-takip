@@ -15,7 +15,12 @@ import uuid
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from app.config import TURKEY_TZ, get_turkey_now, get_turkey_now_str
+from app.config import (
+    TURKEY_TZ,
+    get_turkey_now,
+    get_turkey_now_str,
+    is_real_push_allowed,
+)
 from app.services.push_service import send_push_to_all
 from app.services.security_service import (
     ROLE_CALISAN,
@@ -151,13 +156,40 @@ class OperationsSecurityService:
         device_timestamp: Optional[str] = None,
         user_id: Optional[int] = None,
         async_send: bool = False,
+        coalesce_key: Optional[str] = None,
+        coalesce_window_sec: Optional[int] = None,
+        is_test_event: bool = False,
     ) -> Dict[str, Any]:
-        """Benzersiz event_uuid ile tekil bildirim kaydı açar, tercihi kontrol eder ve Web Push iletir."""
+        """Benzersiz event_uuid ile tekil bildirim kaydı açar, ortam/test izolasyonunu,
+        tercihi ve tekrarlayan olay birleştirmesini kontrol eder, Web Push iletir."""
         uid = self.cloud_db._resolve_user_id(user_id)
         ev_uuid = str(event_uuid or "").strip() or str(uuid.uuid4())
         ev_type = str(event_type or "system").strip().lower()
         now = get_turkey_now_str()
         clean_tag = str(tag or f"gm-{ev_type}").strip()[:60]
+        meta = dict(metadata or {})
+
+        # Heartbeat ve health istekleri ASLA bildirim üretmez
+        if ev_type in ("heartbeat", "health", "ping", "desktop_heartbeat"):
+            return {"ok": True, "ignored": True, "reason": "heartbeat_health_excluded", "event_uuid": ev_uuid}
+
+        # Test işaretli olaylar gerçek bildirim kuyruğuna / cihazlara gönderilmez
+        test_flagged = bool(is_test_event or meta.get("is_test") or meta.get("simulation"))
+        if test_flagged:
+            return {"ok": True, "blocked_test_event": True, "event_uuid": ev_uuid, "push": {"sent": 0, "mocked": True}}
+
+        # Tekrarlanan hatalı/gürültülü olaylar için otomatik birleştirme penceresi (saniye)
+        default_coalesce_windows = {
+            "hardware_disconnected": 300,
+            "camera_disconnected": 300,
+            "sync_error": 300,
+            "internet_reconnected": 180,
+            "unauthorized_attempt": 120,
+            "staff_login": 60,
+            "staff_logout": 60,
+        }
+        eff_window = int(coalesce_window_sec) if coalesce_window_sec is not None else default_coalesce_windows.get(ev_type, 0)
+        eff_coalesce = coalesce_key or (f"{ev_type}:{device_id or 'global'}:{clean_tag}" if eff_window > 0 else None)
 
         with self.cloud_db.db.get_connection() as conn:
             existing = conn.execute(
@@ -167,7 +199,6 @@ class OperationsSecurityService:
             if existing:
                 return {"ok": True, "deduplicated": True, "event_uuid": ev_uuid, "push_sent": bool(existing["push_sent"])}
 
-            # Yönetici tercih kontrolü
             pref_row = conn.execute(
                 "SELECT enabled FROM notification_preferences WHERE user_id = ? AND event_type = ?",
                 (uid, ev_type),
@@ -184,7 +215,7 @@ class OperationsSecurityService:
                 """,
                 (
                     ev_uuid, uid, ev_type, str(title)[:180], str(body)[:900], str(url or "/")[:240],
-                    clean_tag, device_id, json.dumps(metadata or {}, ensure_ascii=False),
+                    clean_tag, device_id, json.dumps(meta, ensure_ascii=False),
                     device_timestamp or now, now,
                 ),
             )
@@ -192,7 +223,17 @@ class OperationsSecurityService:
         push_res: Dict[str, Any] = {"sent": 0, "skipped_by_preference": not should_push}
 
         def _do_push():
-            res = send_push_to_all(title=str(title), body=str(body), url=str(url or "/"), tag=clean_tag, user_id=uid)
+            res = send_push_to_all(
+                title=str(title),
+                body=str(body),
+                url=str(url or "/"),
+                tag=clean_tag,
+                user_id=uid,
+                event_id=ev_uuid,
+                coalesce_key=eff_coalesce,
+                coalesce_window_sec=eff_window,
+                is_test_event=test_flagged,
+            )
             try:
                 with self.cloud_db.db.get_connection() as c2:
                     c2.execute(
@@ -204,7 +245,8 @@ class OperationsSecurityService:
             return res
 
         if should_push:
-            if async_send:
+            # Test / development ortamında arka plan thread'i başlatma (patch kaçışını ve gerçek gönderimi engeller)
+            if async_send and is_real_push_allowed():
                 threading.Thread(target=_do_push, daemon=True).start()
                 push_res = {"queued_async": True}
             else:
@@ -212,7 +254,8 @@ class OperationsSecurityService:
 
         return {
             "ok": True,
-            "deduplicated": False,
+            "deduplicated": bool(push_res.get("deduplicated", False)),
+            "coalesced": bool(push_res.get("coalesced", False)),
             "event_uuid": ev_uuid,
             "event_type": ev_type,
             "preference_enabled": should_push,
@@ -1156,8 +1199,11 @@ class OperationsSecurityService:
                 title=f"🔌 Donanım Olayı: {hw_type} ({ev_type})",
                 body=f"Cihaz: {data.get('device_id') or 'POS'} | Sensör doğrulamalı: {'Evet' if data.get('sensor_verified') else 'Hayır'}",
                 url="/?open=hardware-events",
-                tag=f"hw-{hw_type}",
+                tag=f"hw-{hw_type}-{ev_type}",
                 event_uuid=f"hw-push-{ev_uuid}",
+                coalesce_key=f"hw:{hw_type}:{ev_type}:{data.get('device_id') or 'pos'}",
+                coalesce_window_sec=300,
+                is_test_event=bool(data.get("is_test")),
                 user_id=uid,
                 async_send=True,
             )
@@ -1210,6 +1256,7 @@ class OperationsSecurityService:
                 url="/?open=hardware-events",
                 tag=f"ai-move-{ev_uuid[:8]}",
                 event_uuid=f"ai-push-{ev_uuid}",
+                is_test_event=bool(data.get("is_test")),
                 user_id=uid,
                 async_send=True,
             )

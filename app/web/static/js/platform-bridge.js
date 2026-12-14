@@ -57,7 +57,7 @@
     pendingQueueCount: 0,
     failedQueueCount: 0,
     lastCheckedAt: null,
-    appVersion: '1.0.0'
+    appVersion: '1.0.1'
   };
 
   let webWakePromise = null;
@@ -266,7 +266,7 @@
     // Update header brand version badge
     const verEl = document.getElementById('gm-app-version-pill');
     if (verEl) {
-      verEl.textContent = isElectronDesktop ? 'Desktop v1.0.0' : (isStandalonePWA ? 'PWA v1.0.0' : 'Web v1.0.0');
+      verEl.textContent = isElectronDesktop ? `Desktop v${wakeState.appVersion}` : (isStandalonePWA ? `PWA v${wakeState.appVersion}` : `Web v${wakeState.appVersion}`);
     }
 
     if (isElectronDesktop) {

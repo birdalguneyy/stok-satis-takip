@@ -279,3 +279,37 @@ test('HardwareManager reports honest unconfigured statuses, enforces LAN-only ca
 
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('SqliteOfflineStore blocks test/heartbeat notifications, coalesces repeated hardware alerts, and purges stale alerts on restart', async () => {
+  const dir = makeTempDir('gm-notif-');
+  const dbPath = path.join(dir, 'notif.db');
+  const store = new SqliteOfflineStore(dbPath, { deviceId: 'gm-notif-1' });
+  await store.init();
+
+  // 1. Heartbeat / health / test events MUST NOT enter queue
+  assert.equal(store.enqueueNotification({ eventType: 'heartbeat', title: 'HB', body: 'ok' }).ignored, true);
+  assert.equal(store.enqueueNotification({ eventType: 'credit_sale', title: 'Test Sale', body: 'x', isTest: true }).ignored, true);
+  assert.equal(store.getPendingNotifications(20).length, 0);
+
+  // 2. Repeated camera disconnect events coalesce within 5-minute window
+  const cam1 = store.enqueueNotification({ eventType: 'camera_disconnected', title: 'Kamera koptu', body: '1', tag: 'tapo-1' });
+  const cam2 = store.enqueueNotification({ eventType: 'camera_disconnected', title: 'Kamera koptu', body: '2', tag: 'tapo-1' });
+  assert.equal(cam1.coalesced, false);
+  assert.equal(cam2.coalesced, true);
+  assert.equal(store.getPendingNotifications(20).length, 1);
+
+  // 3. Insert an old (>24h) stale notification and verify startup purge removes it without losing fresh real events
+  const oldIso = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+  store.db.run(
+    `INSERT INTO notification_queue (event_uuid, event_type, title, body, url, tag, metadata_json, status, created_at)
+     VALUES ('old-stale-1', 'credit_sale', 'Eski Satış', 'eski', '/', 'old', '{}', 'pending', ?)`,
+    [oldIso]
+  );
+  store._persist();
+  const purged = store.purgeStaleNotificationsOnStartup(24);
+  assert.equal(purged, 1);
+  assert.equal(store.getPendingNotifications(20).length, 1);
+
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});

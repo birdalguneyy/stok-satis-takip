@@ -315,6 +315,59 @@ class TestGallusDesktopPlatform(unittest.TestCase):
         self.assertEqual(r_acsv.status_code, 200)
         self.assertIn("APPROVAL_APPROVED", r_acsv.get_data(as_text=True))
 
+    def test_push_test_isolation_dedup_coalescing_and_distinct_sales(self):
+        from app.services import push_service
+
+        push_service.clear_mock_push_log()
+
+        # 1. In test env, real push MUST be blocked and captured in mock log without sending to real devices
+        res_block = push_service.send_push_to_all(
+            "Test Satış", "Gerçek cihaza gitmemeli", event_id="test-sale-iso-1"
+        )
+        self.assertTrue(res_block.get("mocked"))
+        self.assertEqual(res_block.get("sent"), 0)
+
+        # 2. Same event_id MUST be deduplicated (retry / restart safety)
+        res_dup = push_service.send_push_to_all(
+            "Test Satış", "Gerçek cihaza gitmemeli", event_id="test-sale-iso-1"
+        )
+        self.assertTrue(res_dup.get("deduplicated"))
+
+        # 3. Two distinct sales MUST NOT accidentally block each other
+        r_s1 = push_service.send_push_to_all("Satış #1", "100 TL", event_id="sale:1:101")
+        r_s2 = push_service.send_push_to_all("Satış #2", "100 TL", event_id="sale:1:102")
+        self.assertTrue(r_s1.get("mocked"))
+        self.assertTrue(r_s2.get("mocked"))
+        self.assertFalse(r_s1.get("deduplicated", False))
+        self.assertFalse(r_s2.get("deduplicated", False))
+
+        # 4. Repeated camera disconnect alerts MUST coalesce within window
+        r_c1 = push_service.send_push_to_all(
+            "Kamera Koptu", "Tapo C200", event_id="cam-1", coalesce_key="cam:tapo-1", coalesce_window_sec=300
+        )
+        r_c2 = push_service.send_push_to_all(
+            "Kamera Koptu", "Tapo C200", event_id="cam-2", coalesce_key="cam:tapo-1", coalesce_window_sec=300
+        )
+        self.assertFalse(r_c1.get("coalesced", False))
+        self.assertTrue(r_c2.get("coalesced", False))
+
+        # 5. Health and Heartbeat requests MUST generate ZERO notifications
+        before_cnt = len(push_service.get_mock_push_log())
+        self.assertEqual(self.client.get("/health").status_code, 200)
+        self.assertEqual(self.client.post("/api/desktop/heartbeat", headers=self.patron_headers, json={"device_id": "hb-1"}).status_code, 200)
+        self.assertEqual(len(push_service.get_mock_push_log()), before_cnt)
+
+        # 6. Test-flagged events on /api/notifications/dispatch are blocked from production queue
+        r_tst = self.client.post("/api/notifications/dispatch", headers=self.patron_headers, json={
+            "event_uuid": "test-flag-evt-1", "event_type": "credit_sale", "title": "Test", "body": "Test", "is_test": True
+        })
+        self.assertTrue(r_tst.get_json().get("blocked_test_event"))
+
+        # 7. Health endpoint includes version 1.0.1 and git_commit field
+        h_js = self.client.get("/health").get_json()
+        self.assertEqual(h_js["version"], "1.0.1")
+        self.assertIn("git_commit", h_js)
+
 
 if __name__ == "__main__":
     unittest.main()

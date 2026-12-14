@@ -18,7 +18,68 @@ def get_turkey_now_str(fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
 
 
 APP_NAME = "Gallus Mama — Stok & Satış Takip"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
+
+
+def get_app_env() -> str:
+    """Çalışma ortamını kesin olarak ayırır: 'test' | 'development' | 'production'."""
+    explicit = os.getenv("APP_ENV", "").strip().lower()
+    if (
+        explicit in ("test", "testing")
+        or os.getenv("TESTING", "").strip() == "1"
+        or os.getenv("GALLUS_DISABLE_REAL_PUSH", "").strip() == "1"
+        or os.getenv("GALLUS_DISABLE_FIREBASE_AUTO_INIT", "").strip() == "1"
+        or "PYTEST_CURRENT_TEST" in os.environ
+    ):
+        return "test"
+
+    argv_joined = " ".join(str(a).lower() for a in (sys.argv or []))
+    if "unittest" in argv_joined or "pytest" in argv_joined or "\\tests\\" in argv_joined or "/tests/" in argv_joined:
+        return "test"
+
+    if explicit in ("development", "dev"):
+        return "development"
+
+    if explicit in ("production", "prod") or os.getenv("RENDER") or os.getenv("RENDER_EXTERNAL_URL"):
+        return "production"
+
+    return "production"
+
+
+def is_test_environment() -> bool:
+    return get_app_env() == "test"
+
+
+def is_real_push_allowed() -> bool:
+    """Otomatik testlerde ve (izin verilmedikçe) development ortamında gerçek cihaz bildirimlerini engeller."""
+    env = get_app_env()
+    if env == "test":
+        return False
+    if env == "development":
+        return os.getenv("GALLUS_ALLOW_DEV_PUSH", "").strip() == "1"
+    return True
+
+
+def get_git_commit() -> str:
+    """Render veya yerel .git üzerinden aktif commit hash değerini hızlıca okur (sıfır dış çağrı)."""
+    for env_key in ("RENDER_GIT_COMMIT", "GIT_COMMIT", "COMMIT_SHA"):
+        val = os.getenv(env_key, "").strip()
+        if val:
+            return val
+    try:
+        git_dir = Path(__file__).resolve().parent.parent / ".git"
+        head_file = git_dir / "HEAD"
+        if head_file.exists():
+            head = head_file.read_text(encoding="utf-8").strip()
+            if head.startswith("ref: "):
+                ref_path = git_dir / head[5:].strip()
+                if ref_path.exists():
+                    return ref_path.read_text(encoding="utf-8").strip()
+            elif len(head) >= 7:
+                return head
+    except Exception:
+        pass
+    return ""
 
 if getattr(sys, "frozen", False):
     # PyInstaller executable mode: save persistent database in %APPDATA%\StokSatisTakip

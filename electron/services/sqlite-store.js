@@ -629,20 +629,72 @@ class SqliteOfflineStore {
     }
   }
 
-  enqueueNotification({ eventUuid, eventType, title, body, url = '/', tag = 'desktop-event', metadata = {} }) {
+  enqueueNotification({ eventUuid, eventType, title, body, url = '/', tag = 'desktop-event', metadata = {}, isTest = false, coalesceWindowSec = null }) {
+    const evType = String(eventType || 'system').trim().toLowerCase();
+    // Heartbeat, health, and test events MUST NEVER enter production notification queue
+    if (['heartbeat', 'health', 'ping', 'desktop_heartbeat'].includes(evType)) {
+      return { ignored: true, reason: 'heartbeat_health_excluded' };
+    }
+    if (isTest || (metadata && (metadata.is_test || metadata.simulation))) {
+      return { ignored: true, reason: 'test_event_excluded' };
+    }
+
     const uuid = String(eventUuid || '').trim() || crypto.randomUUID();
     const existing = this._queryOne('SELECT id, status FROM notification_queue WHERE event_uuid = ?', [uuid]);
     if (existing) return { deduplicated: true, eventUuid: uuid, id: existing.id };
+
+    // Coalesce noisy repeating events (camera/drawer disconnects, sync errors, reconnect bursts)
+    const defaultWindows = {
+      hardware_disconnected: 300,
+      camera_disconnected: 300,
+      sync_error: 300,
+      internet_reconnected: 180
+    };
+    const winSec = coalesceWindowSec != null ? Number(coalesceWindowSec) : (defaultWindows[evType] || 0);
+    const cleanTag = String(tag || 'desktop-event').slice(0, 60);
+    if (winSec > 0) {
+      const cutoffIso = new Date(Date.now() - winSec * 1000).toISOString();
+      const recentSame = this._queryOne(
+        `SELECT id, event_uuid FROM notification_queue
+         WHERE event_type = ? AND tag = ? AND created_at >= ? AND status IN ('pending', 'sent')
+         ORDER BY id DESC LIMIT 1`,
+        [evType, cleanTag, cutoffIso]
+      );
+      if (recentSame) {
+        return { coalesced: true, eventUuid: recentSame.event_uuid, id: recentSame.id };
+      }
+    }
 
     const now = new Date().toISOString();
     this.db.run(
       `INSERT INTO notification_queue
        (event_uuid, event_type, title, body, url, tag, metadata_json, status, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
-      [uuid, String(eventType || 'system'), String(title), String(body), String(url || '/'), String(tag || 'desktop-event'), JSON.stringify(metadata || {}), now]
+      [uuid, evType, String(title), String(body), String(url || '/'), cleanTag, JSON.stringify(metadata || {}), now]
     );
     this._persist();
-    return { deduplicated: false, eventUuid: uuid };
+    return { deduplicated: false, coalesced: false, eventUuid: uuid };
+  }
+
+  purgeStaleNotificationsOnStartup(maxAgeHours = 24) {
+    const cutoffIso = new Date(Date.now() - Math.max(1, Number(maxAgeHours || 24)) * 3600 * 1000).toISOString();
+    const before = this._queryOne("SELECT COUNT(*) AS cnt FROM notification_queue WHERE status = 'pending'");
+    this.db.run(
+      `UPDATE notification_queue
+       SET status = 'expired_on_startup', last_error = 'Eski veya test bildirimi başlangıçta temizlendi'
+       WHERE status = 'pending'
+         AND (
+           created_at < ?
+           OR LOWER(COALESCE(event_type, '')) LIKE '%test%'
+           OR LOWER(COALESCE(tag, '')) LIKE '%test%'
+           OR LOWER(COALESCE(metadata_json, '')) LIKE '%"is_test":true%'
+         )`,
+      [cutoffIso]
+    );
+    const after = this._queryOne("SELECT COUNT(*) AS cnt FROM notification_queue WHERE status = 'pending'");
+    const purged = Math.max(0, Number((before && before.cnt) || 0) - Number((after && after.cnt) || 0));
+    if (purged > 0) this._persist();
+    return purged;
   }
 
   getPendingQueueItems(limit = 50) {

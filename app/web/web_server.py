@@ -27,7 +27,10 @@ from app.config import (
     GATE_PIN,
     HIGH_AMOUNT_WARNING_THRESHOLD,
     STAFF_PIN,
+    get_app_env,
+    get_git_commit,
     get_turkey_now_str,
+    is_real_push_allowed,
 )
 from app.database.cloud_db import CloudDatabase
 from app.services.ai_package_service import AIPackageService
@@ -295,7 +298,8 @@ def robots_txt():
 @app.route("/ping", methods=["GET", "HEAD"])
 @app.route("/health", methods=["GET", "HEAD"])
 def health_ping():
-    """Render.com uyku önleyici (keep-alive) ve hafif, güvenli sunucu/bulut sağlık kontrolü."""
+    """Render.com uyku önleyici (keep-alive) ve hafif, güvenli sunucu/bulut sağlık kontrolü.
+    Health ve ping istekleri kesinlikle bildirim oluşturmaz."""
     has_fb = bool(cloud_db.ensure_firebase())
     if has_fb and not cloud_db._hydration_completed:
         threading.Thread(target=cloud_db.ensure_initial_hydration, daemon=True).start()
@@ -304,6 +308,9 @@ def health_ping():
         "status": "ok",
         "online": True,
         "version": APP_VERSION,
+        "env": get_app_env(),
+        "git_commit": get_git_commit(),
+        "git_branch": os.getenv("RENDER_GIT_BRANCH", "").strip() or None,
         "has_firebase": has_fb,
         "hydration_completed": bool(cloud_db._hydration_completed),
         "server_time": get_turkey_now_str(),
@@ -1421,6 +1428,7 @@ def record_sale():
                 channel=channel,
                 customer_name=customer_name,
                 user_id=user_id,
+                event_id=f"sale:{user_id}:{idempotency_key or created_sale_id}",
             )
             try:
                 latest_sale = recent_sales[0] if recent_sales else {}
@@ -1554,12 +1562,14 @@ def record_online_sale():
         if ok:
             notify_data_change(user_id)
             recent_sales = cloud_db.get_recent_sales(user_id=user_id, limit=5)
+            online_sale_id = recent_sales[0]["id"] if recent_sales else None
             send_sale_notification_async(
                 items=cart_items,
                 total_amount=None,
                 channel="internet",
                 customer_name=platform,
                 user_id=user_id,
+                event_id=f"online_sale:{user_id}:{online_sale_id}",
             )
             try:
                 latest_sale = recent_sales[0] if recent_sales else {}
@@ -2067,17 +2077,20 @@ def open_cash_day_route():
         if isinstance(day_rec, dict) and day_rec.get("morning_mismatch"):
             mm = day_rec["morning_mismatch"]
             try:
-                threading.Thread(
-                    target=send_push_to_all,
-                    kwargs={
-                        "title": "🚨 Sabah Kasa Devir Uyuşmazlığı!",
-                        "body": f"Önceki akşam kasada {mm['expected_morning_cash']:.2f} ₺ bırakıldı, sabah {mm['entered_amount']:.2f} ₺ girildi (Fark: {mm['diff']:+.2f} ₺).",
-                        "url": "/",
-                        "tag": f"morning-mismatch-{b_date}",
-                        "user_id": user_id,
-                    },
-                    daemon=True,
-                ).start()
+                _mm_kwargs = {
+                    "title": "🚨 Sabah Kasa Devir Uyuşmazlığı!",
+                    "body": f"Önceki akşam kasada {mm['expected_morning_cash']:.2f} ₺ bırakıldı, sabah {mm['entered_amount']:.2f} ₺ girildi (Fark: {mm['diff']:+.2f} ₺).",
+                    "url": "/",
+                    "tag": f"morning-mismatch-{b_date}",
+                    "user_id": user_id,
+                    "event_id": f"morning_mismatch:{user_id}:{b_date}:{mm['entered_amount']}",
+                    "coalesce_key": f"morning_mismatch:{user_id}:{b_date}",
+                    "coalesce_window_sec": 300,
+                }
+                if is_real_push_allowed():
+                    threading.Thread(target=send_push_to_all, kwargs=_mm_kwargs, daemon=True).start()
+                else:
+                    send_push_to_all(**_mm_kwargs)
             except Exception:
                 pass
     return jsonify({"ok": ok, "message": msg, "day": day_rec}), (200 if ok else 400)
@@ -2503,17 +2516,20 @@ def check_blind_cash_day_route():
                 diff_parts.append(f"{c_diff:+.2f} ₺ ({'Nakit eksik' if c_diff < 0 else 'Sistem eksik / Kasada fazla'})")
             if abs(p_diff) >= 0.01:
                 diff_parts.append(f"POS {p_diff:+.2f} ₺ ({'POS eksik' if p_diff < 0 else 'Sistem eksik / POS fazla'})")
-            threading.Thread(
-                target=send_push_to_all,
-                kwargs={
-                    "title": "🚨 Gün Sonu Sayımda Fark Uyarısı!" if not insist else "🚨 Çalışan Farklı Sayımı Onayladı!",
-                    "body": f"{actor['name']}: Sistem ile girilen tutar arasında {', '.join(diff_parts)} fark var (Girilen Nakit: {c_cash:.2f} ₺, POS: {e_pos:.2f} ₺).",
-                    "url": "/",
-                    "tag": f"day-check-diff-{b_date}",
-                    "user_id": user_id,
-                },
-                daemon=True,
-            ).start()
+            _chk_kwargs = {
+                "title": "🚨 Gün Sonu Sayımda Fark Uyarısı!" if not insist else "🚨 Çalışan Farklı Sayımı Onayladı!",
+                "body": f"{actor['name']}: Sistem ile girilen tutar arasında {', '.join(diff_parts)} fark var (Girilen Nakit: {c_cash:.2f} ₺, POS: {e_pos:.2f} ₺).",
+                "url": "/",
+                "tag": f"day-check-diff-{b_date}",
+                "user_id": user_id,
+                "event_id": f"day_check_diff:{user_id}:{b_date}:{'insist' if insist else 'check'}:{c_cash}:{e_pos}",
+                "coalesce_key": f"day_check_diff:{user_id}:{b_date}",
+                "coalesce_window_sec": 60,
+            }
+            if is_real_push_allowed():
+                threading.Thread(target=send_push_to_all, kwargs=_chk_kwargs, daemon=True).start()
+            else:
+                send_push_to_all(**_chk_kwargs)
         except Exception:
             pass
     else:
@@ -2712,17 +2728,18 @@ def close_cash_day_route():
             )
             push_body = "\n".join(lines)
             patron_notification = {"title": push_title, "body": push_body}
-            threading.Thread(
-                target=send_push_to_all,
-                kwargs={
-                    "title": push_title,
-                    "body": push_body,
-                    "url": f"/?open=day-close-slip&date={b_date}",
-                    "tag": f"day-close-{b_date}",
-                    "user_id": user_id,
-                },
-                daemon=True,
-            ).start()
+            _dc_kwargs = {
+                "title": push_title,
+                "body": push_body,
+                "url": f"/?open=day-close-slip&date={b_date}",
+                "tag": f"day-close-{b_date}",
+                "user_id": user_id,
+                "event_id": f"day_close:{user_id}:{b_date}:{day_d.get('closed_at') or ''}",
+            }
+            if is_real_push_allowed():
+                threading.Thread(target=send_push_to_all, kwargs=_dc_kwargs, daemon=True).start()
+            else:
+                send_push_to_all(**_dc_kwargs)
         except Exception:
             pass
     return jsonify({
@@ -2863,6 +2880,7 @@ def add_credit_collection_route():
                     body=f"Müşteri: {(rec or {}).get('customer_name') or customer_id} | İşlem: {actor.get('name')} | Yöntem: {data.get('payment_method', 'nakit')}",
                     url=f"/?open=credit&customer_id={customer_id}",
                     tag=f"credit-col-{customer_id}",
+                    event_uuid=f"credit_collection:{user_id}:{(rec or {}).get('id') or data.get('idempotency_key') or ''}",
                     user_id=user_id,
                     async_send=True,
                 )
@@ -3637,14 +3655,20 @@ def api_push_unsubscribe():
 @app.route("/api/push/test", methods=["POST"])
 def api_push_test():
     user_id = get_current_user_id()
+    data = request.get_json(silent=True) or {}
+    title = str(data.get("title") or "🔔 Bildirim Testi Başarılı!").strip()[:160]
+    body = str(data.get("body") or "Artık POS'tan her satış yapıldığında telefonunuza anında bildirim gelecek.").strip()[:500]
+    tag = str(data.get("tag") or "pos-test").strip()[:60]
+    event_id = str(data.get("event_id") or "").strip() or None
     result = send_push_to_all(
-        title="🔔 Bildirim Testi Başarılı!",
-        body="Artık POS'tan her satış yapıldığında telefonunuza anında bildirim gelecek.",
-        url="/",
-        tag="pos-test",
+        title=title,
+        body=body,
+        url=str(data.get("url") or "/"),
+        tag=tag,
         user_id=user_id,
+        event_id=event_id,
     )
-    return jsonify({"ok": result["sent"] > 0, **result})
+    return jsonify({"ok": result.get("sent", 0) > 0, **result})
 
 
 @app.route("/api/reports/hourly-operations", methods=["GET"])

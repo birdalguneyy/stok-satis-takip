@@ -5242,7 +5242,7 @@
           <div class="pos-recent-item ${isQueued ? 'queued-sale' : ''}">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:5px; flex-wrap:wrap;">
               <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
-                <span style="font-weight:800; font-size:0.78rem; color:var(--text);">${isQueued ? '⏳ Bekleyen' : '#' + sale.id}</span>
+                <span style="font-weight:800; font-size:0.78rem; color:var(--text);">${isQueued ? '⏳ Bekleyen' : '#' + (sale.receipt_no || sale.id)}</span>
                 ${pmBadge}
               </div>
               <div style="font-weight:900; font-size:0.95rem; color:var(--accent);">${Number(sale.total_amount || 0).toFixed(2)} ₺</div>
@@ -5402,7 +5402,7 @@
         return;
       }
       document.getElementById('pers-sale-id').value = sale.id;
-      document.getElementById('pers-sale-id-lbl').innerText = '#' + sale.id;
+      document.getElementById('pers-sale-id-lbl').innerText = '#' + (sale.receipt_no || sale.id);
       document.getElementById('pers-total-amount').value = Number(sale.total_amount || 0).toFixed(2);
       const pm = String(sale.payment_method || 'nakit').toLowerCase();
       const pmSel = document.getElementById('pers-payment-method');
@@ -5432,9 +5432,11 @@
       }
       const pmLbl = payment_method === 'kart' ? 'POS' : (payment_method === 'veresiye' ? `Veresiye (${customer_name})` : 'Nakit');
       closeEditRecentSaleModal();
+      const editSaleObj = (_recentPOSSalesCache || []).find(s => Number(s.id) === Number(saleId) && s.entry_type !== 'collection');
+      const dispSaleNo = (editSaleObj && editSaleObj.receipt_no) ? editSaleObj.receipt_no : saleId;
       const ok = await askUniversalConfirm(
         '✏️ Satış Düzenleme Onayı',
-        `Fiş <b>#${saleId}</b> kaydını <b>${Number(total_amount).toFixed(2)} ₺</b> ve <b>${pmLbl}</b> olarak güncellemeyi onaylıyor musunuz?`,
+        `Fiş <b>#${dispSaleNo}</b> kaydını <b>${Number(total_amount).toFixed(2)} ₺</b> ve <b>${pmLbl}</b> olarak güncellemeyi onaylıyor musunuz?`,
         '💾 Güncelle'
       );
       if (!ok) return;
@@ -5458,7 +5460,9 @@
     }
 
     async function cancelRecentPOSItem(kind, itemId, amount) {
-      const label = kind === 'collection' ? `Veresiye tahsilat (#${itemId})` : `Satış fişi (#${itemId})`;
+      const targetItem = kind === 'sale' ? (_recentPOSSalesCache || []).find(s => Number(s.id) === Number(itemId) && s.entry_type !== 'collection') : null;
+      const dispNo = (targetItem && targetItem.receipt_no) ? targetItem.receipt_no : itemId;
+      const label = kind === 'collection' ? `Veresiye tahsilat (#${itemId})` : `Satış fişi (#${dispNo})`;
       const ok = await askUniversalConfirm(
         '🗑️ İptal Onayı',
         `<b>${label} — ${Number(amount || 0).toFixed(2)} ₺</b> işlemini iptal etmek istediğinize emin misiniz?<br><span style="font-size:0.78rem; color:var(--text-muted);">Bu işlem stok/cari bakiyeyi geri alır ve Patron denetim ekranına kaydedilir.</span>`,
@@ -5660,6 +5664,7 @@
           const resolvedCustName = effectiveCustomerName || (latestSale && latestSale.customer_name) || null;
           printReceiptSmart({
             id: latestSale ? latestSale.id : null,
+            receipt_no: (latestSale && latestSale.receipt_no) || json.receipt_no || null,
             sold_at: (latestSale && latestSale.sold_at) || soldAtNow,
             channel: 'magaza',
             payment_method: paymentMethod,
@@ -5913,6 +5918,7 @@
           const latestNetSale = (Array.isArray(json.recent_sales) && json.recent_sales[0]) ? json.recent_sales[0] : null;
           printReceiptSmart({
             id: latestNetSale ? latestNetSale.id : null,
+            receipt_no: (latestNetSale && latestNetSale.receipt_no) || json.receipt_no || null,
             sold_at: (latestNetSale && latestNetSale.sold_at) || soldAtNow,
             channel: 'internet',
             customer_name: customerName || platform || null,
@@ -6821,7 +6827,9 @@
       const inputEl = document.getElementById('edit-sale-datetime-input');
 
       if (infoEl) {
-        infoEl.innerHTML = `Satış <b>#${saleId}</b> | Tutar: <b style="color:#10B981;">${Number(totalAmount).toFixed(2)} ₺</b> ${custName ? `| Müşteri: <b>${custName}</b>` : ''}`;
+        const saleObj = (_allSalesData || []).find(s => String(s.id) === String(saleId));
+        const dispSaleNo = (saleObj && saleObj.receipt_no) ? saleObj.receipt_no : saleId;
+        infoEl.innerHTML = `Satış <b>#${dispSaleNo}</b> | Tutar: <b style="color:#10B981;">${Number(totalAmount).toFixed(2)} ₺</b> ${custName ? `| Müşteri: <b>${custName}</b>` : ''}`;
       }
 
       let dtLocalVal = '';
@@ -7231,8 +7239,9 @@
         const cName = (s.customer_name || '').toLowerCase();
         const note = (s.note || '').toLowerCase();
         const soldAt = (s.sold_at || '').toLowerCase();
+        const recNo = String(s.receipt_no || s.id || '').toLowerCase();
         const matchItem = (s.items || []).some(i => (i.product_name || '').toLowerCase().includes(_salesFilterQuery));
-        return cName.includes(_salesFilterQuery) || note.includes(_salesFilterQuery) || soldAt.includes(_salesFilterQuery) || matchItem;
+        return recNo.includes(_salesFilterQuery) || cName.includes(_salesFilterQuery) || note.includes(_salesFilterQuery) || soldAt.includes(_salesFilterQuery) || matchItem;
       });
     }
 
@@ -7322,7 +7331,7 @@
 
           <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px; padding-top:6px; border-top:1px solid var(--border); flex-wrap:wrap; gap:6px;">
             <div style="font-size:0.72rem; color:var(--text-muted); display:flex; align-items:center; gap:6px;">
-              <span style="background:var(--card-subtle); padding:2px 6px; border-radius:4px; border:1px solid var(--border); font-weight:700; color:var(--text);">#${s.id}</span>
+              <span style="background:var(--card-subtle); padding:2px 6px; border-radius:4px; border:1px solid var(--border); font-weight:700; color:var(--text);">#${s.receipt_no || s.id}</span>
               ${s.created_by ? `<span>• 👤 ${s.created_by}</span>` : ''}
               ${s.note ? `<span>• <i>${s.note}</i></span>` : ''}
             </div>
@@ -8189,6 +8198,7 @@
           const latestOnlineSale = (Array.isArray(json.recent_sales) && json.recent_sales[0]) ? json.recent_sales[0] : null;
           printReceiptSmart({
             id: latestOnlineSale ? latestOnlineSale.id : null,
+            receipt_no: (latestOnlineSale && latestOnlineSale.receipt_no) || json.receipt_no || null,
             sold_at: (latestOnlineSale && latestOnlineSale.sold_at) || soldAtNow,
             channel: 'internet',
             customer_name: platform || null,
@@ -10658,7 +10668,7 @@
           return `
             <div style="display:flex; justify-content:space-between; align-items:center; padding:6px 0; border-bottom:1px dashed var(--border); ${st}">
               <div>
-                <b>#${s.id}</b> · ${timePart} · ${s.item_count || 0} ürün ${s.customer_name ? `(${s.customer_name})` : ''}
+                <b>#${s.receipt_no || s.id}</b> · ${timePart} · ${s.item_count || 0} ürün ${s.customer_name ? `(${s.customer_name})` : ''}
                 ${isCanc ? '<span style="color:#ef4444; font-weight:700; margin-left:6px; text-decoration:none; display:inline-block;">[İPTAL]</span>' : ''}
               </div>
               <div style="font-weight:800; color:${isCanc ? 'var(--text-muted)' : '#10B981'};">${Number(s.total_amount || 0).toFixed(2)} ₺</div>
@@ -10816,7 +10826,7 @@
               <div style="padding:8px 0; border-bottom:1px dashed var(--border); font-size:0.8rem;">
                 <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
                   <div>
-                    <span style="background:rgba(239,68,68,0.14); color:#ef4444; padding:1px 6px; border-radius:6px; font-size:0.7rem; font-weight:700;">${r.entity_label} #${r.record_id}</span>
+                    <span style="background:rgba(239,68,68,0.14); color:#ef4444; padding:1px 6px; border-radius:6px; font-size:0.7rem; font-weight:700;">${r.entity_label} #${r.receipt_no || r.record_id}</span>
                     <b style="margin-left:6px;">${r.title}</b>
                   </div>
                   <span style="font-weight:800; color:var(--text-muted); text-decoration:line-through;">${Number(r.amount || 0).toFixed(2)} ₺</span>
@@ -13263,7 +13273,7 @@
         channelText = 'MAĞAZA SATIŞI (KARMA ÖDEME)';
       }
 
-      const saleId = saleData.sale_id || saleData.id;
+      const saleId = saleData.receipt_no || saleData.sale_id || saleData.id;
       const dateStr = _fmtReceiptDate(saleData.sold_at);
       const customerName = String(saleData.customer_name || '').trim();
       const rawNote = String(saleData.note || '').trim();
@@ -13467,7 +13477,7 @@
             .then(res => res.json())
             .then(data => {
               if (data && data.ok) {
-                showToast(data.message || `Fiş #${saleData.id} yazdırıldı.`, 'success');
+                showToast(data.message || `Fiş #${saleData.receipt_no || saleData.id} yazdırıldı.`, 'success');
               } else {
                 printReceiptViaBrowser80mm(saleData);
               }
@@ -13729,8 +13739,12 @@
         } catch (err) {}
       }
 
+      const nowTest = new Date();
+      const ddTest = String(nowTest.getDate()).padStart(2, '0');
+      const mmTest = String(nowTest.getMonth() + 1).padStart(2, '0');
       printReceiptViaBrowser80mm({
         id: 'TEST',
+        receipt_no: `${ddTest}${mmTest}01`,
         sold_at: getLocalSoldAtString(),
         channel: 'magaza',
         customer_name: asVeresiye ? 'Örnek Veresiye Müşterisi' : 'Test Müşterisi',

@@ -363,10 +363,93 @@ class TestGallusDesktopPlatform(unittest.TestCase):
         })
         self.assertTrue(r_tst.get_json().get("blocked_test_event"))
 
-        # 7. Health endpoint includes version 1.0.1 and git_commit field
+        # 7. Health endpoint includes version 1.0.2 and git_commit field
         h_js = self.client.get("/health").get_json()
-        self.assertEqual(h_js["version"], "1.0.1")
+        self.assertEqual(h_js["version"], "1.0.2")
         self.assertIn("git_commit", h_js)
+
+    def test_daily_ddmmss_receipt_numbers_and_test_firebase_guard(self):
+        from app.services.printer_service import render_receipt_image
+        from app.services.receipt_service import backfill_missing_receipt_numbers
+
+        # 1. Firebase MUST NOT auto-connect in test environment even without explicit disable env var
+        orig_disable = os.environ.pop("GALLUS_DISABLE_FIREBASE_AUTO_INIT", None)
+        try:
+            cloud_db.firestore_db = None
+            self.assertFalse(cloud_db.ensure_firebase())
+        finally:
+            if orig_disable is not None:
+                os.environ["GALLUS_DISABLE_FIREBASE_AUTO_INIT"] = orig_disable
+
+        # 2. Daily sequential receipt numbers on 2026-12-14 -> 141201, 141202, 141203
+        item_payload = [{"product_id": 901, "product_name": "Kedi Maması 15kg", "barcode": "8690901", "unit_price": 1500.0, "quantity": 1, "subtotal": 1500.0, "unit": "adet"}]
+        r1 = self.client.post("/api/sales", headers=self.patron_headers, json={
+            "items": item_payload, "payment_method": "nakit", "sold_at": "2026-12-14 10:00:00", "idempotency_key": "rno-1"
+        })
+        self.assertEqual(r1.status_code, 200)
+        j1 = r1.get_json()
+        self.assertEqual(j1["receipt_no"], "141201")
+
+        r2 = self.client.post("/api/sales", headers=self.patron_headers, json={
+            "items": item_payload, "payment_method": "kart", "sold_at": "2026-12-14 10:15:00", "idempotency_key": "rno-2"
+        })
+        self.assertEqual(r2.status_code, 200)
+        j2 = r2.get_json()
+        self.assertEqual(j2["receipt_no"], "141202")
+
+        # 3. Cancel receipt 141202 -> next sale on same day MUST be 141203 (never reuse cancelled number)
+        r_canc = self.client.post(f"/api/sales/{j2['sale_id']}/cancel", headers=self.patron_headers, json={
+            "cancel_reason": "Hatalı işlem", "cancel_note": "test"
+        })
+        self.assertEqual(r_canc.status_code, 200)
+
+        r3 = self.client.post("/api/sales", headers=self.patron_headers, json={
+            "items": item_payload, "payment_method": "nakit", "sold_at": "2026-12-14 11:00:00", "idempotency_key": "rno-3"
+        })
+        self.assertEqual(r3.status_code, 200)
+        self.assertEqual(r3.get_json()["receipt_no"], "141203")
+
+        # 4. Next day (2026-12-15) and single-digit day/month (2027-01-05) reset cleanly
+        self.client.post("/api/cash-day/open", headers=self.patron_headers, json={"business_date": "2026-12-15", "opening_amount": 0})
+        r_next = self.client.post("/api/sales", headers=self.patron_headers, json={
+            "items": item_payload, "payment_method": "nakit", "sold_at": "2026-12-15 09:00:00", "idempotency_key": "rno-4"
+        })
+        self.assertEqual(r_next.status_code, 200)
+        self.assertEqual(r_next.get_json()["receipt_no"], "151201")
+
+        self.client.post("/api/cash-day/open", headers=self.patron_headers, json={"business_date": "2027-01-05", "opening_amount": 0})
+        r_jan = self.client.post("/api/sales", headers=self.patron_headers, json={
+            "items": item_payload, "payment_method": "nakit", "sold_at": "2027-01-05 09:00:00", "idempotency_key": "rno-5"
+        })
+        self.assertEqual(r_jan.status_code, 200)
+        self.assertEqual(r_jan.get_json()["receipt_no"], "050101")
+
+        # 5. Historical backfill populates NULL receipt_no without overwriting existing ones
+        with self.db.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO sales (user_id, total_amount, item_count, sold_at, note, channel, payment_method, status, synced_to_cloud) VALUES (1, 100, 1, '2026-12-13 09:00:00', 'eski1', 'magaza', 'nakit', 'active', 1)"
+            )
+            conn.execute(
+                "INSERT INTO sales (user_id, total_amount, item_count, sold_at, note, channel, payment_method, status, synced_to_cloud) VALUES (1, 200, 1, '2026-12-13 10:00:00', 'eski2', 'magaza', 'nakit', 'active', 1)"
+            )
+            bf_count = backfill_missing_receipt_numbers(conn)
+            self.assertEqual(bf_count, 2)
+            bf_rows = conn.execute(
+                "SELECT receipt_no FROM sales WHERE substr(sold_at, 1, 10) = '2026-12-13' ORDER BY sold_at ASC"
+            ).fetchall()
+            self.assertEqual([r["receipt_no"] for r in bf_rows], ["131201", "131202"])
+
+        # 6. Thermal receipt image renderer accepts receipt_no cleanly
+        img = render_receipt_image({
+            "sale_id": j1["sale_id"],
+            "receipt_no": "141201",
+            "sold_at": "2026-12-14 10:00:00",
+            "channel": "magaza",
+            "total_amount": 1500.0,
+            "items": item_payload,
+        })
+        self.assertGreater(img.width, 100)
+        self.assertGreater(img.height, 100)
 
 
 if __name__ == "__main__":

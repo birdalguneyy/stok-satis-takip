@@ -325,6 +325,11 @@ class LocalDesktopServer {
 
     if (method === 'POST' && pathname === '/api/sales') {
       const qRes = this.store.enqueueOfflineSale(payload, req.headers, actor);
+      const nowD = new Date();
+      const dd = String(nowD.getDate()).padStart(2, '0');
+      const mm = String(nowD.getMonth() + 1).padStart(2, '0');
+      const offSeq = String(qRes.queueId || 1).padStart(2, '0');
+      const offReceiptNo = `${dd}${mm}-OFF-${offSeq}`;
       this._sendJson(res, 200, {
         ok: true,
         offline_queued: true,
@@ -332,6 +337,7 @@ class LocalDesktopServer {
         idempotency_key: qRes.opUuid,
         queue_id: qRes.queueId,
         sale_id: `OFFLINE-${qRes.queueId || qRes.opUuid.slice(0, 8)}`,
+        receipt_no: offReceiptNo,
         message: qRes.deduplicated
           ? 'ℹ️ Bu çevrimdışı satış zaten yerel kuyrukta kayıtlı (mükerrer kayıt engellendi).'
           : '📦 İnternet yok — satış yerel SQLite kuyruğuna güvenle kaydedildi, bağlantı gelince otomatik senkronize edilecek.'

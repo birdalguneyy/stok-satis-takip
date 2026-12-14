@@ -11,6 +11,7 @@ class Sale:
     note: Optional[str] = None
     channel: str = "magaza"
     customer_name: Optional[str] = None
+    receipt_no: Optional[str] = None
 
     @classmethod
     def from_row(cls, row) -> "Sale":
@@ -23,6 +24,7 @@ class Sale:
             note=row["note"],
             channel=row["channel"] if "channel" in keys else "magaza",
             customer_name=row["customer_name"] if "customer_name" in keys else None,
+            receipt_no=row["receipt_no"] if "receipt_no" in keys else None,
         )
 
 

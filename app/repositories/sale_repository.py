@@ -5,6 +5,7 @@ from app.config import get_turkey_now_str
 from app.database.connection import Database
 from app.models.cart_item import CartItem
 from app.models.sale import Sale, SaleItem
+from app.services.receipt_service import allocate_receipt_no
 from app.services.security_service import log_audit
 
 
@@ -31,9 +32,10 @@ class SaleRepository:
         with self.db.get_connection() as conn:
             uid_row = conn.execute("SELECT id FROM users ORDER BY id ASC LIMIT 1").fetchone()
             uid = int(uid_row["id"]) if uid_row and uid_row["id"] is not None else 1
+            receipt_no = allocate_receipt_no(conn, uid, now)
             cursor = conn.execute(
-                "INSERT INTO sales (user_id, total_amount, item_count, sold_at, note, channel, customer_name, synced_to_cloud) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
-                (uid, total_amount, item_count, now, note, ch, cust_name),
+                "INSERT INTO sales (user_id, total_amount, item_count, sold_at, note, channel, customer_name, receipt_no, synced_to_cloud) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                (uid, total_amount, item_count, now, note, ch, cust_name, receipt_no),
             )
             sale_id = cursor.lastrowid
 
@@ -76,6 +78,7 @@ class SaleRepository:
                 old_value=None,
                 new_value={
                     "id": sale_id,
+                    "receipt_no": receipt_no,
                     "total_amount": total_amount,
                     "item_count": item_count,
                     "channel": ch,
@@ -108,7 +111,7 @@ class SaleRepository:
                         effective_price = round(orig_unit_price * discount_ratio, 2)
 
                     egg_cust = cust_name or "Dükkan Müşterisi"
-                    egg_note = f"Dükkan Satışı (Fiş #{sale_id}) - {p_name}"
+                    egg_note = f"Dükkan Satışı (Fiş #{receipt_no}) - {p_name}"
                     cloud_db.add_farm_egg_sale(
                         customer_name=egg_cust,
                         box_count=egg_boxes,
@@ -178,6 +181,7 @@ class SaleRepository:
             print_sale_receipt_async(
                 {
                     "sale_id": sale_id,
+                    "receipt_no": receipt_no,
                     "sold_at": now,
                     "channel": ch,
                     "customer_name": cust_name,

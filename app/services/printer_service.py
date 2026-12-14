@@ -361,7 +361,9 @@ def render_receipt_image(
         return (bbox[2] - bbox[0], bbox[3] - bbox[1])
 
     is_veresiye = _is_veresiye_sale(sale_data)
+    receipt_no = str(sale_data.get("receipt_no") or "").strip()
     sale_id = sale_data.get("sale_id") or sale_data.get("id")
+    display_receipt_no = receipt_no or (str(sale_id) if sale_id else "")
     sold_at = _fmt_datetime(sale_data.get("sold_at"))
     channel_text = _channel_label(
         sale_data.get("channel"),
@@ -425,7 +427,7 @@ def render_receipt_image(
     y += badge_h + 10
 
     # Receipt No & Date/Time
-    left_meta = f"Fiş No: #{sale_id}" if sale_id else "Sipariş Fişi"
+    left_meta = f"Fiş No: #{display_receipt_no}" if display_receipt_no else "Sipariş Fişi"
     rw, rh = _text_size(sold_at, f_meta)
     _, lh = _text_size(left_meta, f_meta_b)
     commands.append(("text", (pad_x, y, left_meta, f_meta_b, 0)))
@@ -680,7 +682,7 @@ def print_sale_receipt(
             if not last_ok:
                 logger.warning("Fiş yazdırma hatası (%s): %s", printer_name, last_msg)
                 return False, last_msg
-    logger.info("80mm fiş yazdırıldı -> %s (Fiş #%s)", printer_name, sale_data.get("sale_id") or sale_data.get("id"))
+    logger.info("80mm fiş yazdırıldı -> %s (Fiş #%s)", printer_name, sale_data.get("receipt_no") or sale_data.get("sale_id") or sale_data.get("id"))
     return True, last_msg
 
 
@@ -729,6 +731,7 @@ def print_test_receipt(
 
     sample_sale = {
         "sale_id": "TEST",
+        "receipt_no": f"{get_turkey_now_str('%d%m')}01",
         "sold_at": get_turkey_now_str(),
         "channel": "magaza",
         "customer_name": "Test Müşterisi",

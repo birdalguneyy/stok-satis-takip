@@ -1418,10 +1418,31 @@ def record_sale():
         )
         recent_sales = []
         created_sale_id = None
+        created_receipt_no = None
         if ok:
             notify_data_change(user_id)
             recent_sales = cloud_db.get_recent_sales(user_id=user_id, limit=5)
-            created_sale_id = recent_sales[0]["id"] if recent_sales else None
+            created_row = None
+            try:
+                with cloud_db.db.get_connection() as c_new:
+                    if idempotency_key and str(idempotency_key).strip():
+                        created_row = c_new.execute(
+                            "SELECT id, receipt_no, sold_at FROM sales WHERE (user_id = ? OR user_id IS NULL) AND idempotency_key = ? ORDER BY id DESC LIMIT 1",
+                            (user_id, str(idempotency_key).strip()[:120]),
+                        ).fetchone()
+                    if not created_row:
+                        created_row = c_new.execute(
+                            "SELECT id, receipt_no, sold_at FROM sales WHERE (user_id = ? OR user_id IS NULL) ORDER BY id DESC LIMIT 1",
+                            (user_id,),
+                        ).fetchone()
+            except Exception:
+                created_row = None
+            created_sale_id = created_row["id"] if created_row else (recent_sales[0]["id"] if recent_sales else None)
+            created_receipt_no = (
+                created_row["receipt_no"]
+                if (created_row and created_row["receipt_no"])
+                else (recent_sales[0].get("receipt_no") if recent_sales else None)
+            )
             send_sale_notification_async(
                 items=items,
                 total_amount=total_override,
@@ -1431,15 +1452,19 @@ def record_sale():
                 event_id=f"sale:{user_id}:{idempotency_key or created_sale_id}",
             )
             try:
-                latest_sale = recent_sales[0] if recent_sales else {}
+                latest_sale = (
+                    next((s for s in recent_sales if s.get("id") == created_sale_id), None)
+                    or (recent_sales[0] if recent_sales else {})
+                )
                 calc_tot = sum(
                     float(it.get("subtotal", float(it.get("unit_price", 0)) * float(it.get("quantity", 1))))
                     for it in items
                 )
                 print_sale_receipt_async(
                     {
-                        "sale_id": latest_sale.get("id"),
-                        "sold_at": latest_sale.get("sold_at") or sold_at,
+                        "sale_id": created_sale_id or latest_sale.get("id"),
+                        "receipt_no": created_receipt_no or latest_sale.get("receipt_no"),
+                        "sold_at": (created_row["sold_at"] if created_row else None) or latest_sale.get("sold_at") or sold_at,
                         "channel": channel,
                         "customer_name": customer_name,
                         "note": note,
@@ -1453,6 +1478,7 @@ def record_sale():
             "ok": ok,
             "server_saved": bool(ok),
             "sale_id": created_sale_id,
+            "receipt_no": created_receipt_no,
             "message": msg,
             "recent_sales": recent_sales,
             "has_firebase": bool(cloud_db.firestore_db),
@@ -1559,10 +1585,12 @@ def record_online_sale():
             sold_at=sold_at,
         )
         recent_sales = []
+        online_receipt_no = None
         if ok:
             notify_data_change(user_id)
             recent_sales = cloud_db.get_recent_sales(user_id=user_id, limit=5)
             online_sale_id = recent_sales[0]["id"] if recent_sales else None
+            online_receipt_no = recent_sales[0].get("receipt_no") if recent_sales else None
             send_sale_notification_async(
                 items=cart_items,
                 total_amount=None,
@@ -1576,6 +1604,7 @@ def record_online_sale():
                 print_sale_receipt_async(
                     {
                         "sale_id": latest_sale.get("id"),
+                        "receipt_no": latest_sale.get("receipt_no") or online_receipt_no,
                         "sold_at": latest_sale.get("sold_at") or sold_at,
                         "channel": "internet",
                         "customer_name": platform,
@@ -1591,6 +1620,7 @@ def record_online_sale():
             "message": f"🌐 {qty} adet '{prod['name']}' internet satışı başarıyla kaydedildi." if ok else msg,
             "product_name": prod["name"],
             "remaining_stock": max(0, current_stock - qty),
+            "receipt_no": online_receipt_no,
             "recent_sales": recent_sales,
         }
         with _sale_idempotency_lock:
@@ -1661,6 +1691,7 @@ def printer_reprint_route(sale_id: int):
     sale_dict = dict(sale_row)
     sale_data = {
         "sale_id": sale_dict.get("id"),
+        "receipt_no": sale_dict.get("receipt_no"),
         "sold_at": sale_dict.get("sold_at"),
         "channel": sale_dict.get("channel") or "magaza",
         "customer_name": sale_dict.get("customer_name"),

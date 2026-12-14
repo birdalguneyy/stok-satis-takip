@@ -20,7 +20,14 @@ os.environ.setdefault("GRPC_HTTP2_MAX_PINGS_WITHOUT_DATA", "0")
 os.environ.setdefault("GRPC_ENABLE_FORK_SUPPORT", "1")
 os.environ.setdefault("GRPC_POLL_STRATEGY", "poll")
 
-from app.config import DATA_DIR, DB_PATH, TURKEY_TZ, get_turkey_now, get_turkey_now_str
+from app.config import (
+    DATA_DIR,
+    DB_PATH,
+    TURKEY_TZ,
+    get_turkey_now,
+    get_turkey_now_str,
+    is_test_environment,
+)
 from app.database.connection import Database
 from app.database.migrations import run_migrations
 from app.models.product import Product
@@ -30,6 +37,10 @@ from app.services.cash_reconciliation_service import (
     resolve_day_cashier,
 )
 from app.services.credit_service import from_kurus, to_kurus
+from app.services.receipt_service import (
+    allocate_receipt_no,
+    backfill_missing_receipt_numbers,
+)
 from app.services.security_service import (
     CASH_MOVEMENT_TYPES,
     log_audit,
@@ -162,7 +173,11 @@ class CloudDatabase:
         self._farm_sale_lock = threading.Lock()
         self._recent_farm_sale_hashes: Dict[str, tuple[float, int, str]] = {}
 
-        self._init_firebase_optional() if os.environ.get("GALLUS_DISABLE_FIREBASE_AUTO_INIT") != "1" else None
+        if (
+            os.environ.get("GALLUS_DISABLE_FIREBASE_AUTO_INIT") != "1"
+            and (not is_test_environment() or os.environ.get("GALLUS_FORCE_FIREBASE_IN_TEST") == "1")
+        ):
+            self._init_firebase_optional()
         try:
             self._cleanup_duplicate_farm_egg_sales()
             self.sync_shop_egg_sales_to_farm()
@@ -207,6 +222,12 @@ class CloudDatabase:
 
     def _init_firebase_optional(self, force: bool = False) -> None:
         """Firebase Admin / Firestore bağlantısını thread-safe şekilde başlatır veya yeniler."""
+        if (
+            is_test_environment()
+            and os.environ.get("GALLUS_FORCE_FIREBASE_IN_TEST") != "1"
+        ):
+            self.firestore_db = None
+            return
         with self._firebase_lock:
             try:
                 import firebase_admin
@@ -546,12 +567,17 @@ class CloudDatabase:
 
     def ensure_firebase(self) -> bool:
         """Firebase bağlantısının hazır olduğunu doğrular; kopmuşsa thread-safe şekilde yeniden bağlanmayı dener."""
+        if (
+            os.environ.get("GALLUS_DISABLE_FIREBASE_AUTO_INIT") == "1"
+            or (is_test_environment() and os.environ.get("GALLUS_FORCE_FIREBASE_IN_TEST") != "1")
+        ):
+            return self.firestore_db is not None
         if self.firestore_db is not None:
             return True
         with self._firebase_lock:
             if self.firestore_db is not None:
                 return True
-            self._init_firebase_optional() if os.environ.get("GALLUS_DISABLE_FIREBASE_AUTO_INIT") != "1" else None
+            self._init_firebase_optional()
             return self.firestore_db is not None
 
     def ensure_initial_hydration(self, force: bool = False) -> bool:
@@ -859,8 +885,8 @@ class CloudDatabase:
                                         id, user_id, total_amount, item_count, sold_at, note, channel,
                                         payment_method, customer_id, customer_name,
                                         paid_cash_amount, paid_pos_amount, credit_amount, overpayment_mode,
-                                        status, created_by, created_by_role, idempotency_key, synced_to_cloud
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                                        status, created_by, created_by_role, idempotency_key, receipt_no, synced_to_cloud
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                                     """,
                                     (
                                         sid,
@@ -881,6 +907,7 @@ class CloudDatabase:
                                         d.get("created_by"),
                                         d.get("created_by_role"),
                                         d.get("idempotency_key"),
+                                        (str(d.get("receipt_no")).strip() if d.get("receipt_no") else None),
                                     ),
                                 )
                                 # Sale items
@@ -919,6 +946,10 @@ class CloudDatabase:
                                 pulled_count += 1
                         except Exception as s_item_err:
                             logger.warning(f"Satış satırı çekme uyarısı (doc {doc.id}): {s_item_err}")
+                    try:
+                        backfill_missing_receipt_numbers(conn)
+                    except Exception as bf_err:
+                        logger.warning(f"Fiş numarası tamamlama uyarısı: {bf_err}")
                 except Exception as e:
                     logger.warning(f"Satışları buluttan çekme hatası: {e}")
 
@@ -2489,19 +2520,20 @@ class CloudDatabase:
                 if dup_row:
                     return True, f"Satış başarıyla tamamlandı. Toplam: {total_amount:.2f} ₺"
 
+            receipt_no = allocate_receipt_no(conn, uid, now)
             cursor = conn.execute(
                 """
                 INSERT INTO sales (
                     user_id, total_amount, item_count, sold_at, note, channel, payment_method,
                     customer_id, customer_name, paid_cash_amount, paid_pos_amount, credit_amount, overpayment_mode,
-                    status, created_by, created_by_role, idempotency_key, synced_to_cloud
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, 0)
+                    status, created_by, created_by_role, idempotency_key, receipt_no, synced_to_cloud
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 0)
                 """,
                 (
                     uid, total_amount, item_count, now, note, ch, pm,
                     resolved_cust_id, cust_name,
                     from_kurus(paid_cash_k), from_kurus(paid_pos_k), from_kurus(credit_net_k), ov_mode,
-                    created_by, created_by_role, clean_idem,
+                    created_by, created_by_role, clean_idem, receipt_no,
                 ),
             )
             sale_id = cursor.lastrowid
@@ -2565,7 +2597,7 @@ class CloudDatabase:
                     """,
                     (
                         uid, resolved_cust_id, sale_id, pm,
-                        total_k, total_k, f"Satış Fiş #{sale_id}", product_summary,
+                        total_k, total_k, f"Satış Fiş #{receipt_no}", product_summary,
                         now, created_by, created_by_role, now,
                     ),
                 )
@@ -2579,7 +2611,7 @@ class CloudDatabase:
                     "payment_method": pm,
                     "amount_kurus": total_k,
                     "signed_kurus": total_k,
-                    "description": f"Satış Fiş #{sale_id}",
+                    "description": f"Satış Fiş #{receipt_no}",
                     "product_summary": product_summary,
                     "tx_date": now,
                     "status": "active",
@@ -2592,9 +2624,9 @@ class CloudDatabase:
                 if ledger_pay_k > 0:
                     pay_pm = "karma" if (paid_cash_k > 0 and paid_pos_k > 0) else ("nakit" if paid_cash_k > 0 else "kart")
                     pay_desc = (
-                        f"Satış Fiş #{sale_id} ödemesi (fazla ödeme alacak işlendi)"
+                        f"Satış Fiş #{receipt_no} ödemesi (fazla ödeme alacak işlendi)"
                         if (overpay_k > 0 and ov_mode == "credit")
-                        else f"Satış Fiş #{sale_id} ödemesi"
+                        else f"Satış Fiş #{receipt_no} ödemesi"
                     )
                     odeme_cur = conn.execute(
                         """
@@ -2646,8 +2678,8 @@ class CloudDatabase:
                     """,
                     (
                         uid, cday_id, change_tl,
-                        f"Fiş #{sale_id} para üstü iadesi",
-                        cust_name, now, f"Satış #{sale_id} fazla ödeme para üstü",
+                        f"Fiş #{receipt_no} para üstü iadesi",
+                        cust_name, now, f"Satış #{sale_id} (Fiş #{receipt_no}) fazla ödeme para üstü",
                         created_by, created_by_role, now,
                     ),
                 )
@@ -2659,6 +2691,7 @@ class CloudDatabase:
                 old_value=None,
                 new_value={
                     "id": sale_id,
+                    "receipt_no": receipt_no,
                     "total_amount": total_amount,
                     "item_count": item_count,
                     "channel": ch,
@@ -2699,7 +2732,7 @@ class CloudDatabase:
                         effective_price = round(orig_unit_price * discount_ratio, 2)
 
                     egg_cust = cust_name or "Dükkan Perakende"
-                    egg_note = f"Dükkan Satışı (Fiş #{sale_id}) - {p_name}"
+                    egg_note = f"Dükkan Satışı (Fiş #{receipt_no}) - {p_name}"
                     self.add_farm_egg_sale(
                         customer_name=egg_cust,
                         box_count=egg_boxes,
@@ -2723,6 +2756,7 @@ class CloudDatabase:
                 doc_id = f"u{uid}_s{sale_id}"
                 sale_payload = {
                     "id": sale_id,
+                    "receipt_no": receipt_no,
                     "user_id": uid,
                     "total_amount": total_amount,
                     "item_count": item_count,
@@ -2915,9 +2949,12 @@ class CloudDatabase:
                                 affected_product_ids.add(p_row["id"])
 
             # Fiziksel silme yerine iptal edildi (cancelled) durumuna al
+            sale_rno = str(sale["receipt_no"] or "").strip() if "receipt_no" in sale.keys() else ""
+            egg_like_id = f"%Fiş #{numeric_sale_id}%"
+            egg_like_rno = f"%Fiş #{sale_rno}%" if sale_rno else egg_like_id
             egg_rows = conn.execute(
                 "SELECT id FROM farm_egg_sales WHERE (note LIKE ? OR note LIKE ?) AND (user_id = ? OR user_id IS NULL)",
-                (f"%Fiş #{numeric_sale_id}%", f"%Fiş #{numeric_sale_id})%", uid)
+                (egg_like_id, egg_like_rno, uid)
             ).fetchall()
             mirror_egg_ids = [r["id"] for r in egg_rows]
             conn.execute(
@@ -2948,7 +2985,7 @@ class CloudDatabase:
                 WHERE (note LIKE ? OR note LIKE ?) AND (user_id = ? OR user_id IS NULL)
                   AND COALESCE(status, 'active') != 'cancelled'
                 """,
-                (now, actor_name, actor_role, clean_reason, clean_note, f"%Fiş #{numeric_sale_id}%", f"%Fiş #{numeric_sale_id})%", uid),
+                (now, actor_name, actor_role, clean_reason, clean_note, egg_like_id, egg_like_rno, uid),
             )
             # Varsa bu satışa bağlı cari hesap (veresiye) hareketlerini ve para üstü çıkışını da iptal et
             cancelled_ct_rows = conn.execute(
@@ -2988,10 +3025,20 @@ class CloudDatabase:
                     cancel_reason = ?,
                     cancel_note = ?,
                     synced_to_cloud = 0
-                WHERE category = 'para_ustu_verildi' AND description LIKE ?
+                WHERE category = 'para_ustu_verildi'
+                  AND (description LIKE ? OR description LIKE ? OR note LIKE ?)
                   AND COALESCE(status, 'active') != 'cancelled'
                 """,
-                (now, actor_name, actor_role, clean_reason, clean_note, f"Fiş #{numeric_sale_id} %"),
+                (
+                    now,
+                    actor_name,
+                    actor_role,
+                    clean_reason,
+                    clean_note,
+                    f"Fiş #{numeric_sale_id} %",
+                    f"Fiş #{sale_rno} %" if sale_rno else f"Fiş #{numeric_sale_id} %",
+                    f"%Satış #{numeric_sale_id}%",
+                ),
             )
 
             log_audit(
@@ -3198,6 +3245,9 @@ class CloudDatabase:
                 )
                 for sr in valid_sales:
                     vid = sr["id"]
+                    vrno = str(sr["receipt_no"] or "").strip() if "receipt_no" in sr.keys() else ""
+                    v_like_id = f"%Fiş #{vid}%"
+                    v_like_rno = f"%Fiş #{vrno}%" if vrno else v_like_id
                     conn.execute(
                         """
                         UPDATE farm_egg_sales
@@ -3211,7 +3261,7 @@ class CloudDatabase:
                         WHERE (note LIKE ? OR note LIKE ?) AND (user_id = ? OR user_id IS NULL)
                           AND COALESCE(status, 'active') != 'cancelled'
                         """,
-                        (now, actor_name, actor_role, clean_reason, clean_note, f"%Fiş #{vid}%", f"%Fiş #{vid})%", uid),
+                        (now, actor_name, actor_role, clean_reason, clean_note, v_like_id, v_like_rno, uid),
                     )
                     conn.execute(
                         """
@@ -3378,6 +3428,7 @@ class CloudDatabase:
                 return False, "İptal edilmiş satış düzenlenemez!"
 
             old_dt = sale["sold_at"]
+            sale_rno = str(sale["receipt_no"] or "").strip() if "receipt_no" in sale.keys() else ""
             conn.execute(
                 "UPDATE sales SET sold_at = ?, synced_to_cloud = 0 WHERE id = ? AND (user_id = ? OR user_id IS NULL)",
                 (formatted_dt, numeric_sale_id, uid)
@@ -3385,7 +3436,7 @@ class CloudDatabase:
             # Dükkandan satılan yumurtanın çiftlik modülündeki kaydının tarihini de güncelle
             conn.execute(
                 "UPDATE farm_egg_sales SET sale_date = ?, synced_to_cloud = 0 WHERE (note LIKE ? OR note LIKE ?) AND (user_id = ? OR user_id IS NULL)",
-                (formatted_dt, f"%Fiş #{numeric_sale_id}%", f"%Fiş #{numeric_sale_id})%", uid)
+                (formatted_dt, f"%Fiş #{numeric_sale_id}%", f"%Fiş #{sale_rno}%" if sale_rno else f"%Fiş #{numeric_sale_id}%", uid)
             )
             log_audit(
                 action="SALE_DATETIME_UPDATE",
@@ -3416,7 +3467,7 @@ class CloudDatabase:
                     for d in docs:
                         data = d.to_dict()
                         n = str(data.get("note") or "")
-                        if f"Fiş #{numeric_sale_id}" in n:
+                        if f"Fiş #{numeric_sale_id}" in n or (sale_rno and f"Fiş #{sale_rno}" in n):
                             d.reference.update({"sale_date": formatted_dt})
                 except Exception as ex:
                     logger.warning(f"Firestore farm egg sale date update warning: {ex}")
@@ -3704,6 +3755,11 @@ class CloudDatabase:
                 (new_pm, new_total, paid_cash, paid_pos, credit_amt, eff_cust_id, eff_cust_name or None, new_note, int(sale_id)),
             )
 
+            sale_disp_no = (
+                str(sale["receipt_no"]).strip()
+                if ("receipt_no" in sale.keys() and sale["receipt_no"])
+                else str(sale_id)
+            )
             new_edit_ct_payload = None
             if new_pm == "veresiye" and eff_cust_id and to_kurus(new_total) > 0:
                 amt_k = to_kurus(new_total)
@@ -3717,7 +3773,7 @@ class CloudDatabase:
                     """,
                     (
                         uid, eff_cust_id, int(sale_id), amt_k, amt_k,
-                        f"Veresiye Satış (Fiş #{sale_id})", f"Fiş #{sale_id}",
+                        f"Veresiye Satış (Fiş #{sale_disp_no})", f"Fiş #{sale_disp_no}",
                         sale["sold_at"], act.get("name") or "Çalışan", normalize_role(act.get("role")), now,
                     ),
                 )
@@ -3730,8 +3786,8 @@ class CloudDatabase:
                     "payment_method": "veresiye",
                     "amount_kurus": amt_k,
                     "signed_kurus": amt_k,
-                    "description": f"Veresiye Satış (Fiş #{sale_id})",
-                    "product_summary": f"Fiş #{sale_id}",
+                    "description": f"Veresiye Satış (Fiş #{sale_disp_no})",
+                    "product_summary": f"Fiş #{sale_disp_no}",
                     "tx_date": sale["sold_at"],
                     "status": "active",
                     "created_by": act.get("name") or "Çalışan",
@@ -3806,7 +3862,7 @@ class CloudDatabase:
 
         threading.Thread(target=_async_sync_edited_sale, daemon=True).start()
 
-        return True, f"Fiş #{sale_id} başarıyla güncellendi ({new_total:.2f} ₺).", new_snapshot
+        return True, f"Fiş #{sale_disp_no} başarıyla güncellendi ({new_total:.2f} ₺).", new_snapshot
 
     def sync_shop_egg_sales_to_farm(self, user_id: Optional[int] = None) -> int:
         """Dükkanda satılmış olup henüz farm_egg_sales tablosuna aktarılmamış tüm yumurta satışlarını aktarır."""
@@ -3818,7 +3874,7 @@ class CloudDatabase:
             if user_id is not None:
                 query = """
                     SELECT si.id as item_id, si.sale_id, si.product_name, si.quantity, si.unit_price, si.subtotal,
-                           s.sold_at, s.customer_name, s.user_id
+                           s.sold_at, s.customer_name, s.user_id, s.receipt_no
                     FROM sale_items si
                     JOIN sales s ON si.sale_id = s.id
                     WHERE (s.user_id = ? OR s.user_id IS NULL)
@@ -3827,7 +3883,7 @@ class CloudDatabase:
             else:
                 query = """
                     SELECT si.id as item_id, si.sale_id, si.product_name, si.quantity, si.unit_price, si.subtotal,
-                           s.sold_at, s.customer_name, s.user_id
+                           s.sold_at, s.customer_name, s.user_id, s.receipt_no
                     FROM sale_items si
                     JOIN sales s ON si.sale_id = s.id
                 """
@@ -3840,10 +3896,11 @@ class CloudDatabase:
                     continue
 
                 sid = r["sale_id"]
+                rno = str(r["receipt_no"] or "").strip() if "receipt_no" in r.keys() else ""
                 row_uid = r["user_id"] or uid
                 existing = conn.execute(
                     "SELECT id FROM farm_egg_sales WHERE (user_id = ? OR user_id IS NULL) AND (note LIKE ? OR note LIKE ?)",
-                    (row_uid, f"%Fiş #{sid}%", f"%Fiş #{sid})%")
+                    (row_uid, f"%Fiş #{sid}%", f"%Fiş #{rno}%" if rno else f"%Fiş #{sid}%")
                 ).fetchone()
                 if existing:
                     continue
@@ -3859,7 +3916,7 @@ class CloudDatabase:
                     eff_price = float(r["unit_price"] or 0)
 
                 egg_cust = r["customer_name"] or "Dükkan Perakende"
-                egg_note = f"Dükkan Satışı (Fiş #{sid}) - {p_name}"
+                egg_note = f"Dükkan Satışı (Fiş #{rno or sid}) - {p_name}"
                 pending_to_add.append({
                     "customer_name": egg_cust,
                     "box_count": egg_boxes,
@@ -6342,12 +6399,14 @@ class CloudDatabase:
                     q += " AND COALESCE(cancelled_at, sold_at) <= ?"
                     p.append(end_date + " 23:59:59")
                 for r in conn.execute(q, p).fetchall():
+                    rno = str(r["receipt_no"] or "").strip() if "receipt_no" in r.keys() else ""
                     records.append({
                         "entity_type": "sale",
                         "entity_label": "Satış",
                         "record_id": r["id"],
+                        "receipt_no": rno or str(r["id"]),
                         "amount": round(float(r["total_amount"] or 0), 2),
-                        "title": r["customer_name"] or r["note"] or f"Fiş #{r['id']}",
+                        "title": r["customer_name"] or r["note"] or f"Fiş #{rno or r['id']}",
                         "original_date": r["sold_at"],
                         "cancelled_at": r["cancelled_at"],
                         "cancelled_by": r["cancelled_by"] or "Patron",

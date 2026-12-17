@@ -10112,6 +10112,11 @@
       }
       const countedCash = Math.round((lowerVal + upperVal) * 100) / 100;
       const enteredPos = posRaw !== '' ? parseFloat(posRaw) : null;
+      const submitBtn = document.getElementById('midday-submit-btn');
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = '⏳ Kaydediliyor...';
+      }
 
       try {
         if (!_middayBlindWarnedOnce) {
@@ -10125,7 +10130,7 @@
               entered_pos_total: enteredPos
             })
           });
-          const chkJson = await chkRes.json();
+          const chkJson = await chkRes.json().catch(() => ({}));
           if (chkRes.ok && chkJson.ok && chkJson.has_difference) {
             _middayBlindWarnedOnce = true;
             if (warnEl) {
@@ -10151,7 +10156,8 @@
               confirm_high_amount: confirmHigh
             })
           });
-          return { res: r, json: await r.json() };
+          const j = await r.json().catch(() => ({ ok: false, message: `Sunucu yanıtı alınamadı (HTTP ${r.status}).` }));
+          return { res: r, json: j };
         };
 
         let { res, json } = await sendClose(false);
@@ -10168,7 +10174,12 @@
           loadTodayCashSummary();
         }
       } catch (err) {
-        showToast('⚠️ Öğle durumu kaydedilemedi.');
+        showToast('⚠️ Öğle durumu kaydedilemedi: ' + (err && err.message ? err.message : 'Bağlantı hatası'));
+      } finally {
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = '✅ Öğle Durumunu Kaydet';
+        }
       }
     }
 

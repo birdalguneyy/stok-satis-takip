@@ -393,16 +393,40 @@ class LocalDesktopServer {
       return true;
     }
 
-    if (method === 'POST' && (pathname === '/api/stock-counts/submit' || pathname === '/api/cash-day/open' || pathname === '/api/cash-day/close')) {
+    if (method === 'POST' && pathname === '/api/cash-day/midday/check-blind') {
+      this._sendJson(res, 200, {
+        ok: true,
+        has_difference: false,
+        offline_mode: true,
+        message: 'Çevrimdışı modda kör sayım kaydedilmeye hazır.'
+      });
+      return true;
+    }
+
+    if (
+      method === 'POST' &&
+      (
+        pathname === '/api/stock-counts/submit' ||
+        pathname === '/api/cash-day/open' ||
+        pathname === '/api/cash-day/close' ||
+        pathname === '/api/cash-day/midday/close' ||
+        pathname === '/api/cash-day/midday/snooze'
+      )
+    ) {
       const opType = pathname.includes('stock-counts') ? 'blind_stock_count' : 'cash_day';
       const qRes = this.store.enqueueGenericOperation({ opType, method, endpoint: pathname, payload, headers: req.headers, actor });
+      const msg = pathname === '/api/cash-day/midday/close'
+        ? '☀️ Öğle durumu yerel kuyruğa kaydedildi; sunucu erişildiğinde otomatik işlenecek.'
+        : (pathname === '/api/cash-day/midday/snooze'
+          ? '⏰ Öğle durumu 10 dakika ertelendi.'
+          : '📦 İşlem yerel SQLite kuyruğuna alındı; internet bağlantısı gelince otomatik gönderilecek.');
       this._sendJson(res, 200, {
         ok: true,
         offline_queued: true,
         deduplicated: qRes.deduplicated,
         idempotency_key: qRes.opUuid,
         queue_id: qRes.queueId,
-        message: '📦 İşlem yerel SQLite kuyruğuna alındı; internet bağlantısı gelince otomatik gönderilecek.'
+        message: msg
       });
       return true;
     }
@@ -471,6 +495,44 @@ class LocalDesktopServer {
     const passList = ['authorization', 'x-gate-token', 'x-gate-pin', 'x-actor-name', 'content-type', 'cookie', 'accept', 'x-idempotency-key'];
     for (const h of passList) {
       if (req.headers[h]) fwdHeaders[h] = req.headers[h];
+    }
+
+    // Instant local PIN verification: never block the login screen waiting on Render cold-start!
+    if (method === 'POST' && pathname === '/api/gate/verify') {
+      try {
+        const reqJson = JSON.parse(bodyBuf.toString('utf8') || '{}');
+        const verified = this._verifyOfflinePin(reqJson.pin || '');
+        if (verified) {
+          this._lastAuthHeaders['X-Gate-Token'] = verified.token;
+          this._sendJson(res, 200, verified, {
+            'Set-Cookie': `stok_gate_token=${verified.token}; Path=/; Max-Age=86400; SameSite=Lax`
+          });
+          // Refresh Render session silently in background without blocking the UI
+          if (renderBase) {
+            Promise.resolve().then(async () => {
+              try {
+                const bgCtrl = new AbortController();
+                const bgT = setTimeout(() => bgCtrl.abort(), 10000);
+                const bgRes = await this.fetchImpl(targetUrl, {
+                  method: 'POST',
+                  headers: fwdHeaders,
+                  body: bodyBuf,
+                  signal: bgCtrl.signal
+                });
+                clearTimeout(bgT);
+                if (bgRes.ok) {
+                  const bgParsed = await bgRes.json().catch(() => null);
+                  if (bgParsed && bgParsed.ok) {
+                    this._saveOfflinePinSession(reqJson.pin, bgParsed);
+                    if (bgParsed.token) this._lastAuthHeaders['X-Gate-Token'] = bgParsed.token;
+                  }
+                }
+              } catch (_) {}
+            });
+          }
+          return;
+        }
+      } catch (_) {}
     }
 
     // Use generous timeouts for Render cold-start / Firestore sync latency; only short-circuit when confirmed offline

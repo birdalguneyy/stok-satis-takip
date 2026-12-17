@@ -353,7 +353,7 @@
     });
     body.querySelectorAll('[data-dismiss-q]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        const reason = prompt('Çakışmayı kapatma nedeni:', 'Yönetici incelemesi sonrası kapatıldı');
+        const reason = await window.askUniversalPrompt('⚠️ Çakışmayı Kapat', 'Çakışmayı kapatma nedeni:', 'Yönetici incelemesi sonrası kapatıldı', { acceptText: '✅ Kapat' });
         if (!reason) return;
         await window.gallusDesktop.dismissConflict(Number(btn.getAttribute('data-dismiss-q')), reason);
         await renderSystemStatusBody(body);
@@ -362,7 +362,7 @@
     body.querySelectorAll('[data-cancel-q]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const qId = Number(btn.getAttribute('data-cancel-q'));
-        if (!confirm(`#${qId} numaralı bekleyen yerel işlemi iptal etmek istiyor musunuz?`)) return;
+        if (!await window.askUniversalConfirm('🗑️ Yerel İşlem İptali', `#${qId} numaralı bekleyen yerel işlemi iptal etmek istiyor musunuz?`, '🗑️ Evet, İptal Et')) return;
         await window.gallusDesktop.cancelQueueItem(qId, 'Sistem Durumu ekranından iptal edildi');
         toast('✅ Bekleyen yerel işlem iptal edildi.');
         if (typeof window.loadRecentPOSSales === 'function') window.loadRecentPOSSales();
@@ -670,15 +670,16 @@
       ${patron ? `
         <!-- PATRON BORÇ DÜZENLEME (Kasa & Stoğa DOKUNMAZ!) -->
         <form id="gm-ver-adjust-form" class="gm-section-box">
-          <div style="font-weight:800; font-size:0.84rem; color:var(--accent); margin-bottom:6px;">✏️ Yönetici Borç Düzenleme (Ledger Hareketi — Kasa ve Stoğu Değiştirmez)</div>
+          <div style="font-weight:800; font-size:0.84rem; color:var(--accent); margin-bottom:6px;">✏️ Yönetici Borç Düzenleme (Satışlara, Kasaya ve Stoğa Yansımaz)</div>
           <div class="gm-form-row">
             <select id="gm-adj-type" class="gm-select" required>
+              <option value="set_balance">🎯 Bakiyeyi Doğrudan Belirle</option>
               <option value="manual_debt">➕ Manuel Borç Ekle</option>
               <option value="debt_decrease">➖ Borç Azalt / Düzelt</option>
               <option value="discount">🏷️ İskonto Uygula</option>
               <option value="debt_writeoff">🧹 Borç Sil / Vazgeç</option>
             </select>
-            <input type="number" id="gm-adj-amt" class="gm-input" step="0.01" min="0.01" placeholder="Tutar (₺) *" required>
+            <input type="number" id="gm-adj-amt" class="gm-input" step="0.01" min="0" placeholder="Yeni Bakiye / Tutar (₺) *" required>
             <input type="date" id="gm-adj-due" class="gm-input" title="Yeni Vade Tarihi (opsiyonel)">
             <input type="text" id="gm-adj-reason" class="gm-input" placeholder="Düzenleme nedeni (zorunlu) *" minlength="3" required>
             <button type="submit" class="gm-btn-sm gm-btn-primary">💾 Hareketi Kaydet</button>
@@ -784,7 +785,7 @@
       });
 
       body.querySelector('#gm-prof-archive').addEventListener('click', async () => {
-        const reason = prompt('Arşivleme nedeni (geçmiş kayıtlar silinmez):', 'Hesap kapatıldı');
+        const reason = await window.askUniversalPrompt('🗄️ Hesabı Arşivle', 'Arşivleme nedeni (geçmiş kayıtlar silinmez):', 'Hesap kapatıldı', { acceptText: '🗄️ Arşivle' });
         if (reason === null) return;
         const { data: r } = await apiJson(`/api/credit/customers/${customerId}/archive`, {
           method: 'POST',
@@ -799,7 +800,7 @@
         mergeBtn.addEventListener('click', async () => {
           const targetId = Number(body.querySelector('#gm-merge-target')?.value || 0);
           if (!targetId) { toast('⚠️ Lütfen hedef hesabı seçiniz.'); return; }
-          const reason = prompt('Hesap birleştirme nedeni:', 'Aynı müşterinin mükerrer hesabı');
+          const reason = await window.askUniversalPrompt('🔗 Hesapları Birleştir', 'Hesap birleştirme nedeni:', 'Aynı müşterinin mükerrer hesabı', { acceptText: '🔗 Birleştir' });
           if (!reason) return;
           const { data: r } = await apiJson('/api/credit/customers/merge', {
             method: 'POST',
@@ -814,9 +815,9 @@
         btn.addEventListener('click', async () => {
           const txId = Number(btn.getAttribute('data-edit-tx-date'));
           const curDt = btn.getAttribute('data-cur-date') || '';
-          const newDate = prompt('Yeni işlem tarihi (YYYY-AA-GG SS:DD:SN):', curDt);
+          const newDate = await window.askUniversalPrompt('📅 İşlem Tarihini Düzenle', 'Yeni işlem tarihi (YYYY-AA-GG SS:DD:SN):', curDt, { acceptText: 'Devam' });
           if (!newDate) return;
-          const reason = prompt('Tarih düzenleme nedeni (orijinal kayıt zamanı korunur):', 'Hatalı tarih düzeltmesi');
+          const reason = await window.askUniversalPrompt('📝 Tarih Düzenleme Nedeni', 'Tarih düzenleme nedeni (orijinal kayıt zamanı korunur):', 'Hatalı tarih düzeltmesi', { acceptText: '💾 Kaydet' });
           if (!reason) return;
           const { data: r } = await apiJson(`/api/credit/transactions/${txId}`, {
             method: 'PUT',
@@ -1104,7 +1105,8 @@
     const tabsHtml = `
       <div class="gm-tabs">
         <button type="button" class="gm-tab-btn ${_admTab === 'approvals' ? 'active' : ''}" data-adm-tab="approvals">✅ Yönetici Onayları</button>
-        ${patron ? `<button type="button" class="gm-tab-btn ${_admTab === 'notifs' ? 'active' : ''}" data-adm-tab="notifs">🔔 Bildirim Tercihleri (18)</button>` : ''}
+        ${patron ? `<button type="button" class="gm-tab-btn ${_admTab === 'veresiye' ? 'active' : ''}" data-adm-tab="veresiye">📒 Veresiye Düzelt</button>` : ''}
+        ${patron ? `<button type="button" class="gm-tab-btn ${_admTab === 'notifs' ? 'active' : ''}" data-adm-tab="notifs">🔔 Bildirim Tercihleri</button>` : ''}
         ${patron ? `<button type="button" class="gm-tab-btn ${_admTab === 'staff' ? 'active' : ''}" data-adm-tab="staff">👥 Personel & Oturumlar</button>` : ''}
         ${patron ? `<button type="button" class="gm-tab-btn ${_admTab === 'audit' ? 'active' : ''}" data-adm-tab="audit">📜 Denetim & Donanım/AI Olayları</button>` : ''}
       </div>
@@ -1150,6 +1152,37 @@
                   </td>
                 </tr>
               `).join('') : '<tr><td colspan="6" style="text-align:center; padding:18px; color:var(--text-muted);">Henüz onay talebi yok.</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+      `;
+    } else if (_admTab === 'veresiye' && patron) {
+      const { data } = await apiJson('/api/credit/customers');
+      const customers = (data && data.customers) || [];
+      inner = `
+        <div class="gm-section-box" style="border-left:4px solid var(--accent);">
+          <div style="font-weight:800; font-size:0.86rem; color:var(--text);">📒 Yönetici Veresiye Bakiye Düzeltme</div>
+          <div style="font-size:0.76rem; color:var(--text-muted); margin-top:3px;">
+            Buradan yapılan bakiye düzeltmeleri yalnızca cari deftere <b>Düzeltme</b> kaydı olarak işlenir; <b>günlük satışlara, ciroya, kasaya ve stoklara kesinlikle yansımaz.</b>
+          </div>
+        </div>
+        <div tabindex="0" role="region" aria-label="Veresiye düzeltme listesi" class="gm-table-wrapper">
+          <table class="gm-table gm-stackable">
+            <thead><tr><th>Müşteri</th><th>Telefon</th><th>Mevcut Bakiye</th><th>İşlemler</th></tr></thead>
+            <tbody>
+              ${customers.length ? customers.map((c) => `
+                <tr>
+                  <td data-label="Müşteri"><b>${esc(c.name)}</b></td>
+                  <td data-label="Telefon">${esc(c.phone || '—')}</td>
+                  <td data-label="Mevcut Bakiye">
+                    <span class="gm-pill ${Number(c.balance || 0) > 0 ? 'gm-pill-warn' : 'gm-pill-ok'}">${fmtTl(c.balance)}</span>
+                  </td>
+                  <td data-label="İşlemler" style="display:flex; gap:6px; flex-wrap:wrap;">
+                    <button type="button" class="gm-btn-sm gm-btn-primary" data-adm-ver-set="${c.id}" data-adm-ver-name="${esc(c.name)}" data-adm-ver-bal="${Number(c.balance || 0).toFixed(2)}">✏️ Bakiyeyi Düzelt</button>
+                    <button type="button" class="gm-btn-sm" data-adm-ver-detail="${c.id}">📋 Ekstre</button>
+                  </td>
+                </tr>
+              `).join('') : '<tr><td colspan="4" style="text-align:center; padding:18px; color:var(--text-muted);">Kayıtlı veresiye müşterisi bulunamadı.</td></tr>'}
             </tbody>
           </table>
         </div>
@@ -1294,6 +1327,53 @@
       btn.addEventListener('click', () => { _admTab = btn.getAttribute('data-adm-tab'); renderAdminControlBody(body); });
     });
 
+    body.querySelectorAll('[data-adm-ver-set]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const cid = Number(btn.getAttribute('data-adm-ver-set'));
+        const cname = btn.getAttribute('data-adm-ver-name') || 'Müşteri';
+        const curBal = btn.getAttribute('data-adm-ver-bal') || '0.00';
+        const rawVal = await window.askUniversalPrompt(
+          '✏️ Veresiye Bakiyesini Düzelt',
+          `${cname} için yeni hedef borç bakiyesini (₺) girin.\n(Mevcut Bakiye: ${curBal} ₺ — Satışlara ve kasaya yansımaz)`,
+          curBal,
+          { numeric: true, placeholder: '0.00', acceptText: 'Devam' }
+        );
+        if (rawVal === null) return;
+        const parsedVal = Math.round(parseFloat(String(rawVal).replace(',', '.').trim()) * 100) / 100;
+        if (isNaN(parsedVal) || parsedVal < 0) {
+          toast('❌ Geçersiz tutar!');
+          return;
+        }
+        const reason = await window.askUniversalPrompt(
+          '📝 Düzeltme Nedeni',
+          `${cname} bakiyesi ${curBal} ₺ → ${parsedVal.toFixed(2)} ₺ olarak güncellenecek.\nDenetim kaydı için neden giriniz:`,
+          'Yönetici bakiye düzeltmesi',
+          { acceptText: '💾 Kaydet' }
+        );
+        if (!reason || !reason.trim()) return;
+        const { data: r } = await apiJson(`/api/credit/customers/${cid}/adjust`, {
+          method: 'POST',
+          body: JSON.stringify({
+            adjustment_type: 'set_balance',
+            amount: parsedVal,
+            reason: reason.trim()
+          })
+        });
+        toast((r && r.message) || 'Veresiye bakiyesi güncellendi.');
+        if (r && r.ok) {
+          if (typeof window.loadCreditCustomers === 'function') window.loadCreditCustomers();
+          await renderAdminControlBody(body);
+        }
+      });
+    });
+
+    body.querySelectorAll('[data-adm-ver-detail]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cid = Number(btn.getAttribute('data-adm-ver-detail'));
+        openVeresiyeAdminDialog(cid);
+      });
+    });
+
     const aprForm = body.querySelector('#gm-apr-create-form');
     if (aprForm) {
       aprForm.addEventListener('submit', async (ev) => {
@@ -1316,7 +1396,12 @@
       btn.addEventListener('click', async () => {
         const decision = btn.getAttribute('data-apr-dec');
         const id = Number(btn.getAttribute('data-apr-id'));
-        const note = prompt(decision === 'approved' ? 'Onay notu (opsiyonel):' : 'Ret nedeni:', '');
+        const note = await window.askUniversalPrompt(
+          decision === 'approved' ? '✅ Talebi Onayla' : '❌ Talebi Reddet',
+          decision === 'approved' ? 'Onay notu (opsiyonel):' : 'Ret nedeni:',
+          '',
+          { acceptText: decision === 'approved' ? '✅ Onayla' : '❌ Reddet' }
+        );
         if (note === null) return;
         const { data: r } = await apiJson(`/api/approvals/${id}/decide`, {
           method: 'POST',

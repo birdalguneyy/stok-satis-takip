@@ -964,8 +964,16 @@ class CloudDatabase:
                     opening_note, status, closed_at, closed_by, closed_by_role, closing_amount,
                     expected_cash, expected_pos, expected_expenses, counted_cash, entered_pos_total,
                     entered_expenses_total, cash_diff, pos_diff, expense_diff, closing_note,
-                    upper_drawer_cash, lower_drawer_cash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    upper_drawer_cash, lower_drawer_cash, reopened_at, reopened_by, reopen_reason,
+                    midday_status, midday_closed_at, midday_closed_by, midday_closed_by_role,
+                    midday_expected_cash, midday_counted_cash, midday_cash_diff,
+                    midday_expected_pos, midday_entered_pos, midday_pos_diff,
+                    midday_lower_drawer_cash, midday_upper_drawer_cash, midday_closing_note,
+                    midday_snoozed_until
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
                 """,
                 (
                     d.get("id"), cd_uid, b_date, float(d.get("opening_amount") or 0.0),
@@ -977,6 +985,14 @@ class CloudDatabase:
                     d.get("counted_cash"), d.get("entered_pos_total"), d.get("entered_expenses_total"),
                     d.get("cash_diff"), d.get("pos_diff"), d.get("expense_diff"),
                     d.get("closing_note"), d.get("upper_drawer_cash"), d.get("lower_drawer_cash"),
+                    d.get("reopened_at"), d.get("reopened_by"), d.get("reopen_reason"),
+                    d.get("midday_status") or "pending", d.get("midday_closed_at"),
+                    d.get("midday_closed_by"), d.get("midday_closed_by_role"),
+                    d.get("midday_expected_cash"), d.get("midday_counted_cash"),
+                    d.get("midday_cash_diff"), d.get("midday_expected_pos"),
+                    d.get("midday_entered_pos"), d.get("midday_pos_diff"),
+                    float(d.get("midday_lower_drawer_cash") or 0.0), d.get("midday_upper_drawer_cash"),
+                    d.get("midday_closing_note"), d.get("midday_snoozed_until"),
                 ),
             )
             pulled += 1
@@ -1485,7 +1501,7 @@ class CloudDatabase:
                         for doc in ct_docs:
                             d = doc.to_dict() or {}
                             ct_id = d.get("id")
-                            if not ct_id:
+                            if not ct_id or d.get("customer_id") is None:
                                 continue
                             ct_uid = self._resolve_user_id(d.get("user_id"))
                             conn.execute(
@@ -2950,6 +2966,9 @@ class CloudDatabase:
                         )
                 valid_pid = raw_pid
 
+                item_unit_price = float(item["unit_price"])
+                item_qty = float(item["quantity"])
+                item_subtotal = round(float(item.get("subtotal", item_unit_price * item_qty)), 2)
                 conn.execute(
                     """
                     INSERT INTO sale_items (sale_id, product_id, product_name, barcode, unit_price, quantity, subtotal, unit)
@@ -2960,9 +2979,9 @@ class CloudDatabase:
                         valid_pid,
                         item["product_name"],
                         item["barcode"],
-                        float(item["unit_price"]),
-                        float(item["quantity"]),
-                        float(item["subtotal"]),
+                        item_unit_price,
+                        item_qty,
+                        item_subtotal,
                         str(item.get("unit", "adet")),
                     ),
                 )
@@ -3811,7 +3830,7 @@ class CloudDatabase:
 
         with self.db.get_connection() as conn:
             sale = conn.execute(
-                "SELECT id, sold_at, status FROM sales WHERE id = ? AND (user_id = ? OR user_id IS NULL)",
+                "SELECT id, sold_at, status, receipt_no FROM sales WHERE id = ? AND (user_id = ? OR user_id IS NULL)",
                 (numeric_sale_id, uid)
             ).fetchone()
 
@@ -4385,9 +4404,9 @@ class CloudDatabase:
                     s_row = fb_row
                     total_tx = fb_row["total_transactions"]
                     uid_filter = "1=1"
-                    top_params = [p for p in s_params[1:]]
+                    top_params = []
                     ch_uid_filter = "1=1"
-                    ch_params_extra = [p for p in s_params[1:]]
+                    ch_params_extra = []
                 else:
                     uid_filter = "(s.user_id = ? OR s.user_id IS NULL)"
                     top_params = [uid]
@@ -5275,6 +5294,87 @@ class CloudDatabase:
         day = self.get_cash_day(business_date=business_date, user_id=user_id)
         return bool(day and str(day.get("status") or "").lower() == "closed")
 
+    def build_midday_status(
+        self,
+        day: Optional[Dict[str, Any]],
+        *,
+        now_tr: Optional[datetime] = None,
+        blind_mode: bool = False,
+        trigger_hour: int = 13,
+        trigger_minute: int = 0,
+    ) -> Dict[str, Any]:
+        """Saat 13:00 öğle sonu kapama durumunu, 10 dk erteleme penceresini ve özetini hesaplar."""
+        cur = now_tr or get_turkey_now()
+        if cur.tzinfo is None:
+            cur = cur.replace(tzinfo=TURKEY_TZ)
+        cur_str = cur.strftime("%Y-%m-%d %H:%M:%S")
+        today_str = cur.strftime("%Y-%m-%d")
+
+        is_open = bool(day and str(day.get("status") or "").lower() == "open")
+        day_date = str((day or {}).get("business_date") or "")[:10]
+        is_today = (day_date == today_str) if day_date else False
+        raw_status = str((day or {}).get("midday_status") or "pending").strip().lower()
+        is_completed = (raw_status == "completed")
+        is_past_trigger = (cur.hour > trigger_hour) or (cur.hour == trigger_hour and cur.minute >= trigger_minute)
+
+        snoozed_until_raw = str((day or {}).get("midday_snoozed_until") or "").strip()
+        snooze_dt: Optional[datetime] = None
+        if snoozed_until_raw:
+            try:
+                snooze_dt = datetime.strptime(
+                    snoozed_until_raw.replace("T", " ")[:19],
+                    "%Y-%m-%d %H:%M:%S",
+                ).replace(tzinfo=TURKEY_TZ)
+            except Exception:
+                snooze_dt = None
+
+        is_snoozed = bool(snooze_dt is not None and cur < snooze_dt)
+        snooze_rem_sec = max(0, int((snooze_dt - cur).total_seconds())) if is_snoozed and snooze_dt else 0
+        should_prompt = bool(is_open and is_today and not is_completed and is_past_trigger and not is_snoozed)
+
+        lower_val = round(float((day or {}).get("midday_lower_drawer_cash") or 0.0), 2)
+        upper_raw = (day or {}).get("midday_upper_drawer_cash")
+        upper_val = round(float(upper_raw), 2) if upper_raw is not None else None
+        counted_raw = (day or {}).get("midday_counted_cash")
+        counted_val = round(float(counted_raw), 2) if counted_raw is not None else None
+        entered_pos_raw = (day or {}).get("midday_entered_pos")
+        entered_pos_val = round(float(entered_pos_raw), 2) if entered_pos_raw is not None else None
+
+        res: Dict[str, Any] = {
+            "status": "completed" if is_completed else "pending",
+            "is_completed": is_completed,
+            "trigger_hour": trigger_hour,
+            "trigger_minute": trigger_minute,
+            "is_past_trigger_time": is_past_trigger,
+            "snoozed_until": snoozed_until_raw if is_snoozed else None,
+            "is_snoozed": is_snoozed,
+            "snooze_remaining_seconds": snooze_rem_sec,
+            "should_prompt": should_prompt,
+            "server_time_tr": cur_str,
+            "closed_at": (day or {}).get("midday_closed_at"),
+            "closed_by": (day or {}).get("midday_closed_by"),
+            "closed_by_role": (day or {}).get("midday_closed_by_role"),
+            "counted_cash": counted_val,
+            "entered_pos": entered_pos_val,
+            "lower_drawer_cash": lower_val if is_completed else 0.0,
+            "upper_drawer_cash": upper_val if is_completed else None,
+            "closing_note": (day or {}).get("midday_closing_note") or "",
+        }
+        if not blind_mode:
+            exp_c = (day or {}).get("midday_expected_cash")
+            diff_c = (day or {}).get("midday_cash_diff")
+            exp_p = (day or {}).get("midday_expected_pos")
+            diff_p = (day or {}).get("midday_pos_diff")
+            res["expected_cash"] = round(float(exp_c), 2) if exp_c is not None else None
+            res["cash_diff"] = round(float(diff_c), 2) if diff_c is not None else None
+            res["expected_pos"] = round(float(exp_p), 2) if exp_p is not None else None
+            res["pos_diff"] = round(float(diff_p), 2) if diff_p is not None else None
+            res["has_difference"] = bool(
+                (diff_c is not None and abs(float(diff_c)) >= 0.005)
+                or (diff_p is not None and abs(float(diff_p)) >= 0.005)
+            )
+        return res
+
     def get_cash_summary(
         self,
         business_date: Optional[str] = None,
@@ -5284,6 +5384,7 @@ class CloudDatabase:
         entered_expenses_total: Optional[float] = None,
         pending_expenses: Optional[List[Dict[str, Any]]] = None,
         opening_amount_override: Optional[float] = None,
+        exclude_midday_transfer: bool = False,
     ) -> Dict[str, Any]:
         """Kasa özeti ve gün sonu mutabakat hesabı (genişletilebilir formül motoruyla)."""
         uid = self._resolve_user_id(user_id)
@@ -5306,6 +5407,7 @@ class CloudDatabase:
                 SELECT id, total_amount, sold_at, channel, COALESCE(payment_method, 'nakit') as payment_method,
                        COALESCE(paid_cash_amount, 0) as paid_cash_amount,
                        COALESCE(paid_pos_amount, 0) as paid_pos_amount,
+                       overpayment_mode,
                        customer_name, note, created_by
                 FROM sales
                 WHERE (user_id = ? OR user_id IS NULL)
@@ -5327,12 +5429,14 @@ class CloudDatabase:
             internet_sales_count = 0
             total_sales_count = len(sales_rows)
             for sr in sales_rows:
-                # Düzenlenmiş/nihai satış tutarı (total_amount) her zaman esas alınır
+                # Düzenlenmiş/nihai satış tutarı (total_amount) esas alınır; fazla ödeme (change/credit) modunda fiili alınan nakit/POS korunur
                 amt = round(float(sr["total_amount"] or 0.0), 2)
                 pm = str(sr["payment_method"] or "nakit").strip().lower()
                 ch = str(sr["channel"] or "magaza").strip().lower()
                 p_cash = round(float(sr["paid_cash_amount"] or 0.0), 2)
                 p_pos = round(float(sr["paid_pos_amount"] or 0.0), 2)
+                ov_mode = str(sr["overpayment_mode"] or "").strip().lower()
+                is_intentional_overpay = ov_mode in ("change", "credit")
                 if ch == "internet":
                     internet_sales += amt
                     internet_sales_count += 1
@@ -5341,8 +5445,9 @@ class CloudDatabase:
                     credit_sales += amt
                     credit_sales_count += 1
                 elif pm == "nakit":
-                    # Nakit satışta düzenlenmiş total_amount her zaman esas alınır
-                    cash_sales += amt
+                    # Fazla ödeme modunda fiili alınan nakit (örn. 300 TL); aksi halde düzenlenmiş total_amount esas alınır
+                    eff_cash = p_cash if (is_intentional_overpay and p_cash > amt + 0.005) else amt
+                    cash_sales += eff_cash
                     cash_sales_count += 1
                 elif pm in ("kart", "pos"):
                     # POS/Kart satışta düzenlenmiş total_amount her zaman esas alınır
@@ -5352,7 +5457,7 @@ class CloudDatabase:
                     eff_cash = max(0.0, p_cash)
                     eff_pos = max(0.0, p_pos)
                     paid_sum = round(eff_cash + eff_pos, 2)
-                    if paid_sum > amt + 0.005 and paid_sum > 0:
+                    if not is_intentional_overpay and paid_sum > amt + 0.005 and paid_sum > 0:
                         # Tutar sonradan aşağı düzenlendiyse nakit/POS dağılımını yeni tutara oranla
                         ratio = amt / paid_sum
                         eff_cash = round(eff_cash * ratio, 2)
@@ -5471,6 +5576,12 @@ class CloudDatabase:
         eff_counted = counted_cash if counted_cash is not None else (day.get("counted_cash") if day else None)
         eff_pos = entered_pos_total if entered_pos_total is not None else (day.get("entered_pos_total") if day else None)
         eff_exp = entered_expenses_total if entered_expenses_total is not None else (day.get("entered_expenses_total") if is_closed and day else None)
+        midday_completed = bool(day and str(day.get("midday_status") or "").lower() == "completed")
+        midday_lower_drawer = (
+            0.0
+            if (exclude_midday_transfer or not midday_completed)
+            else round(max(0.0, float((day or {}).get("midday_lower_drawer_cash") or 0.0)), 2)
+        )
 
         rec = calculate_day_reconciliation(
             opening_amount=opening_amount,
@@ -5484,6 +5595,7 @@ class CloudDatabase:
             other_cash_out=other_cash_out,
             credit_collections_cash=credit_collections_cash,
             credit_collections_pos=credit_collections_pos,
+            midday_lower_drawer_cash=midday_lower_drawer,
             counted_cash=eff_counted,
             entered_pos_total=eff_pos,
             entered_expenses_total=eff_exp,
@@ -5494,12 +5606,20 @@ class CloudDatabase:
         card_sales = round(pos_sales + internet_sales, 2)
         credit_sales_r = round(credit_sales, 2)
         total_revenue = round(rec["cash_sales"] + rec["pos_sales"] + credit_sales_r + rec["internet_sales"], 2)
+        evening_lower = day.get("lower_drawer_cash") if day else None
+        total_lower_drawer = round(
+            midday_lower_drawer + (float(evening_lower) if evening_lower is not None else 0.0),
+            2,
+        )
 
         return {
             "business_date": b_date,
             "is_open": is_open,
             "is_closed": is_closed,
             "day": day,
+            "midday": self.build_midday_status(day),
+            "midday_lower_drawer_cash": midday_lower_drawer,
+            "total_lower_drawer_cash": total_lower_drawer,
             "opening_amount": rec["opening_amount"],
             "cash_sales": rec["cash_sales"],
             "cash_sales_count": cash_sales_count,
@@ -5778,6 +5898,238 @@ class CloudDatabase:
 
         return True, f"{b_date} günü başarıyla kapatıldı ve kilitlendi.", updated
 
+    def snooze_midday_close(
+        self,
+        *,
+        business_date: Optional[str] = None,
+        minutes: int = 10,
+        user_id: Optional[int] = None,
+        actor: Optional[Dict[str, Any]] = None,
+        now_tr: Optional[datetime] = None,
+    ) -> tuple[bool, str, Optional[Dict[str, Any]]]:
+        """Öğle sonu kapama uyarısını yoğunluk nedeniyle (varsayılan 10 dakika) erteler."""
+        uid = self._resolve_user_id(user_id)
+        cur = now_tr or get_turkey_now()
+        if cur.tzinfo is None:
+            cur = cur.replace(tzinfo=TURKEY_TZ)
+        b_date = (business_date or cur.strftime("%Y-%m-%d")).strip()[:10]
+        day = self.get_cash_day(business_date=b_date, user_id=uid)
+        if not day:
+            return False, f"{b_date} günü için henüz gün açılışı yapılmamış!", None
+        if str(day.get("status") or "").lower() != "open":
+            return False, f"{b_date} günü kapalı olduğu için öğle sonu ertelenemez.", None
+        if str(day.get("midday_status") or "").lower() == "completed":
+            return False, f"{b_date} öğle sonu zaten tamamlandı.", self.build_midday_status(day, now_tr=cur)
+
+        mins = max(1, min(60, int(minutes or 10)))
+        until_dt = cur + timedelta(minutes=mins)
+        until_str = until_dt.strftime("%Y-%m-%d %H:%M:%S")
+        act = actor or {"name": "Çalışan", "role": "calisan", "user_id": uid}
+
+        with self.db.get_connection() as conn:
+            conn.execute(
+                "UPDATE cash_days SET midday_snoozed_until = ? WHERE id = ?",
+                (until_str, day["id"]),
+            )
+            log_audit(
+                action="MIDDAY_CLOSE_SNOOZED",
+                entity_type="cash_day",
+                entity_id=day["id"],
+                old_value={"midday_snoozed_until": day.get("midday_snoozed_until")},
+                new_value={"midday_snoozed_until": until_str, "minutes": mins},
+                reason=f"Yoğunluk nedeniyle öğle sonu {mins} dakika ertelendi",
+                actor=act,
+                user_id=uid,
+                conn=conn,
+            )
+
+        updated_day = self.get_cash_day(business_date=b_date, user_id=uid)
+        if updated_day:
+            self._sync_doc_to_cloud("cash_days", f"u{uid}_{b_date}", dict(updated_day))
+        blind = normalize_role(act.get("role")) != "patron"
+        return (
+            True,
+            f"⏰ Öğle sonu kapama uyarısı {mins} dakika ertelendi ({until_dt.strftime('%H:%M')} itibarıyla tekrar hatırlatılacak).",
+            self.build_midday_status(updated_day, now_tr=cur, blind_mode=blind),
+        )
+
+    def close_midday_cash(
+        self,
+        *,
+        counted_cash: float,
+        lower_drawer_cash: float,
+        upper_drawer_cash: Optional[float] = None,
+        entered_pos_total: Optional[float] = None,
+        business_date: Optional[str] = None,
+        closing_note: str = "",
+        confirm_insist: bool = False,
+        user_id: Optional[int] = None,
+        actor: Optional[Dict[str, Any]] = None,
+    ) -> tuple[bool, str, Optional[Dict[str, Any]]]:
+        """Öğle sonu kör kasa sayımını ve 100/200 ₺ banknotların alt çekmeceye bırakılmasını kaydeder.
+        Gün 'open' kalmaya devam eder; akşam gün sonu çalışan tarafından eskisi gibi alınır."""
+        clean_counted = round(float(counted_cash), 2)
+        clean_lower = round(float(lower_drawer_cash), 2)
+        if clean_counted < 0 or clean_lower < 0:
+            return False, "Sayılan nakit ve alt çekmece tutarı negatif olamaz!", None
+        if clean_lower > clean_counted + 0.01:
+            return False, "Alt çekmeceye konulan bütün para, kasadaki toplam sayılan nakiti aşamaz!", None
+        if upper_drawer_cash is not None:
+            clean_upper = round(float(upper_drawer_cash), 2)
+            if clean_upper < 0:
+                return False, "Üst çekmecede kalan bozuk para negatif olamaz!", None
+            if abs((clean_lower + clean_upper) - clean_counted) > 0.05:
+                return (
+                    False,
+                    f"Alt çekmeceye konulan ({clean_lower:.2f} ₺) ile üst çekmecede kalan ({clean_upper:.2f} ₺) toplamı, sayılan nakite ({clean_counted:.2f} ₺) eşit olmalıdır!",
+                    None,
+                )
+        else:
+            clean_upper = max(0.0, round(clean_counted - clean_lower, 2))
+
+        clean_pos: Optional[float] = None
+        if entered_pos_total is not None:
+            clean_pos = round(float(entered_pos_total), 2)
+            if clean_pos < 0:
+                return False, "POS ara toplamı negatif olamaz!", None
+
+        uid = self._resolve_user_id(user_id)
+        b_date = (business_date or get_turkey_now_str("%Y-%m-%d")).strip()[:10]
+        day = self.get_cash_day(business_date=b_date, user_id=uid)
+        if not day:
+            return False, f"{b_date} günü için henüz sabah kasa açılışı yapılmamış!", None
+        if str(day.get("status") or "").lower() == "closed":
+            return False, f"{b_date} günü zaten kapatılmış!", None
+        if str(day.get("midday_status") or "").lower() == "completed":
+            return False, f"{b_date} için öğle sonu kapama zaten tamamlanmış!", None
+
+        act = actor or {"name": "Patron", "role": "patron", "user_id": uid}
+        closed_by = str(act.get("name") or "Patron")
+        closed_by_role = normalize_role(act.get("role"))
+        clean_note = str(closing_note or "").strip()
+
+        # Öğle anındaki mutabakatı hesapla (alt çekmeceye transfer öncesi tam kasa ile)
+        midday_rec = self.get_cash_summary(
+            business_date=b_date,
+            user_id=uid,
+            counted_cash=clean_counted,
+            entered_pos_total=clean_pos,
+            exclude_midday_transfer=True,
+        )
+        comp = midday_rec["comparison"]
+        cash_diff = comp["cash"]["diff"]
+        pos_diff = comp["pos"]["diff"]
+        has_diff = bool(
+            (cash_diff is not None and abs(float(cash_diff)) >= 0.005)
+            or (pos_diff is not None and abs(float(pos_diff)) >= 0.005)
+        )
+        if has_diff and len(clean_note) < 3:
+            if confirm_insist:
+                clean_note = "Çalışan öğle tekrar sayım sonrası aynı tutarları onayladı"
+            else:
+                return (
+                    False,
+                    "⚠️ Öğle kasa sayımında fark tespit edildiği için açıklama notu girilmesi zorunludur!",
+                    midday_rec,
+                )
+
+        now = get_turkey_now_str()
+        with self.db.get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE cash_days
+                SET midday_status = 'completed',
+                    midday_closed_at = ?,
+                    midday_closed_by = ?,
+                    midday_closed_by_role = ?,
+                    midday_expected_cash = ?,
+                    midday_counted_cash = ?,
+                    midday_cash_diff = ?,
+                    midday_expected_pos = ?,
+                    midday_entered_pos = ?,
+                    midday_pos_diff = ?,
+                    midday_lower_drawer_cash = ?,
+                    midday_upper_drawer_cash = ?,
+                    midday_closing_note = ?,
+                    midday_snoozed_until = NULL
+                WHERE id = ?
+                """,
+                (
+                    now,
+                    closed_by,
+                    closed_by_role,
+                    comp["cash"]["system"],
+                    clean_counted,
+                    cash_diff,
+                    comp["pos"]["system"],
+                    clean_pos,
+                    pos_diff,
+                    clean_lower,
+                    clean_upper,
+                    clean_note,
+                    day["id"],
+                ),
+            )
+            log_audit(
+                action="MIDDAY_CASH_CLOSE",
+                entity_type="cash_day",
+                entity_id=day["id"],
+                old_value={"midday_status": day.get("midday_status") or "pending", "business_date": b_date},
+                new_value={
+                    "midday_status": "completed",
+                    "midday_closed_at": now,
+                    "midday_closed_by": closed_by,
+                    "midday_expected_cash": comp["cash"]["system"],
+                    "midday_counted_cash": clean_counted,
+                    "midday_cash_diff": cash_diff,
+                    "midday_expected_pos": comp["pos"]["system"],
+                    "midday_entered_pos": clean_pos,
+                    "midday_pos_diff": pos_diff,
+                    "midday_lower_drawer_cash": clean_lower,
+                    "midday_upper_drawer_cash": clean_upper,
+                    "midday_closing_note": clean_note,
+                },
+                reason=clean_note or f"{b_date} öğle sonu kapama — Alt çekmece: {clean_lower:.2f} ₺",
+                actor=act,
+                user_id=uid,
+                conn=conn,
+            )
+            if has_diff:
+                log_audit(
+                    action="MIDDAY_DISCREPANCY_ALERT",
+                    entity_type="cash_day",
+                    entity_id=day["id"],
+                    old_value=None,
+                    new_value={
+                        "business_date": b_date,
+                        "closed_by": closed_by,
+                        "midday_cash_diff": cash_diff,
+                        "midday_pos_diff": pos_diff,
+                        "midday_lower_drawer_cash": clean_lower,
+                        "midday_closing_note": clean_note,
+                    },
+                    reason=f"Öğle sonu sayım farkı ({closed_by}): Nakit {cash_diff:+.2f} ₺",
+                    actor=act,
+                    user_id=uid,
+                    conn=conn,
+                )
+
+        updated_summary = self.get_cash_summary(business_date=b_date, user_id=uid)
+        if updated_summary.get("day"):
+            self._sync_doc_to_cloud("cash_days", f"u{uid}_{b_date}", dict(updated_summary["day"]))
+
+        result_payload = {
+            "summary": updated_summary,
+            "midday_reconciliation": midday_rec,
+            "midday": updated_summary.get("midday"),
+            "has_difference": has_diff,
+        }
+        return (
+            True,
+            f"☀️ {b_date} öğle sonu tamamlandı! Alt çekmeceye {clean_lower:.2f} ₺ (100/200 ₺) kaydedildi, gün satışa açık devam ediyor.",
+            result_payload,
+        )
+
     def get_discrepancy_report(
         self,
         user_id: Optional[Union[int, str]] = None,
@@ -5857,7 +6209,10 @@ class CloudDatabase:
                 conn=conn,
             )
 
-        return True, f"{b_date} günü Patron yetkisiyle yeniden açıldı ve denetim kaydına işlendi.", self.get_cash_day(b_date, uid)
+        reopened_day = self.get_cash_day(b_date, uid)
+        if reopened_day:
+            self._sync_doc_to_cloud("cash_days", f"u{uid}_{b_date}", dict(reopened_day))
+        return True, f"{b_date} günü Patron yetkisiyle yeniden açıldı ve denetim kaydına işlendi.", reopened_day
 
     # ════════════════════════════════════════════════════════════════════
     # TAHSİLAT VE KASA HAREKETLERİ (SOFT-CANCEL + AUDIT LOG)

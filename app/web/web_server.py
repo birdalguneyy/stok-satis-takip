@@ -1995,6 +1995,25 @@ def handle_expenses():
         )
         if ok:
             notify_data_change(user_id)
+            try:
+                exp_id = exp.get("id") if isinstance(exp, dict) else int(time.time() * 1000)
+                pm_lbl = "POS / Kart" if str(payment_method or "nakit").strip().lower() in ("kart", "pos") else "Nakit"
+                exp_title_txt = str(title or "").strip() or str(category or "Gider")
+                note_part = f"\nNot: {str(note).strip()}" if str(note or "").strip() else ""
+                _exp_kwargs = {
+                    "title": f"🧾 Yeni Gider — {amount:.2f} ₺",
+                    "body": f"{exp_title_txt} ({category} / {pm_lbl})\nKaydeden: {actor.get('name', 'Kullanıcı')}{note_part}",
+                    "url": "/",
+                    "tag": f"expense-added-{exp_id}",
+                    "user_id": user_id,
+                    "event_id": f"expense:{user_id}:{exp_id}",
+                }
+                if is_real_push_allowed():
+                    threading.Thread(target=send_push_to_all, kwargs=_exp_kwargs, daemon=True).start()
+                else:
+                    send_push_to_all(**_exp_kwargs)
+            except Exception as _e_push:
+                logger.debug(f"Gider bildirimi gönderim uyarısı: {_e_push}")
         return jsonify({"ok": ok, "message": msg, "expense": exp}), (200 if ok else 400)
 
     start_date = request.args.get("start_date")
@@ -2051,11 +2070,13 @@ def get_cash_day_status():
         return jsonify({"ok": False, "forbidden": True, "message": "🚫 Geçmiş gün kasa bilgisi için Patron yetkisi gerekir."}), 403
     day = cloud_db.get_cash_day(business_date=req_date, user_id=user_id)
     carryover = cloud_db.get_previous_cash_carryover(business_date=req_date, user_id=user_id)
+    midday = cloud_db.build_midday_status(day, blind_mode=(actor["role"] != "patron"))
     return jsonify({
         "ok": True,
         "business_date": req_date,
         "is_open": bool(day and day.get("status") == "open"),
         "day": day,
+        "midday": midday,
         "carryover": carryover,
     })
 
@@ -2254,6 +2275,8 @@ def get_cash_day_summary_route():
         return jsonify({"ok": False, "forbidden": True, "message": "🚫 Geçmiş gün kasa özetini sadece Patron görüntüleyebilir."}), 403
 
     summary = cloud_db.get_cash_summary(business_date=req_date, user_id=user_id)
+    if actor["role"] != "patron" and isinstance(summary, dict):
+        summary["midday"] = cloud_db.build_midday_status(summary.get("day"), blind_mode=True)
     return jsonify({"ok": True, "summary": summary, "role": actor["role"]})
 
 
@@ -2340,6 +2363,23 @@ def handle_cash_movements():
         )
         if ok:
             notify_data_change(user_id)
+            if category == "patron_cekis":
+                try:
+                    mov_id = rec.get("id") if isinstance(rec, dict) else int(time.time() * 1000)
+                    _pw_kwargs = {
+                        "title": f"💸 Patron Nakit Aldı — {val_check['value']:.2f} ₺",
+                        "body": f"Kasadan {val_check['value']:.2f} ₺ patron nakit çıkışı yapıldı.\nKaydeden: {actor.get('name', 'Kullanıcı')}\nAçıklama: {desc_check['value']}",
+                        "url": "/",
+                        "tag": f"patron-withdraw-{mov_id}",
+                        "user_id": user_id,
+                        "event_id": f"patron_withdraw:{user_id}:{mov_id}",
+                    }
+                    if is_real_push_allowed():
+                        threading.Thread(target=send_push_to_all, kwargs=_pw_kwargs, daemon=True).start()
+                    else:
+                        send_push_to_all(**_pw_kwargs)
+                except Exception as _e_pw:
+                    logger.debug(f"Patron nakit çekim bildirimi uyarısı: {_e_pw}")
         return jsonify({"ok": ok, "message": msg, "movement": rec}), (200 if ok else 400)
 
     # GET
@@ -2757,10 +2797,18 @@ def close_cash_day_route():
                 f"Nakit: Sist {_tl(exp_cash)} / Say {_tl(cnt_cash)} (Fark: {c_diff:+.2f} ₺)",
                 f"POS: Sist {_tl(exp_pos)} / Gir {_tl(ent_pos)} (Fark: {p_diff:+.2f} ₺)",
             ]
+            midday_lower = float(s.get("midday_lower_drawer_cash") or 0.0)
             if s.get("upper_drawer_cash") is not None or s.get("lower_drawer_cash") is not None:
-                lines.append(
-                    f"Alt Çekmece: {_tl(s.get('lower_drawer_cash'))} | Üst Çekmece: {_tl(s.get('upper_drawer_cash'))}"
-                )
+                if midday_lower > 0.005:
+                    tot_lower = float(s.get("total_lower_drawer_cash") or (midday_lower + float(s.get("lower_drawer_cash") or 0.0)))
+                    lines.append(
+                        f"Alt Çekmece: Öğle {_tl(midday_lower)} + Akşam {_tl(s.get('lower_drawer_cash'))} = TOPLAM {_tl(tot_lower)}"
+                    )
+                    lines.append(f"Üst Çekmece (Yarına Devir): {_tl(s.get('upper_drawer_cash'))}")
+                else:
+                    lines.append(
+                        f"Alt Çekmece: {_tl(s.get('lower_drawer_cash'))} | Üst Çekmece: {_tl(s.get('upper_drawer_cash'))}"
+                    )
             c_note = str(day_d.get("closing_note") or "").strip()
             if c_note:
                 lines.append(f"Not: {c_note}")
@@ -2791,6 +2839,312 @@ def close_cash_day_route():
         "message": msg,
         "reconciliation": summary,
         "patron_notification": patron_notification,
+    }), (200 if ok else 400)
+
+
+@app.route("/api/cash-day/midday/snooze", methods=["POST"])
+def snooze_midday_cash_route():
+    """Öğle sonu kapama uyarısını yoğunluk nedeniyle 10 dakika erteler."""
+    denied = enforce_permission("cash_day:close", "MIDDAY_CLOSE_SNOOZE")
+    if denied:
+        return denied
+    user_id = get_current_user_id()
+    actor = get_current_actor()
+    data = request.get_json(silent=True) or {}
+    today_str = get_turkey_now_str("%Y-%m-%d")
+    b_date = str(data.get("business_date") or today_str).strip()[:10]
+    try:
+        minutes = int(data.get("minutes", 10))
+    except (ValueError, TypeError):
+        minutes = 10
+
+    ok, msg, midday = cloud_db.snooze_midday_close(
+        business_date=b_date,
+        minutes=minutes,
+        user_id=user_id,
+        actor=actor,
+    )
+    return jsonify({"ok": ok, "message": msg, "midday": midday}), (200 if ok else 400)
+
+
+@app.route("/api/cash-day/midday/check-blind", methods=["POST"])
+def check_blind_midday_cash_route():
+    """Öğle sonu kör kasa sayımı: çalışana beklenen tutarı göstermeden açık/fazlalık kontrolü yapar."""
+    denied = enforce_permission("cash_day:close", "MIDDAY_CLOSE_BLIND_CHECK")
+    if denied:
+        return denied
+    user_id = get_current_user_id()
+    actor = get_current_actor()
+    data = request.get_json(silent=True) or {}
+    today_str = get_turkey_now_str("%Y-%m-%d")
+    b_date = str(data.get("business_date") or today_str).strip()[:10]
+    if b_date != today_str and not has_permission(actor["role"], "day:reopen"):
+        return jsonify({"ok": False, "forbidden": True, "message": "🚫 Çalışan sadece bugünün öğle sonunu alabilir."}), 403
+
+    try:
+        c_cash = float(data.get("counted_cash"))
+    except (ValueError, TypeError):
+        return jsonify({"ok": False, "message": "Lütfen kasadaki toplam nakit tutarını sayısal olarak giriniz!"}), 400
+    if c_cash < 0:
+        return jsonify({"ok": False, "message": "Sayılan nakit negatif olamaz!"}), 400
+
+    raw_pos = data.get("entered_pos_total")
+    e_pos: Optional[float] = None
+    if raw_pos is not None and str(raw_pos).strip() != "":
+        try:
+            e_pos = float(raw_pos)
+        except (ValueError, TypeError):
+            return jsonify({"ok": False, "message": "POS ara toplamı geçersiz!"}), 400
+        if e_pos < 0:
+            return jsonify({"ok": False, "message": "POS ara toplamı negatif olamaz!"}), 400
+
+    summary = cloud_db.get_cash_summary(
+        business_date=b_date,
+        user_id=user_id,
+        counted_cash=c_cash,
+        entered_pos_total=e_pos,
+        exclude_midday_transfer=True,
+    )
+    cash_cmp = summary["comparison"]["cash"]
+    pos_cmp = summary["comparison"]["pos"]
+    cash_has_diff = cash_cmp["diff"] is not None and abs(float(cash_cmp["diff"])) >= 0.005
+    pos_has_diff = (e_pos is not None) and pos_cmp["diff"] is not None and abs(float(pos_cmp["diff"])) >= 0.005
+    has_diff = bool(cash_has_diff or pos_has_diff)
+
+    warnings = []
+    if cash_cmp["status"] == "shortage":
+        warnings.append(f"Nakit kasada {abs(float(cash_cmp['diff'])):.2f} ₺ AÇIK (eksik) var")
+    elif cash_cmp["status"] == "surplus":
+        warnings.append(f"Nakit kasada +{float(cash_cmp['diff']):.2f} ₺ FAZLALIK var")
+    if e_pos is not None:
+        if pos_cmp["status"] == "shortage":
+            warnings.append(f"POS ara toplamında {abs(float(pos_cmp['diff'])):.2f} ₺ AÇIK (eksik) var")
+        elif pos_cmp["status"] == "surplus":
+            warnings.append(f"POS ara toplamında +{float(pos_cmp['diff']):.2f} ₺ FAZLALIK var")
+
+    insist = bool(data.get("insist", False))
+    if has_diff:
+        if insist:
+            emp_msg = "📲 Öğle sayımınız patrona bildirilerek kaydedilecek. Lütfen şimdi tüm 100 ₺ ve 200 ₺ bütün paraları alt çekmeceye koyunuz!"
+        else:
+            emp_msg = f"⚠️ Öğle kasa kontrolünde fark tespit edildi: {', '.join(warnings)}. Lütfen kasadaki parayı tekrar sayıp kontrol ediniz!"
+        try:
+            c_diff = float(cash_cmp["diff"] or 0.0)
+            diff_parts = []
+            if abs(c_diff) >= 0.01:
+                diff_parts.append(f"Nakit {c_diff:+.2f} ₺ ({'Eksik' if c_diff < 0 else 'Fazla'})")
+            if e_pos is not None and pos_cmp["diff"] is not None and abs(float(pos_cmp["diff"])) >= 0.01:
+                p_diff = float(pos_cmp["diff"])
+                diff_parts.append(f"POS {p_diff:+.2f} ₺ ({'Eksik' if p_diff < 0 else 'Fazla'})")
+            _mchk_kwargs = {
+                "title": "🚨 Öğle Sonu Sayımda Fark Uyarısı!" if not insist else "🚨 Çalışan Farklı Öğle Sayımını Onayladı!",
+                "body": f"{actor['name']}: Öğle kontrolünde {', '.join(diff_parts)} fark tespit edildi (Sayılan Nakit: {c_cash:.2f} ₺).",
+                "url": f"/?open=day-close-slip&date={b_date}",
+                "tag": f"midday-check-diff-{b_date}",
+                "user_id": user_id,
+                "event_id": f"midday_check_diff:{user_id}:{b_date}:{'insist' if insist else 'check'}:{c_cash}:{e_pos}",
+                "coalesce_key": f"midday_check_diff:{user_id}:{b_date}",
+                "coalesce_window_sec": 60,
+            }
+            if is_real_push_allowed():
+                threading.Thread(target=send_push_to_all, kwargs=_mchk_kwargs, daemon=True).start()
+            else:
+                send_push_to_all(**_mchk_kwargs)
+        except Exception:
+            pass
+    else:
+        emp_msg = "✅ Öğle kasa sayımınız tam tutuyor! Lütfen şimdi tüm 100 ₺ ve 200 ₺ bütün paraları alt çekmeceye koyunuz."
+
+    return jsonify({
+        "ok": True,
+        "has_difference": has_diff,
+        "insisted": insist,
+        "cash_status": cash_cmp["status"],
+        "cash_diff": cash_cmp["diff"],
+        "pos_status": pos_cmp["status"] if e_pos is not None else "skipped",
+        "pos_diff": pos_cmp["diff"] if e_pos is not None else None,
+        "employee_message": emp_msg,
+    })
+
+
+@app.route("/api/cash-day/midday/close", methods=["POST"])
+def close_midday_cash_route():
+    """Öğle sonu kapamasını tamamlar, alt çekmeceye konulan 100/200 ₺ tutarını kaydeder ve Patron'a bildirim yollar."""
+    denied = enforce_permission("cash_day:close", "MIDDAY_CASH_CLOSE")
+    if denied:
+        return denied
+    user_id = get_current_user_id()
+    actor = get_current_actor()
+    data = request.get_json(silent=True) or {}
+    today_str = get_turkey_now_str("%Y-%m-%d")
+    b_date = str(data.get("business_date") or data.get("date") or today_str).strip()[:10]
+    if b_date != today_str and not has_permission(actor["role"], "day:reopen"):
+        log_unauthorized_attempt(
+            action="PAST_MIDDAY_CLOSE",
+            resource="POST /api/cash-day/midday/close",
+            actor=actor,
+            user_id=user_id,
+            ip_address=actor.get("ip_address"),
+            details={"requested_date": b_date},
+            db=cloud_db.db,
+        )
+        return jsonify({"ok": False, "forbidden": True, "message": "🚫 Çalışan sadece bugünün öğle sonu kapamasını yapabilir."}), 403
+
+    confirm_high = bool(data.get("confirm_high_amount", False))
+    cash_val = validate_monetary_amount(
+        data.get("counted_cash"),
+        field_label="Öğle sayılan nakit",
+        allow_zero=True,
+        confirm_high_amount=confirm_high,
+    )
+    if not cash_val["ok"]:
+        return jsonify({
+            "ok": False,
+            "message": cash_val["message"],
+            "requires_confirmation": cash_val["requires_confirmation"],
+        }), (409 if cash_val["requires_confirmation"] else 400)
+
+    lower_val = validate_monetary_amount(
+        data.get("lower_drawer_cash"),
+        field_label="Alt çekmeceye konulan 100/200 ₺ bütün para",
+        allow_zero=True,
+        confirm_high_amount=confirm_high,
+    )
+    if not lower_val["ok"]:
+        return jsonify({
+            "ok": False,
+            "message": lower_val["message"],
+            "requires_confirmation": lower_val["requires_confirmation"],
+        }), (409 if lower_val["requires_confirmation"] else 400)
+
+    raw_upper = data.get("upper_drawer_cash")
+    upper_val = None
+    if raw_upper is not None and str(raw_upper).strip() != "":
+        up_chk = validate_monetary_amount(
+            raw_upper,
+            field_label="Üst çekmecede kalan bozuk para",
+            allow_zero=True,
+            confirm_high_amount=confirm_high,
+        )
+        if not up_chk["ok"]:
+            return jsonify({
+                "ok": False,
+                "message": up_chk["message"],
+                "requires_confirmation": up_chk["requires_confirmation"],
+            }), (409 if up_chk["requires_confirmation"] else 400)
+        upper_val = up_chk["value"]
+
+    raw_pos = data.get("entered_pos_total")
+    pos_val = None
+    if raw_pos is not None and str(raw_pos).strip() != "":
+        pos_chk = validate_monetary_amount(
+            raw_pos,
+            field_label="Öğle POS ara toplamı",
+            allow_zero=True,
+            confirm_high_amount=confirm_high,
+        )
+        if not pos_chk["ok"]:
+            return jsonify({
+                "ok": False,
+                "message": pos_chk["message"],
+                "requires_confirmation": pos_chk["requires_confirmation"],
+            }), (409 if pos_chk["requires_confirmation"] else 400)
+        pos_val = pos_chk["value"]
+
+    ok, msg, payload = cloud_db.close_midday_cash(
+        counted_cash=cash_val["value"],
+        lower_drawer_cash=lower_val["value"],
+        upper_drawer_cash=upper_val,
+        entered_pos_total=pos_val,
+        business_date=b_date,
+        closing_note=str(data.get("closing_note") or "").strip(),
+        confirm_insist=bool(data.get("confirm_insist", False)),
+        user_id=user_id,
+        actor=actor,
+    )
+    patron_notification = None
+    if ok and isinstance(payload, dict):
+        notify_data_change(user_id)
+        try:
+            pref_enabled = True
+            try:
+                pref_data = ops_security_service.get_notification_preferences(user_id)
+                pref_enabled = bool((pref_data.get("preferences") or {}).get("midday_close", True))
+            except Exception:
+                pref_enabled = True
+
+            s = payload.get("summary") or {}
+            mrec = payload.get("midday_reconciliation") or {}
+            day_d = s.get("day") or {}
+            has_diff = bool(payload.get("has_difference"))
+            closed_by = str(day_d.get("midday_closed_by") or actor.get("name") or "Çalışan")
+            closed_at = str(day_d.get("midday_closed_at") or get_turkey_now_str())
+            closed_hhmm = closed_at.split(" ")[1][:5] if " " in closed_at else closed_at[-8:-3]
+
+            m_lower = float(day_d.get("midday_lower_drawer_cash") or 0.0)
+            m_upper = float(day_d.get("midday_upper_drawer_cash") or 0.0)
+            m_exp_cash = float(day_d.get("midday_expected_cash") or 0.0)
+            m_cnt_cash = float(day_d.get("midday_counted_cash") or 0.0)
+            m_c_diff = float(day_d.get("midday_cash_diff") or 0.0)
+            m_ent_pos = day_d.get("midday_entered_pos")
+            m_exp_pos = float(day_d.get("midday_expected_pos") or 0.0)
+            m_p_diff = float(day_d.get("midday_pos_diff") or 0.0)
+
+            def _tl_m(v: Any) -> str:
+                return f"{float(v or 0.0):,.2f} ₺".replace(",", "X").replace(".", ",").replace("X", ".")
+
+            lines = [
+                f"📅 {b_date} {closed_hhmm} • Yapan: {closed_by}",
+                f"⬇️ ALT ÇEKMECEYE KONULAN (100/200 ₺): {_tl_m(m_lower)}",
+                f"🪙 Üst Çekmecede Kalan Bozuk: {_tl_m(m_upper)}",
+                f"💵 Öğle Kasa: Sist {_tl_m(m_exp_cash)} / Say {_tl_m(m_cnt_cash)} (Fark: {m_c_diff:+.2f} ₺)",
+            ]
+            if m_ent_pos is not None:
+                lines.append(
+                    f"💳 Öğle POS: Sist {_tl_m(m_exp_pos)} / Gir {_tl_m(m_ent_pos)} (Fark: {m_p_diff:+.2f} ₺)"
+                )
+            lines.append(
+                f"📊 Öğleye Kadar Ciro: {_tl_m(mrec.get('total_revenue'))} (Nakit: {_tl_m(mrec.get('cash_sales'))} | POS: {_tl_m(mrec.get('pos_sales'))})"
+            )
+            c_note = str(day_d.get("midday_closing_note") or "").strip()
+            if c_note:
+                lines.append(f"Not: {c_note}")
+
+            push_title = (
+                f"🚨 Öğle Sonu (Fark Var) — Alt Çekmece: {_tl_m(m_lower)}"
+                if has_diff
+                else f"☀️ Öğle Sonu Alındı — Alt Çekmece: {_tl_m(m_lower)}"
+            )
+            push_body = "\n".join(lines)
+            patron_notification = {"title": push_title, "body": push_body}
+            if pref_enabled:
+                _md_kwargs = {
+                    "title": push_title,
+                    "body": push_body,
+                    "url": f"/?open=day-close-slip&date={b_date}",
+                    "tag": f"midday-close-{b_date}",
+                    "user_id": user_id,
+                    "event_id": f"midday_close:{user_id}:{b_date}:{closed_at}",
+                }
+                if is_real_push_allowed():
+                    threading.Thread(target=send_push_to_all, kwargs=_md_kwargs, daemon=True).start()
+                else:
+                    send_push_to_all(**_md_kwargs)
+        except Exception:
+            pass
+
+    resp_summary = payload.get("summary") if isinstance(payload, dict) else None
+    resp_midday = payload.get("midday") if isinstance(payload, dict) else None
+    if actor["role"] != "patron" and isinstance(resp_summary, dict):
+        resp_midday = cloud_db.build_midday_status(resp_summary.get("day"), blind_mode=True)
+        resp_summary["midday"] = resp_midday
+
+    return jsonify({
+        "ok": ok,
+        "message": msg,
+        "midday": resp_midday,
+        "summary": resp_summary if actor["role"] == "patron" else None,
+        "patron_notification": patron_notification if actor["role"] == "patron" else None,
     }), (200 if ok else 400)
 
 
@@ -2991,6 +3345,22 @@ def pos_quick_patron_withdraw_route():
     )
     if ok:
         notify_data_change(user_id)
+        try:
+            mov_id = mov.get("id") if isinstance(mov, dict) else int(time.time() * 1000)
+            _pw_kwargs = {
+                "title": f"💸 Patron Nakit Aldı — {val_check['value']:.2f} ₺",
+                "body": f"Kasadan {val_check['value']:.2f} ₺ patron nakit çıkışı yapıldı.\nKaydeden: {actor.get('name', 'Kullanıcı')}\nAçıklama: {desc}",
+                "url": "/",
+                "tag": f"patron-withdraw-{mov_id}",
+                "user_id": user_id,
+                "event_id": f"patron_withdraw:{user_id}:{mov_id}",
+            }
+            if is_real_push_allowed():
+                threading.Thread(target=send_push_to_all, kwargs=_pw_kwargs, daemon=True).start()
+            else:
+                send_push_to_all(**_pw_kwargs)
+        except Exception as _e_pw2:
+            logger.debug(f"POS patron nakit çekim bildirimi uyarısı: {_e_pw2}")
     return jsonify({"ok": ok, "message": msg, "movement": mov}), (200 if ok else 400)
 
 

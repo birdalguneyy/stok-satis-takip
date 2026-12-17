@@ -382,6 +382,7 @@ class TestGallusDesktopPlatform(unittest.TestCase):
                 os.environ["GALLUS_DISABLE_FIREBASE_AUTO_INIT"] = orig_disable
 
         # 2. Daily sequential receipt numbers on 2026-12-14 -> 141201, 141202, 141203
+        self.client.post("/api/cash-day/open", headers=self.patron_headers, json={"business_date": "2026-12-14", "opening_amount": 0})
         item_payload = [{"product_id": 901, "product_name": "Kedi Maması 15kg", "barcode": "8690901", "unit_price": 1500.0, "quantity": 1, "subtotal": 1500.0, "unit": "adet"}]
         r1 = self.client.post("/api/sales", headers=self.patron_headers, json={
             "items": item_payload, "payment_method": "nakit", "sold_at": "2026-12-14 10:00:00", "idempotency_key": "rno-1"

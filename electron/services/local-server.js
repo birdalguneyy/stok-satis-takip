@@ -439,6 +439,7 @@ class LocalDesktopServer {
       } else if (
         pathname === '/api/categories' ||
         pathname === '/api/cash-day/status' ||
+        pathname === '/api/cash-day/summary' ||
         pathname === '/api/sales/recent' ||
         pathname === '/api/gate/status' ||
         pathname === '/api/info'

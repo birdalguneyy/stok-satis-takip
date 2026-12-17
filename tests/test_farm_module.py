@@ -39,7 +39,14 @@ class TestFarmModule(unittest.TestCase):
                 cls.cloud_db.ensure_firebase = cls._orig_ensure_firebase
             if hasattr(cls, "_orig_firestore_db"):
                 cls.cloud_db.firestore_db = cls._orig_firestore_db
-        Database.reset_instance()
+        restored_db = Database.reset_instance()
+        if hasattr(cls, "cloud_db"):
+            cls.cloud_db.db = restored_db
+        try:
+            from app.web import web_server as _ws
+            _ws.cloud_db.db = restored_db
+        except Exception:
+            pass
         if hasattr(cls, "test_db_path") and cls.test_db_path.exists():
             try:
                 cls.test_db_path.unlink()
@@ -378,7 +385,8 @@ class TestFarmModule(unittest.TestCase):
         self.assertEqual(egg_mirror["source"], "Dükkan")
         self.assertEqual(egg_mirror["box_count"], 2.0)
         self.assertEqual(egg_mirror["total_amount"], 300.0)
-        self.assertIn(f"Fiş #{shop_sale_id}", egg_mirror["note"])
+        shop_disp_no = shop_sale.get("receipt_no") or str(shop_sale_id)
+        self.assertIn(f"Fiş #{shop_disp_no}", egg_mirror["note"])
 
         # 6. Dükkan satış tarihi güncellendiğinde çiftlikteki kaydın da tarihi güncellenmelidir
         ok_upd, _ = self.cloud_db.update_sale_datetime(shop_sale_id, "2026-10-08 14:45:00")

@@ -234,10 +234,11 @@ def create_desktop_blueprint(
         if denied:
             return denied
         data = request.get_json(silent=True) or {}
+        adj_type = str(data.get("adjustment_type") or "").strip().lower()
         chk = validate_monetary_amount(
             data.get("amount"),
             field_label="Borç düzenleme tutarı",
-            allow_zero=False,
+            allow_zero=(adj_type == "set_balance"),
             confirm_high_amount=bool(data.get("confirm_high_amount", False)),
         )
         if not chk["ok"]:

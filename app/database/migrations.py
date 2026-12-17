@@ -3,7 +3,7 @@ from pathlib import Path
 from app.database.connection import Database
 from app.database.seed_data import seed_demo_products
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 DEFAULT_CATEGORIES = ("Genel", "Gıda", "İçecek", "Temizlik", "Elektronik")
 
@@ -115,6 +115,21 @@ def _ensure_security_infrastructure(conn) -> None:
         ("reopened_at", "TEXT"),
         ("reopened_by", "TEXT"),
         ("reopen_reason", "TEXT"),
+        # Öğle Sonu Kapama (günde 2 gün sonu: 13:00 öğle sonu + akşam gün sonu)
+        ("midday_status", "TEXT NOT NULL DEFAULT 'pending'"),
+        ("midday_closed_at", "TEXT"),
+        ("midday_closed_by", "TEXT"),
+        ("midday_closed_by_role", "TEXT"),
+        ("midday_expected_cash", "REAL"),
+        ("midday_counted_cash", "REAL"),
+        ("midday_cash_diff", "REAL"),
+        ("midday_expected_pos", "REAL"),
+        ("midday_entered_pos", "REAL"),
+        ("midday_pos_diff", "REAL"),
+        ("midday_lower_drawer_cash", "REAL NOT NULL DEFAULT 0"),
+        ("midday_upper_drawer_cash", "REAL"),
+        ("midday_closing_note", "TEXT"),
+        ("midday_snoozed_until", "TEXT"),
     ):
         _ensure_column(conn, "cash_days", col, col_def)
 

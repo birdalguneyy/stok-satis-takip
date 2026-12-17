@@ -722,6 +722,15 @@ class SqliteOfflineStore {
       }
       const seq = String(r.id || 1).padStart(2, '0');
       const items = Array.isArray(payload.items) ? payload.items : [];
+      const calcFallbackTotal = Math.round(
+        items.reduce((acc, it) => {
+          const sub = it.subtotal != null ? Number(it.subtotal) : Number(it.unit_price || 0) * Number(it.quantity || 1);
+          return acc + (Number.isFinite(sub) ? sub : 0);
+        }, 0) * 100
+      ) / 100;
+      const resolvedTotal = payload.total_amount != null && Number.isFinite(Number(payload.total_amount))
+        ? Math.round(Number(payload.total_amount) * 100) / 100
+        : calcFallbackTotal;
       return {
         id: null,
         offline_queue_id: r.id,
@@ -736,8 +745,8 @@ class SqliteOfflineStore {
         payment_method: payload.payment_method || 'nakit',
         customer_id: payload.customer_id || null,
         customer_name: payload.customer_name || null,
-        total_amount: Number(payload.total_amount || 0),
-        item_count: items.reduce((acc, it) => acc + Number(it.quantity || 1), 0) || items.length || 1,
+        total_amount: resolvedTotal,
+        item_count: items.length || 1,
         note: payload.note || 'Kuyrukta Bekleyen Satış',
         items,
         synced_to_cloud: 0

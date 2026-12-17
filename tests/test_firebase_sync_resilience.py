@@ -116,13 +116,14 @@ class TestFirebaseSyncResilience(unittest.TestCase):
             ],
         }
         self.mock_firestore.collection.return_value.stream.return_value = [mock_doc]
+        self.mock_firestore.collection.return_value.where.return_value = self.mock_firestore.collection.return_value
 
         # Ensure SQLite has no sales (simulating fresh container)
         with self.db.get_connection() as conn:
             conn.execute("DELETE FROM sale_items")
             conn.execute("DELETE FROM sales")
 
-        count = self.cloud_db.pull_all_from_firebase(user_id=1)
+        count = self.cloud_db.pull_all_from_firebase(user_id=1, recent_only=False)
         self.assertGreater(count, 0)
 
         # Verify sale in SQLite
@@ -161,6 +162,7 @@ class TestFirebaseSyncResilience(unittest.TestCase):
             "items": [],
         }
         self.mock_firestore.collection.return_value.stream.return_value = [mock_doc]
+        self.mock_firestore.collection.return_value.where.return_value = self.mock_firestore.collection.return_value
 
         with self.db.get_connection() as conn:
             conn.execute("DELETE FROM sale_items")
@@ -238,9 +240,15 @@ class TestFirebaseSyncResilience(unittest.TestCase):
                 return [exp_doc]
             return []
 
-        self.mock_firestore.collection.side_effect = lambda name: MagicMock(stream=lambda: mock_stream(name), document=MagicMock())
+        def _make_col_mock(name):
+            cm = MagicMock()
+            cm.stream.side_effect = lambda: mock_stream(name)
+            cm.where.return_value = cm
+            return cm
 
-        pulled = self.cloud_db.pull_all_from_firebase(user_id=1)
+        self.mock_firestore.collection.side_effect = _make_col_mock
+
+        pulled = self.cloud_db.pull_all_from_firebase(user_id=1, recent_only=False)
         self.assertGreaterEqual(pulled, 3)
 
         # Verify in SQLite
@@ -441,6 +449,7 @@ class TestFirebaseSyncResilience(unittest.TestCase):
             "items": [],
         }
         self.mock_firestore.collection.return_value.stream.return_value = [mock_doc]
+        self.mock_firestore.collection.return_value.where.return_value = self.mock_firestore.collection.return_value
         self.cloud_db._hydration_completed = False
         self.cloud_db._last_pull_timestamp = 0
 
@@ -471,6 +480,7 @@ class TestFirebaseSyncResilience(unittest.TestCase):
             "sale_date": "2026-10-10 11:00:00",
         }
         self.mock_firestore.collection.return_value.stream.return_value = [mock_doc]
+        self.mock_firestore.collection.return_value.where.return_value = self.mock_firestore.collection.return_value
         self.cloud_db._last_pull_timestamp = 0
 
         with self.db.get_connection() as conn:
@@ -507,7 +517,8 @@ class TestFirebaseSyncResilience(unittest.TestCase):
             "items": [],
         }
         self.mock_firestore.collection.return_value.stream.return_value = [mock_doc]
-        self.cloud_db.pull_all_from_firebase(user_id=1)
+        self.mock_firestore.collection.return_value.where.return_value = self.mock_firestore.collection.return_value
+        self.cloud_db.pull_all_from_firebase(user_id=1, recent_only=False)
 
         with self.db.get_connection() as conn:
             all_sales = conn.execute("SELECT * FROM sales ORDER BY id ASC").fetchall()

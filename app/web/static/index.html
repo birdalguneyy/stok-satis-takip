@@ -3,7 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <title>Stok & Satış Takip — Mobil & AI</title>
+  <meta name="color-scheme" content="light dark">
+  <title>Gallus Mama POS — Stok & Satış Yönetimi</title>
   
   <!-- PWA Manifest & App Icons -->
   <link rel="manifest" href="/manifest.json">
@@ -654,6 +655,7 @@
       background: rgba(255, 255, 255, 0.18) !important;
     }
   </style>
+  <link rel="stylesheet" href="/static/css/gallus-pro-ui.css?v=7">
 </head>
 <body>
 
@@ -948,6 +950,77 @@
   </div>
 
   <!-- GÜN AÇILIŞI (AÇILIŞ KASASI) MODALI -->
+  <!-- 🌙 3 DAKİKA HAREKETSİZLİK BEKLEME / UYKU MODU (TAM EKRAN KEDİ-KÖPEK-HOROZ) -->
+  <div id="gm-idle-screensaver" class="gm-idle-screensaver" role="dialog" aria-label="Bekleme Modu" onclick="wakeFromIdleScreensaver()">
+    <img src="/static/img/screensaver-pets.jpg" alt="Gallus Mama — Bekleme Ekranı" class="gm-idle-screensaver-img">
+    <div class="gm-idle-screensaver-vignette"></div>
+    <div class="gm-idle-screensaver-hud">
+      <div id="gm-idle-clock" class="gm-idle-clock">--:--</div>
+      <div id="gm-idle-date" class="gm-idle-date">Gallus Mama POS</div>
+      <div class="gm-idle-hint">🐾 Devam etmek için ekrana dokunun veya bir tuşa basın</div>
+    </div>
+  </div>
+
+  <!-- ☀️ ÖĞLE DURUMU HATIRLATMA PENCERESİ (SAAT 13:00 — SINIRSIZ 10 DK ERTELEME) -->
+  <div id="midday-reminder-modal-overlay" style="display:none; position:fixed; inset:0; background:rgba(15,23,42,0.88); backdrop-filter:blur(8px); z-index:9997; justify-content:center; align-items:center; padding:16px;">
+    <div class="card" style="width:100%; max-width:440px; border:2px solid #F97316; box-shadow:0 20px 50px rgba(249,115,22,0.3);">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+        <h3 style="margin:0; font-size:1.12rem; color:#F97316;">☀️ Lütfen Öğle Durumu Alınız</h3>
+        <button type="button" style="background:none; border:none; color:var(--text-muted); font-size:1.35rem; cursor:pointer;" onclick="snoozeMiddayClose(10)" title="10 Dakika Ertele">&times;</button>
+      </div>
+      <div style="font-size:0.86rem; color:var(--text); line-height:1.5; margin-bottom:14px;">
+        Saat <b>13:00</b> oldu. Öğle vardiya devri için lütfen kasadaki <b>bütün paraları (100/200 ₺) alt çekmeceye ayırıp</b> üst çekmecedeki bozuk parayı kontrol ediniz.
+      </div>
+      <div style="font-size:0.76rem; color:var(--text-muted); margin-bottom:14px; padding:8px 10px; border-radius:9px; background:var(--card-subtle); border:1px solid var(--border);">
+        ⏱️ Şu an müşteri yoğunluğu varsa <b>Daha Sonra Al</b> ile 10 dakika erteleyebilirsiniz (sınırsız hak; her 10 dakikada bir tekrar hatırlatılır).
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button type="button" class="btn" style="flex:1.2; padding:11px; font-weight:800; background:linear-gradient(135deg,#F97316,#EA580C); color:#fff;" onclick="openMiddayCloseModal()">☀️ Şimdi Öğle Durumu Al</button>
+        <button type="button" class="btn btn-secondary" style="flex:1; padding:11px; font-weight:700;" onclick="snoozeMiddayClose(10)">⏰ Daha Sonra Al (10 Dk)</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ☀️ ÖĞLE DURUMU AL MODALI (ALT ÇEKMECE BÜTÜN PARA + ÜST ÇEKMECE BOZUK PARA) -->
+  <div id="midday-close-modal-overlay" style="display:none; position:fixed; inset:0; background:rgba(15,23,42,0.92); backdrop-filter:blur(10px); z-index:9998; justify-content:center; align-items:center; padding:16px; overflow-y:auto;">
+    <div class="card" style="width:100%; max-width:460px; border:1.5px solid #F97316; box-shadow:0 18px 46px rgba(249,115,22,0.28);">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+        <h3 style="margin:0; font-size:1.1rem; color:#F97316;">☀️ Öğle Durumu — Kasa Devri & Kontrol</h3>
+        <button type="button" style="background:none; border:none; color:var(--text-muted); font-size:1.4rem; cursor:pointer;" onclick="closeMiddayCloseModal()">&times;</button>
+      </div>
+      <div style="font-size:0.8rem; color:var(--text-muted); margin-bottom:12px; line-height:1.45;">
+        Kasadaki <b>100/200 ₺ bütün paraları alt çekmeceye</b> koyunuz ve <b>üst çekmecede kalan bozuk parayı</b> sayıp aşağıya giriniz.
+      </div>
+      <div id="midday-blind-warning" style="display:none; margin-bottom:10px; padding:10px 12px; border-radius:10px; background:rgba(245,158,11,0.16); border:1px solid #F59E0B; color:#F59E0B; font-size:0.82rem; font-weight:700;"></div>
+      <form onsubmit="submitMiddayClose(event)">
+        <div class="form-group">
+          <label>⬇️ Alt Çekmeceye Konulan Bütün Para (100/200 ₺)</label>
+          <input type="number" step="0.01" min="0" id="midday-lower-cash" required placeholder="Örn: 2500" oninput="updateMiddayTotalPreview()">
+        </div>
+        <div class="form-group">
+          <label>🪙 Üst Çekmecede Kalan Bozuk Para (₺)</label>
+          <input type="number" step="0.01" min="0" id="midday-upper-cash" required placeholder="Örn: 450" oninput="updateMiddayTotalPreview()">
+        </div>
+        <div style="padding:10px 12px; border-radius:10px; background:var(--card-subtle); border:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+          <span style="font-size:0.8rem; font-weight:700; color:var(--text-muted);">💵 Toplam Sayılan Nakit:</span>
+          <span id="midday-total-preview" style="font-size:1.05rem; font-weight:900; color:#10B981;">0,00 ₺</span>
+        </div>
+        <div class="form-group">
+          <label>💳 Öğle POS Ara Toplamı (Opsiyonel)</label>
+          <input type="number" step="0.01" min="0" id="midday-pos-total" placeholder="POS cihazı ara toplamı (opsiyonel)">
+        </div>
+        <div class="form-group">
+          <label>📝 Not (Opsiyonel)</label>
+          <input type="text" id="midday-note" placeholder="Örn: Öğle vardiya devri tamamlandı">
+        </div>
+        <div style="display:flex; gap:8px; margin-top:12px;">
+          <button type="submit" id="midday-submit-btn" class="btn" style="flex:1.3; padding:11px; font-weight:800; background:linear-gradient(135deg,#F97316,#EA580C); color:#fff;">✅ Öğle Durumunu Kaydet</button>
+          <button type="button" class="btn btn-secondary" style="flex:0.9; padding:11px; font-weight:700;" onclick="snoozeMiddayClose(10)">⏰ 10 Dk Ertele</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <div id="open-cash-day-modal-overlay" style="display:none; position:fixed; inset:0; background:rgba(15,23,42,0.92); backdrop-filter:blur(10px); z-index:9998; justify-content:center; align-items:center; padding:16px;">
     <div class="card" style="width:100%; max-width:440px; border:1px solid #10B981; box-shadow:0 15px 40px rgba(16,185,129,0.25);">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
@@ -1017,13 +1090,26 @@
   </div>
 
   <!-- GENEL İŞLEM ONAY MODALI (SATIŞ, VERESİYE ÖDEME, GİDER, İPTAL) -->
-  <div id="universal-confirm-modal-overlay" style="display:none; position:fixed; inset:0; background:rgba(15,23,42,0.92); backdrop-filter:blur(12px); z-index:100020; justify-content:center; align-items:center; padding:16px;">
+  <div id="universal-confirm-modal-overlay" style="display:none; position:fixed; inset:0; background:rgba(15,23,42,0.92); backdrop-filter:blur(12px); z-index:1000050; justify-content:center; align-items:center; padding:16px;">
     <div class="card" style="width:100%; max-width:440px; border:2px solid #10B981; box-shadow:0 22px 56px rgba(0,0,0,0.65); padding:20px;">
       <div id="uconfirm-title" style="font-size:1.08rem; font-weight:900; color:var(--text); margin-bottom:10px;">✅ İşlem Onayı</div>
       <div id="uconfirm-body" style="font-size:0.95rem; line-height:1.55; color:var(--text); background:var(--card-subtle); border:1px solid var(--border); border-radius:12px; padding:14px; margin-bottom:16px;"></div>
       <div style="display:flex; gap:10px;">
         <button type="button" class="btn btn-secondary" style="flex:1; padding:12px; font-weight:700;" onclick="resolveUniversalConfirm(false)">↩️ Vazgeç</button>
         <button type="button" id="uconfirm-accept-btn" class="btn" style="flex:1.4; padding:12px; font-weight:900; background:linear-gradient(135deg, #10B981, #059669); color:#fff;" onclick="resolveUniversalConfirm(true)">✅ Onayla</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- GENEL METİN / TUTAR GİRİŞ MODALI (ELECTRON + WEB/PWA UYUMLU — window.prompt() YERİNE) -->
+  <div id="universal-prompt-modal-overlay" style="display:none; position:fixed; inset:0; background:rgba(15,23,42,0.92); backdrop-filter:blur(12px); z-index:1000060; justify-content:center; align-items:center; padding:16px;">
+    <div class="card" style="width:100%; max-width:440px; border:2px solid var(--accent); box-shadow:0 22px 56px rgba(0,0,0,0.65); padding:20px;">
+      <div id="uprompt-title" style="font-size:1.08rem; font-weight:900; color:var(--text); margin-bottom:8px;">✏️ Değer Giriniz</div>
+      <div id="uprompt-body" style="font-size:0.88rem; line-height:1.5; color:var(--text-muted); margin-bottom:12px;"></div>
+      <input id="uprompt-input" type="text" autocomplete="off" style="width:100%; padding:12px 14px; font-size:1.08rem; font-weight:800; border-radius:10px; border:2px solid var(--accent); background:var(--card-subtle); color:var(--text); margin-bottom:14px; outline:none; box-sizing:border-box;">
+      <div style="display:flex; gap:10px;">
+        <button type="button" class="btn btn-secondary" style="flex:1; padding:12px; font-weight:700;" onclick="resolveUniversalPrompt(null)">↩️ Vazgeç</button>
+        <button type="button" id="uprompt-accept-btn" class="btn" style="flex:1.4; padding:12px; font-weight:900; background:linear-gradient(135deg, #10B981, #059669); color:#fff;" onclick="submitUniversalPrompt()">✅ Uygula</button>
       </div>
     </div>
   </div>
@@ -2126,33 +2212,129 @@
     </div>
   </div>
 
-  <header>
+  <!-- ════════════════════════════════════════════════════════════════════ -->
+  <!-- MASAÜSTÜ SOL YAN MENÜ (DESKTOP WORKSTATION SIDEBAR >= 960px)         -->
+  <!-- ════════════════════════════════════════════════════════════════════ -->
+  <aside class="gm-sidebar" aria-label="Ana Navigasyon">
+    <div class="gm-sidebar-brand">
+      <div class="gm-sidebar-brand-left">
+        <img src="/static/logo.png" alt="Logo" class="gm-brand-logo">
+        <div style="min-width:0;">
+          <div class="gm-sidebar-brand-title">GALLUS <span>MAMA</span></div>
+          <div class="gm-sidebar-brand-sub">POS & Stok Yönetimi</div>
+        </div>
+      </div>
+      <div id="role-status-badge" class="status-badge" style="width:100%; justify-content:center; display:inline-flex; align-items:center; font-size:0.72rem; font-weight:800; padding:4px 10px; border-radius:8px; background:var(--accent-soft); color:var(--accent); border:1px solid rgba(220,38,38,0.32); white-space:nowrap;">👑 Patron</div>
+    </div>
 
-    <h1 style="display:flex; align-items:center; gap:10px;">
-      <img src="/static/logo.png" alt="Logo" style="width:34px; height:34px; border-radius:8px; object-fit:cover; border:1px solid var(--accent);">
-      <span>Stok & Satış</span>
-    </h1>
-    <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; justify-content:flex-end;">
-      <div id="role-status-badge" class="status-badge" style="font-weight:800; background:rgba(99,102,241,0.16); color:#818CF8; border-color:rgba(99,102,241,0.35);">👑 Patron</div>
-      <div id="simulation-header-badge" class="status-badge admin-only" style="font-weight:800; background:linear-gradient(135deg, #EC4899, #8B5CF6); color:#fff; border:none; cursor:pointer;" onclick="enterSimulationMode()" title="Çalışanın gördüğü satış ekranının birebir aynısında, gerçek verilere dokunmadan tüm akışı test et">🧪 Simülasyon</div>
-      <div id="discrepancy-alert-badge" class="status-badge admin-only" style="display:none; font-weight:800; background:rgba(239,68,68,0.18); color:#EF4444; border-color:rgba(239,68,68,0.45); cursor:pointer;" onclick="openPatronDiscrepancyPanel()" title="Gün sonu fark uyarılarını gör">🚨 Fark Uyarısı</div>
-      <div id="credit-header-badge" class="status-badge" style="font-weight:700; background:rgba(245,158,11,0.18); color:#D97706; border-color:rgba(245,158,11,0.35); cursor:pointer;" onclick="openCreditModal()">📒 Veresiye</div>
-      <div id="gm-stock-count-badge" class="status-badge" style="font-weight:700; cursor:pointer;" onclick="window.GallusModules && GallusModules.openBlindStockCountDialog()" title="Kör Stok Sayımı & Çuval→Kg Dönüşüm">📦 Kör Sayım</div>
-      <div id="gm-admin-center-badge" class="status-badge" style="font-weight:700; cursor:pointer;" onclick="window.GallusModules && GallusModules.openAdminControlDialog()" title="Yönetici Onayları, Bildirim Tercihleri, Personel ve Denetim">🛡️ Yönetim</div>
-      <div id="gm-server-status-badge" class="status-badge" style="font-weight:700; cursor:pointer;" onclick="window.GallusModules && GallusModules.openSystemStatusDialog()" title="Sistem Durumu, Render Bağlantısı, Çevrimdışı Kuyruk ve Donanım">🟠 Bağlantı bekleniyor</div>
-      <div id="gm-app-version-pill" class="status-badge" style="font-size:0.68rem; opacity:0.8; cursor:pointer;" onclick="window.GallusModules && GallusModules.openSystemStatusDialog('settings')" title="Uygulama Sürümü">v1.0.1</div>
-      <div id="nav-lock-badge" class="status-badge" style="display:none; font-weight:700; cursor:pointer;" onclick="toggleNavLock()"></div>
-      <div id="farm-badge" class="status-badge admin-only" style="font-weight:700; background:#059669; color:#fff; cursor:pointer;" onclick="openFarmModal()">🚜 Çiftlik</div>
-      <div id="p2p-status-badge" class="status-badge" style="font-weight:700;" onclick="openP2PModal()">🔴 PC Bağlı Değil</div>
+    <div class="gm-sidebar-scroll">
+      <div>
+        <div class="gm-sidebar-section-label">Ana Menü</div>
+        <div class="gm-sidebar-list">
+          <button type="button" class="gm-side-item active" data-side-tab="pos" onclick="switchTab('pos', document.getElementById('nav-btn-pos'))">
+            <span class="gm-side-icon">🛒</span><span>Hızlı Satış (POS)</span>
+          </button>
+          <button type="button" class="gm-side-item admin-only" data-side-tab="stock" onclick="switchTab('stock', document.getElementById('nav-btn-stock'))">
+            <span class="gm-side-icon">📦</span><span>Stok Kataloğu</span>
+          </button>
+          <button type="button" class="gm-side-item admin-only" data-side-tab="reports" onclick="switchTab('reports', document.getElementById('nav-btn-reports'))">
+            <span class="gm-side-icon">📊</span><span>Satış Raporları</span>
+          </button>
+          <button type="button" class="gm-side-item admin-only" data-side-tab="ai" onclick="switchTab('ai', document.getElementById('nav-btn-ai'))">
+            <span class="gm-side-icon">🤖</span><span>AI Ambalaj Kayıt</span>
+          </button>
+          <button type="button" class="gm-side-item admin-only" data-side-tab="web-orders" onclick="switchTab('web-orders', document.getElementById('nav-btn-web-orders'))">
+            <span class="gm-side-icon">🌐</span><span>Web Siparişleri</span>
+          </button>
+          <button type="button" class="gm-side-item admin-only" id="simulation-header-badge" onclick="enterSimulationMode()" title="Çalışan ekranını gerçek verilere dokunmadan test et">
+            <span class="gm-side-icon">🧪</span><span>Simülasyon Modu</span>
+          </button>
+        </div>
+      </div>
 
-      <div id="sync-status-badge" class="status-badge" style="font-weight:700; cursor:pointer;" onclick="openFirebaseSettingsModal()" title="Firebase Bağlantı Durumu ve Ayarları">🔥 ⏳ Firebase...</div>
-      <div id="user-profile-badge" class="status-badge" onclick="handleUserProfileClick()">🏢 <span id="user-profile-name">Giriş / Profil</span></div>
+      <div>
+        <div class="gm-sidebar-section-label">Operasyon & Modüller</div>
+        <div class="gm-sidebar-list">
+          <button type="button" class="gm-side-item" id="credit-header-badge" onclick="openCreditModal()">
+            <span class="gm-side-icon">📒</span><span>Veresiye Defteri</span>
+          </button>
+          <button type="button" class="gm-side-item" id="gm-stock-count-badge" onclick="window.GallusModules && GallusModules.openBlindStockCountDialog()" title="Kör Stok Sayımı & Çuval→Kg Dönüşüm">
+            <span class="gm-side-icon">📋</span><span>Kör Stok Sayımı</span>
+          </button>
+          <button type="button" class="gm-side-item admin-only" id="farm-badge" onclick="openFarmModal()">
+            <span class="gm-side-icon">🚜</span><span>Çiftlik Yönetimi</span>
+          </button>
+          <button type="button" class="gm-side-item" id="gm-admin-center-badge" onclick="window.GallusModules && GallusModules.openAdminControlDialog()" title="Yönetici Onayları, Bildirim Tercihleri, Personel ve Denetim">
+            <span class="gm-side-icon">🛡️</span><span>Yönetim Merkezi</span>
+          </button>
+          <button type="button" class="gm-side-item admin-only" id="ai-header-badge" onclick="openAIKeyModal()">
+            <span class="gm-side-icon">🔑</span><span>AI Anahtar Ayarı</span>
+          </button>
+          <button type="button" class="gm-side-item" id="p2p-status-badge" onclick="openP2PModal()">
+            <span class="gm-side-icon">🖥️</span><span>PC Bağlantısı</span>
+          </button>
+          <button type="button" class="gm-side-item" id="sync-status-badge" onclick="openFirebaseSettingsModal()" title="Firebase Bağlantı Durumu ve Ayarları">
+            <span class="gm-side-icon">🔥</span><span>Firebase Senkron</span>
+          </button>
+        </div>
+      </div>
+    </div>
 
+    <div class="gm-sidebar-footer">
+      <div class="gm-sidebar-pets-card" aria-hidden="true">
+        <img src="/static/img/sidebar-pets.jpg" alt="Gallus Mama — Kedi, Köpek ve Horoz" loading="lazy">
+      </div>
+      <div class="gm-sidebar-footer-row">
+        <div class="status-badge" onclick="cycleTheme()" id="theme-toggle-btn" title="Tema Değiştir">🌙 Gece</div>
+        <div id="gm-app-version-pill" class="status-badge" style="flex:0.75; opacity:0.85;" onclick="window.GallusModules && GallusModules.openSystemStatusDialog('settings')" title="Uygulama Sürümü">v1.0.6</div>
+      </div>
+      <div class="gm-sidebar-footer-row">
+        <div id="nav-lock-badge" class="status-badge" style="display:none;" onclick="toggleNavLock()"></div>
+        <div class="status-badge" onclick="lockAppNow()" id="gate-lock-btn" title="Uygulamayı Kilitle" style="background:var(--danger-soft); color:var(--danger); border-color:rgba(239,68,68,0.28);">🔒 Kilitle</div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ════════════════════════════════════════════════════════════════════ -->
+  <!-- ÜST KOMUT ÇUBUĞU (SLIM, ZERO-WRAP TELEMETRY TOPBAR)                  -->
+  <!-- ════════════════════════════════════════════════════════════════════ -->
+  <header class="gm-topbar">
+    <div class="gm-topbar-left">
+      <div class="gm-mobile-brand">
+        <img src="/static/logo.png" alt="Logo" class="gm-brand-logo">
+      </div>
+      <span id="gm-active-view-title" class="gm-topbar-title">Gallus Mama POS</span>
+      <span class="gm-topbar-clock" id="gm-topbar-clock-text"></span>
+      <div id="discrepancy-alert-badge" class="status-badge admin-only" style="display:none; background:var(--danger-soft); color:var(--danger); border-color:rgba(239,68,68,0.45); cursor:pointer;" onclick="openPatronDiscrepancyPanel()" title="Gün sonu fark uyarılarını gör">🚨 Fark</div>
+    </div>
+
+    <div class="gm-topbar-right">
+      <!-- CANLI KASA TELEMETRİSİ: KASADAKİ GÜNCEL NAKİT, GÜNLÜK POS & VERESİYE -->
+      <div id="gm-live-telemetry-group" class="gm-live-telemetry-group" style="display:none;">
+        <button type="button" class="gm-live-pill gm-live-pill-cash" onclick="openCashDrawerModal()" title="Sabah açılış + Nakit satış + Nakit tahsilat − Gider − Patron çekimi">
+          <span>💵 Nakit:</span>
+          <span id="gm-top-cash-val" class="gm-live-pill-val">0,00 ₺</span>
+        </button>
+        <button type="button" class="gm-live-pill gm-live-pill-pos" onclick="openCashDrawerModal()" title="Bugünkü POS / Kart toplamı (satış + POS tahsilat)">
+          <span>💳 POS:</span>
+          <span id="gm-top-pos-val" class="gm-live-pill-val">0,00 ₺</span>
+        </button>
+        <button type="button" class="gm-live-pill gm-live-pill-veresiye" onclick="openCreditModal()" title="Bugünkü veresiye satış toplamı">
+          <span>📒 Veresiye:</span>
+          <span id="gm-top-veresiye-val" class="gm-live-pill-val">0,00 ₺</span>
+        </button>
+      </div>
+      <div id="gm-server-status-badge" class="status-badge" onclick="window.GallusModules && GallusModules.openSystemStatusDialog()" title="Sistem Durumu, Render Bağlantısı, Çevrimdışı Kuyruk ve Donanım">🟠 Bağlı</div>
+      <div id="push-notif-badge" class="status-badge" onclick="handlePushNotifBadgeClick()" title="POS Satış Bildirimleri">🔔</div>
+      <div id="user-profile-badge" class="status-badge" onclick="handleUserProfileClick()"><span id="user-profile-name">👤 Profil</span></div>
       <div id="pwa-install-badge" class="status-badge" style="display:none;" onclick="installPWA()">📲 Yükle</div>
-      <div id="push-notif-badge" class="status-badge" style="font-weight:700; cursor:pointer;" onclick="handlePushNotifBadgeClick()" title="POS Satış Bildirimleri">🔔 Bildirim</div>
-      <div class="status-badge" onclick="cycleTheme()" id="theme-toggle-btn" title="Tema Değiştir">☀️ Açık</div>
-      <div class="status-badge admin-only" id="ai-header-badge" onclick="openAIKeyModal()">🔑 AI</div>
-      <div class="status-badge" onclick="lockAppNow()" id="gate-lock-btn" title="Uygulamayı Kilitle" style="cursor:pointer; background:rgba(239,68,68,0.12); color:#ef4444; border-color:rgba(239,68,68,0.25); font-weight:700;">🔒 Kilitle</div>
+      <!-- Mobil hızlı erişim butonları (Sadece < 960px ekranlarda görünür) -->
+      <div class="gm-mobile-only-tools">
+        <button type="button" class="status-badge" onclick="openCreditModal()">📒 Veresiye</button>
+        <button type="button" class="status-badge" onclick="window.GallusModules && GallusModules.openBlindStockCountDialog()">📋 Sayım</button>
+        <button type="button" class="status-badge" onclick="cycleTheme()">🎨 Tema</button>
+        <button type="button" class="status-badge" onclick="lockAppNow()" style="color:var(--danger);">🔒</button>
+      </div>
     </div>
   </header>
 
@@ -2197,37 +2379,120 @@
         <div id="sim-patron-live-drawer" style="display:none; margin-top:10px; padding:12px; border-radius:10px; background:var(--card); border:1px dashed var(--border); max-height:260px; overflow-y:auto; font-size:0.8rem;"></div>
       </div>
 
-      <!-- CANLI KASA DURUMU & ERGONOMİK BÜYÜK HIZLI İŞLEM BUTONLARI -->
-      <div id="pos-cash-status-bar" class="card" style="margin-bottom:10px; padding:11px 14px; border:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
-        <div id="pos-cash-status-text" style="font-size:0.85rem; color:var(--text-muted);">⏳ Kasa durumu kontrol ediliyor...</div>
-        <div id="pos-cash-status-actions" style="display:flex; gap:6px; flex-wrap:wrap;"></div>
-      </div>
+      <!-- BİRLEŞİK ÜST PANEL: GÜNCEL TUTARLAR (KASA / POS / VERESİYE) + HIZLI İŞLEMLER -->
+      <section class="gm-exec-hero-card" aria-label="Güncel Tutarlar ve Hızlı İşlemler">
+        <div class="gm-exec-section-label">
+          <span>💳</span>
+          <span>GÜNCEL TUTARLAR</span>
+        </div>
 
-      <!-- KULLANICI DOSTU BÜYÜK ANA İŞLEM BUTONLARI (TEZGAH KISAYOLLARI) -->
-      <div id="pos-big-actions-grid" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:10px; margin-bottom:14px;">
-        <button type="button" class="btn" onclick="openPosCreditPayModal()" style="padding:14px 12px; border-radius:14px; background:linear-gradient(135deg, #059669, #10B981); color:#fff; font-weight:900; font-size:0.95rem; display:flex; align-items:center; justify-content:center; gap:8px; box-shadow:0 6px 16px rgba(16,185,129,0.25);">
-          <span style="font-size:1.3rem;">💵</span>
-          <span>Veresiye Ödemesi Al</span>
-        </button>
-        <button type="button" class="btn" onclick="openQuickPosExpenseModal()" style="padding:14px 12px; border-radius:14px; background:linear-gradient(135deg, #D97706, #F59E0B); color:#fff; font-weight:900; font-size:0.95rem; display:flex; align-items:center; justify-content:center; gap:8px; box-shadow:0 6px 16px rgba(245,158,11,0.25);">
-          <span style="font-size:1.3rem;">🧾</span>
-          <span>Gider Ekle / Düzenle</span>
-        </button>
-        <button type="button" class="btn" onclick="openPatronQuickWithdrawModal()" style="padding:14px 12px; border-radius:14px; background:linear-gradient(135deg, #7C3AED, #8B5CF6); color:#fff; font-weight:900; font-size:0.95rem; display:flex; align-items:center; justify-content:center; gap:8px; box-shadow:0 6px 16px rgba(139,92,246,0.25);">
-          <span style="font-size:1.3rem;">💸</span>
-          <span>Patron Nakit Aldı</span>
-        </button>
-        <button type="button" class="btn" onclick="openDayCloseModal(false)" style="padding:14px 12px; border-radius:14px; background:linear-gradient(135deg, #4338CA, #6366F1); color:#fff; font-weight:900; font-size:0.95rem; display:flex; align-items:center; justify-content:center; gap:8px; box-shadow:0 6px 16px rgba(99,102,241,0.28);">
-          <span style="font-size:1.3rem;">📊</span>
-          <span>Gün Sonu Al</span>
-        </button>
-      </div>
+        <!-- CANLI KASA DURUMU ŞERİDİ -->
+        <div id="pos-cash-status-bar">
+          <div id="pos-cash-status-text" class="gm-status-left">⏳ Kasa durumu kontrol ediliyor...</div>
+          <span id="gm-hero-clock-pill" class="gm-hero-clock-pill">🕒 Saat: --:--</span>
+          <div id="pos-cash-status-actions" class="gm-status-right"></div>
+        </div>
 
+        <!-- 3'LÜ CANLI KPI KARTLARI (GÜNCEL KASA / POS / VERESİYE) -->
+        <div id="gm-kpi-trio-grid" class="gm-kpi-trio-grid">
+          <div class="gm-kpi-trio-card kpi-cash" onclick="openCashDrawerModal()" title="Sabah açılış + Nakit satış + Nakit tahsilat − Nakit gider − Patron çekimi">
+            <div class="gm-kpi-trio-icon">💵</div>
+            <div class="gm-kpi-trio-body">
+              <div class="gm-kpi-trio-top">
+                <span class="gm-kpi-trio-title">Güncel Kasa Tutarı</span>
+                <span class="gm-kpi-trio-badge">Nakit</span>
+              </div>
+              <div id="gm-kpi-cash-val" class="gm-kpi-trio-val">₺0,00</div>
+              <div id="gm-kpi-cash-sub" class="gm-kpi-trio-sub">Kasada Nakit Mevcut</div>
+            </div>
+          </div>
+
+          <div class="gm-kpi-trio-card kpi-pos" onclick="openCashDrawerModal()" title="Bugünkü POS / Kart satış ve POS tahsilat toplamı">
+            <div class="gm-kpi-trio-icon">💳</div>
+            <div class="gm-kpi-trio-body">
+              <div class="gm-kpi-trio-top">
+                <span class="gm-kpi-trio-title">POS Tutarı</span>
+                <span class="gm-kpi-trio-badge">Kart</span>
+              </div>
+              <div id="gm-kpi-pos-val" class="gm-kpi-trio-val">₺0,00</div>
+              <div class="gm-kpi-trio-sub">Kredi & Banka Kartı</div>
+            </div>
+          </div>
+
+          <div class="gm-kpi-trio-card kpi-veresiye" onclick="openCreditModal()" title="Bugünkü veresiye satış toplamı">
+            <div class="gm-kpi-trio-icon">📒</div>
+            <div class="gm-kpi-trio-body">
+              <div class="gm-kpi-trio-top">
+                <span class="gm-kpi-trio-title">Veresiye Tutarı</span>
+                <span class="gm-kpi-trio-badge">Borç / Cari</span>
+              </div>
+              <div id="gm-kpi-veresiye-val" class="gm-kpi-trio-val">₺0,00</div>
+              <div class="gm-kpi-trio-sub">Açık Hesap Toplamı</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="gm-exec-section-label" style="margin-top:2px;">
+          <span>🔗</span>
+          <span>HIZLI İŞLEMLER</span>
+        </div>
+
+        <!-- KULLANICI DOSTU HIZLI İŞLEM KAROLARI (TEZGAH KISAYOLLARI) -->
+        <div id="pos-big-actions-grid">
+          <button type="button" class="btn gm-quick-tile" style="--tile-accent:#22c55e; --tile-bg:rgba(34,197,94,0.14);" onclick="openPosCreditPayModal()">
+            <span class="gm-quick-tile-icon">💵</span>
+            <span class="gm-quick-tile-text">
+              <span class="gm-quick-tile-title">Veresiye Ödemesi Al</span>
+              <span class="gm-quick-tile-sub">Cari tahsilat & borç düşümü</span>
+            </span>
+            <span class="gm-quick-tile-chev">›</span>
+          </button>
+          <button type="button" class="btn gm-quick-tile" style="--tile-accent:#f59e0b; --tile-bg:rgba(245,158,11,0.14);" onclick="openQuickPosExpenseModal()">
+            <span class="gm-quick-tile-icon">🧾</span>
+            <span class="gm-quick-tile-text">
+              <span class="gm-quick-tile-title">Gider Ekle / Düzenle</span>
+              <span class="gm-quick-tile-sub">Nakit / kart harcama</span>
+            </span>
+            <span class="gm-quick-tile-chev">›</span>
+          </button>
+          <button type="button" class="btn gm-quick-tile" style="--tile-accent:#8b5cf6; --tile-bg:rgba(139,92,246,0.14);" onclick="openPatronQuickWithdrawModal()">
+            <span class="gm-quick-tile-icon">💸</span>
+            <span class="gm-quick-tile-text">
+              <span class="gm-quick-tile-title">Patron Nakit Aldı</span>
+              <span class="gm-quick-tile-sub">Kasadan yetkili nakit çıkışı</span>
+            </span>
+            <span class="gm-quick-tile-chev">›</span>
+          </button>
+          <button type="button" id="gm-midday-quick-tile" class="btn gm-quick-tile" style="--tile-accent:#f97316; --tile-bg:rgba(249,115,22,0.14);" onclick="openMiddayCloseModal()">
+            <span class="gm-quick-tile-icon">☀️</span>
+            <span class="gm-quick-tile-text">
+              <span id="gm-midday-tile-title" class="gm-quick-tile-title">Öğle Durumu Al</span>
+              <span id="gm-midday-tile-sub" class="gm-quick-tile-sub">Alt çekmece & bozuk kontrol</span>
+            </span>
+            <span class="gm-quick-tile-chev">›</span>
+          </button>
+          <button type="button" class="btn gm-quick-tile" style="--tile-accent:#38bdf8; --tile-bg:rgba(56,189,248,0.14);" onclick="openDayCloseModal(false)">
+            <span class="gm-quick-tile-icon">📊</span>
+            <span class="gm-quick-tile-text">
+              <span class="gm-quick-tile-title">Gün Sonu Al</span>
+              <span class="gm-quick-tile-sub">Kasa sayımı & Z mutabakatı</span>
+            </span>
+            <span class="gm-quick-tile-chev">›</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- 3 SÜTUNLU TİCARİ POS TEZGAHI: ÜRÜN SEÇİCİ | SATIŞ SEPETİ | SON 5 İŞLEM -->
       <div class="pos-layout-grid">
+      <!-- SÜTUN 1: ÜRÜN ARAMA & HIZLI ÜRÜN KARTLARI -->
       <div class="card">
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
-          <h2 style="margin:0;">📱 Mobil Satış (POS)</h2>
-          <span id="pos-conn-status-pill" style="font-size:0.75rem; font-weight:700; padding:4px 10px; border-radius:999px; background:rgba(16,185,129,0.14); color:#10b981; border:1px solid rgba(16,185,129,0.3); cursor:pointer;" onclick="pingServerKeepAlive(true)" title="Sunucu ve Bulut Bağlantısını Kontrol Et">🟢 Sunucu Aktif</span>
+        <div class="form-group" style="position:relative; margin-bottom:8px;">
+          <div class="gm-pos-search-wrap">
+            <input type="text" id="pos-barcode-input" autocomplete="off" placeholder="🔍 Barkod okut veya ürün ara..." oninput="handlePOSSearchInput(this.value)" onkeydown="handlePOSInputKey(event)" style="flex:1; font-weight:600; padding:10px 12px;">
+            <button type="button" class="btn gm-pos-search-btn" onclick="handlePOSScan()" title="Barkod / Ürün Ekle">⫼</button>
+          </div>
+          <!-- CANLI ARAMA / ADAY ÜRÜN ÖNERİ LİSTESİ -->
+          <div id="pos-suggestions-dropdown" style="display:none; position:absolute; left:0; right:0; top:100%; z-index:9999; background:var(--card); border:1.5px solid var(--accent); border-radius:12px; max-height:280px; overflow-y:auto; box-shadow:0 16px 36px rgba(0,0,0,0.55); margin-top:4px;"></div>
         </div>
 
         <!-- HTML5 Live Camera Video Preview -->
@@ -2237,69 +2502,74 @@
           <button class="btn btn-danger" style="margin-top: 8px; padding: 8px;" onclick="stopMobileBarcodeScanner()">Kamerayı Kapat</button>
         </div>
 
-        <div style="display: flex; gap: 8px; margin-bottom: 14px;">
-          <button id="btn-open-camera" class="btn" style="flex: 1;" onclick="startMobileBarcodeScanner()">
-            📷 Canlı Kamerayı Aç
-          </button>
-          <button class="btn btn-secondary" style="flex: 1;" onclick="document.getElementById('pos-photo-file').click()">
-            📸 Fotoğraf Çek & Oku
-          </button>
+        <div class="gm-pos-toolbar">
+          <button id="btn-open-camera" type="button" class="btn gm-tool-btn" onclick="startMobileBarcodeScanner()" title="Canlı Kamera Barkod Okuyucu">📷 Kamera</button>
+          <button type="button" class="btn gm-tool-btn" onclick="document.getElementById('pos-photo-file').click()" title="Fotoğraf Çek & Barkod Oku">🖼️ Foto</button>
+          <button type="button" class="btn gm-tool-btn gm-tool-btn-green" onclick="openOnlineSaleModal()" title="İnternet Satışı Gir" style="white-space:nowrap;">🌐 İnternet</button>
           <input type="file" id="pos-photo-file" accept="image/*" capture="environment" style="display:none" onchange="handlePOSPhotoUpload(this)">
         </div>
 
-        <!-- ONLINE SALES QUICK ENTRY BUTTON -->
-        <button type="button" class="btn" onclick="openOnlineSaleModal()" style="width:100%; margin-bottom:14px; background:linear-gradient(135deg, #0284C7, #0369A1); color:#fff; display:flex; align-items:center; justify-content:center; gap:8px; font-weight:700; box-shadow:0 4px 14px rgba(2,132,199,0.35);">
-          🌐 İnternet Satışı Gir (Adet & Platform)
-        </button>
-
-        <div class="form-group" style="position:relative;">
-          <label>Manuel Barkod / Ürün Adı Ara (Canlı Öneri)</label>
-          <div style="display: flex; gap: 8px;">
-            <input type="text" id="pos-barcode-input" autocomplete="off" placeholder="Barkod okutun veya ürün adı yazın (Örn: Trendline)..." oninput="handlePOSSearchInput(this.value)" onkeydown="handlePOSInputKey(event)">
-            <button class="btn" style="width: 80px;" onclick="handlePOSScan()">Ekle</button>
+        <!-- MÜŞTERİ ADI & KATEGORİ SEÇİCİ -->
+        <div class="gm-pos-meta-grid">
+          <div class="form-group" style="margin-bottom:0;">
+            <label style="font-size:0.72rem;">👤 Müşteri</label>
+            <input type="text" id="pos-customer-name" placeholder="Müşteri (Opsiyonel)..." style="width:100%; padding:8px 10px; font-size:0.82rem;">
           </div>
-          <!-- CANLI ARAMA / ADAY ÜRÜN ÖNERİ LİSTESİ -->
-          <div id="pos-suggestions-dropdown" style="display:none; position:absolute; left:0; right:0; top:100%; z-index:9999; background:var(--card-subtle); border:2px solid var(--accent); border-radius:12px; max-height:280px; overflow-y:auto; box-shadow:0 12px 30px rgba(0,0,0,0.85); margin-top:4px;"></div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label style="font-size:0.72rem;">🏷️ Kategori / Ürün</label>
+            <select id="pos-product-picker" onchange="handleProductPickerSelect(this)" style="width:100%; padding:8px 10px; font-size:0.82rem; font-weight:600; cursor:pointer;">
+              <option value="">Tüm Ürünler</option>
+            </select>
+          </div>
         </div>
 
-        <!-- KATEGORİLİ ÜRÜN SEÇİCİ (BARKODSUZ SEÇİM) -->
-        <div class="form-group" style="margin-top: 10px;">
-          <label style="color:var(--accent); font-weight:700;">📦 Veya Barkodsuz Ürün Seçin (Kategoriye Göre)</label>
-          <select id="pos-product-picker" onchange="handleProductPickerSelect(this)" style="width:100%; padding:12px; background:var(--card-subtle); border:1px solid var(--accent); color:var(--text); border-radius:12px; font-weight:600; cursor:pointer;">
-            <option value="">-- Ürün Listesinden Seçin --</option>
-          </select>
+        <!-- HIZLI ÜRÜN FİLTRE SEKMELERİ -->
+        <div class="gm-prod-filter-tabs">
+          <button type="button" class="gm-prod-filter-btn active" data-qfilter="popular" onclick="setPOSQuickFilter('popular', this)">★ Popüler</button>
+          <button type="button" class="gm-prod-filter-btn" data-qfilter="kg" onclick="setPOSQuickFilter('kg', this)">⚖️ Açık / Kg</button>
+          <button type="button" class="gm-prod-filter-btn" data-qfilter="all" onclick="setPOSQuickFilter('all', this)">⊞ Tümü</button>
         </div>
 
-        <!-- MÜŞTERİ ADI GİRİŞİ (OPSİYONEL) -->
-        <div class="form-group" style="margin-top: 10px;">
-          <label style="color:var(--text-muted); font-size:0.8rem; font-weight:700;">👤 Müşteri Adı (Opsiyonel)</label>
-          <input type="text" id="pos-customer-name" placeholder="Müşteri veya firma adı yazın (Örn: Ahmet Yılmaz)..." style="width:100%; padding:10px 12px; background:var(--card-subtle); border:1px solid var(--border); color:var(--text); border-radius:10px; font-size:0.9rem;">
+        <!-- GÖRSEL HIZLI ÜRÜN KARTLARI IZGARASI -->
+        <div id="pos-quick-products-grid" class="gm-quick-products-grid">
+          <div style="grid-column:1/-1; text-align:center; padding:24px 8px; color:var(--text-muted); font-size:0.8rem;">Ürünler yükleniyor...</div>
+        </div>
+      </div>
+
+      <!-- SÜTUN 2: SATIŞ SEPETİ (HERO KART) -->
+      <div class="card gm-cart-hero-card">
+        <div class="gm-cart-header">
+          <div style="display:flex; align-items:center; gap:8px; min-width:0;">
+            <h2 style="margin:0; white-space:nowrap;">🛒 Satış Sepeti</h2>
+            <span id="pos-conn-status-pill" style="font-size:0.68rem; font-weight:700; padding:3px 8px; border-radius:999px; background:var(--success-soft); color:var(--money-green); border:1px solid rgba(34,197,94,0.3); cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:135px;" onclick="pingServerKeepAlive(true)" title="Sunucu ve Bulut Bağlantısını Kontrol Et">🟢 Aktif</span>
+          </div>
+          <button type="button" class="btn btn-secondary" onclick="clearPOSCart()" style="width:auto; padding:5px 10px; font-size:0.74rem; border-radius:8px; color:var(--danger); border-color:rgba(239,68,68,0.35); white-space:nowrap; flex-shrink:0;">🗑️ Temizle</button>
         </div>
 
-
-        <div id="pos-cart-list" style="margin-top: 14px;">
+        <div id="pos-cart-list" style="min-height:190px; max-height:340px; overflow-y:auto;">
           <!-- Cart items render here -->
         </div>
 
-        <div style="margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 12px;">
-          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-            <div style="display:flex; align-items:center; gap:8px;">
-              <span style="font-size: 0.9rem; font-weight:700; color: var(--text-muted);">Sepet Toplamı</span>
-              <button type="button" class="btn btn-secondary" onclick="editPOSTotalAmount()" style="padding:3px 9px; font-size:0.76rem; border-radius:6px; border:1px solid var(--accent); color:var(--accent);" title="Genel toplamı bu satış için manuel düzenle / indirim yap">✏️ Toplamı Düzenle</button>
-              <button type="button" id="pos-reset-total-btn" class="btn btn-secondary" onclick="resetPOSTotalAmount()" style="display:none; padding:3px 9px; font-size:0.76rem; border-radius:6px; border:1px solid var(--danger); color:var(--danger);" title="Hesaplanan orijinal toplama dön">↺ Sıfırla</button>
+        <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px;">
+          <div class="gm-checkout-well" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+              <span style="font-size: 0.9rem; font-weight:800; color: var(--text);">Toplam Tutar</span>
+              <button type="button" class="btn btn-secondary" onclick="editPOSTotalAmount()" style="width:auto; padding:3px 8px; font-size:0.72rem; border-radius:7px; border:1px solid var(--accent); color:var(--accent);" title="Genel toplamı bu satış için manuel düzenle / indirim yap">✏️ Düzenle</button>
+              <button type="button" id="pos-reset-total-btn" class="btn btn-secondary" onclick="resetPOSTotalAmount()" style="display:none; width:auto; padding:3px 8px; font-size:0.72rem; border-radius:7px; border:1px solid var(--danger); color:var(--danger);" title="Hesaplanan orijinal toplama dön">↺ Sıfırla</button>
             </div>
             <div style="text-align:right;">
-              <div id="pos-total-amount" style="font-size: 1.65rem; font-weight: 900; color: var(--accent);">0.00 ₺</div>
-              <div id="pos-calc-total-note" style="display:none; font-size:0.75rem; color:var(--text-muted); text-decoration:line-through;"></div>
+              <div id="pos-total-amount">0.00 ₺</div>
+              <div id="pos-calc-total-note" style="display:none; font-size:0.74rem; color:var(--text-muted); text-decoration:line-through;"></div>
             </div>
           </div>
-          <!-- Gizli state tutucu (mevcut fonksiyon uyumluluğu için) -->
+
+          <!-- Gizli state tutucu (mevcut fonksiyon uyumluluğu için — ödeme yöntemi Satışı Tamamla penceresinden seçilir) -->
           <input type="hidden" id="pos-selected-payment-hidden" value="nakit">
           <div style="display:flex; align-items:stretch; gap:8px;">
-            <button id="pos-complete-sale-btn" type="button" class="btn" style="flex:1; padding: 16px 20px; font-size: 1.12rem; font-weight: 900; border-radius: 14px; background: linear-gradient(135deg, #10B981, #059669); color: #fff; box-shadow: 0 6px 20px rgba(16,185,129,0.32);" onclick="openPosPaymentModal()">
-              ✅ SATIŞI TAMAMLA
+            <button id="pos-complete-sale-btn" type="button" class="btn" style="flex:1; padding: 14px 18px; font-size: 1.08rem; font-weight: 900; border-radius: 12px;" onclick="openPosPaymentModal()">
+              ☑️ Satışı Tamamla
             </button>
-            <button id="pos-sale-dropdown-btn" type="button" class="btn btn-secondary" style="width: auto; padding: 14px 14px; font-weight: 800; border-radius: 14px;" onclick="startInternetSaleFromPOS()" title="İnternet Satışı (Trendyol, Hepsiburada vb.)">
+            <button id="pos-sale-dropdown-btn" type="button" class="btn btn-secondary" style="width: auto; padding: 12px 14px; font-weight: 800; border-radius: 12px;" onclick="startInternetSaleFromPOS()" title="İnternet Satışı (Trendyol, Hepsiburada vb.)">
               🌐
             </button>
           </div>
@@ -2308,20 +2578,17 @@
 
       <!-- SON YAPILAN 5 İŞLEM PANELİ (POS KENAR PANELİ) -->
       <div class="card pos-recent-sidebar" id="pos-recent-sales-card">
-        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; border-bottom:1px solid var(--border); padding-bottom:10px; margin-bottom:12px;">
-          <div>
-            <h3 style="margin:0; font-size:1.02rem; font-weight:800; color:var(--text); display:flex; align-items:center; gap:6px;">
-              <span>🕒</span>
-              <span>Son Yapılan 5 İşlem</span>
-            </h3>
-            <div style="font-size:0.73rem; color:var(--text-muted); margin-top:2px;">Anlık satış takibi & çevrimdışı koruma</div>
-          </div>
-          <div style="display:flex; align-items:center; gap:6px;">
-            <button type="button" class="btn btn-secondary" style="width:auto; padding:6px 10px; font-size:0.78rem; border-radius:8px;" onclick="openPrinterSettingsModal()" title="80mm Termal Yazıcı Ayarları">
-              🖨️ Yazıcı
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; border-bottom:1px solid var(--border); padding-bottom:10px; margin-bottom:10px;">
+          <h3 style="margin:0; font-size:0.96rem; font-weight:800; color:var(--text); display:flex; align-items:center; gap:6px; white-space:nowrap;">
+            <span>🕒</span>
+            <span>Son 5 İşlem</span>
+          </h3>
+          <div style="display:flex; align-items:center; gap:5px; flex-shrink:0;">
+            <button type="button" class="btn btn-secondary" style="width:auto; padding:5px 8px; font-size:0.74rem; border-radius:8px; white-space:nowrap;" onclick="openPrinterSettingsModal()" title="80mm Termal Yazıcı Ayarları">
+              🖨️
             </button>
-            <button type="button" class="btn btn-secondary" style="width:auto; padding:6px 10px; font-size:0.78rem; border-radius:8px;" onclick="loadRecentPOSSales()" title="Son 5 işlemi yenile">
-              🔄 Yenile
+            <button type="button" class="btn btn-secondary" style="width:auto; padding:5px 8px; font-size:0.74rem; border-radius:8px; white-space:nowrap;" onclick="loadRecentPOSSales()" title="Son 5 işlemi yenile">
+              🔄
             </button>
           </div>
         </div>
@@ -3061,21 +3328,280 @@
     const THEME_LABELS = { light: '☀️ Açık', dark: '🌙 Gece', warm: '📜 Sıcak' };
     function setTheme(name) {
       document.documentElement.setAttribute('data-theme', name);
-      localStorage.setItem('app-theme', name);
+      localStorage.setItem('gallus-theme-v3', name);
       const btn = document.getElementById('theme-toggle-btn');
       if (btn) btn.textContent = THEME_LABELS[name] || name;
     }
     function cycleTheme() {
-      const cur = localStorage.getItem('app-theme') || 'light';
+      const cur = localStorage.getItem('gallus-theme-v3') || 'dark';
       const idx = THEMES.indexOf(cur);
       const next = THEMES[(idx + 1) % THEMES.length];
       setTheme(next);
     }
-    // Tema hemen yüklensin (FOUC önleme)
+    // Tema hemen yüklensin (Varsayılan: Gallus Crimson Gece Teması)
     (function initTheme() {
-      const saved = localStorage.getItem('app-theme') || 'light';
+      const saved = localStorage.getItem('gallus-theme-v3') || 'dark';
       document.documentElement.setAttribute('data-theme', saved);
+      document.addEventListener('DOMContentLoaded', () => {
+        const btn = document.getElementById('theme-toggle-btn');
+        if (btn) btn.textContent = THEME_LABELS[saved] || saved;
+        updateTopbarClock();
+        setInterval(updateTopbarClock, 30000);
+      });
     })();
+
+    function updateTopbarClock() {
+      const el = document.getElementById('gm-topbar-clock-text');
+      const heroClock = document.getElementById('gm-hero-clock-pill');
+      try {
+        const now = new Date();
+        const dateStr = now.toLocaleDateString('tr-TR', { day: 'numeric', month: 'long', year: 'numeric', weekday: 'long' });
+        const timeStr = now.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
+        if (el) el.textContent = `📅 ${dateStr} · ${timeStr}`;
+        if (heroClock) heroClock.textContent = `🕒 Saat: ${timeStr}`;
+      } catch (_) {}
+    }
+
+    function updateTopbarLiveCashTelemetry(summary, blind) {
+      const grp = document.getElementById('gm-live-telemetry-group');
+      const trio = document.getElementById('gm-kpi-trio-grid');
+      const hideForSimOrMissing = Boolean(window._simModeActive) || !summary || summary.expected_cash == null;
+      if (hideForSimOrMissing) {
+        if (grp) grp.style.display = 'none';
+        if (trio) trio.style.display = 'none';
+        return;
+      }
+      if (grp) grp.style.display = 'inline-flex';
+      if (trio) trio.style.display = 'grid';
+      const fmtSuffix = (v) => Number(v || 0).toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' ₺';
+      const fmtPrefix = (v) => '₺' + Number(v || 0).toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      const posTotal = summary.expected_pos != null ? summary.expected_pos : summary.pos_sales;
+
+      const cashEl = document.getElementById('gm-top-cash-val');
+      const posEl = document.getElementById('gm-top-pos-val');
+      const verEl = document.getElementById('gm-top-veresiye-val');
+      if (cashEl) cashEl.textContent = fmtSuffix(summary.expected_cash);
+      if (posEl) posEl.textContent = fmtSuffix(posTotal);
+      if (verEl) verEl.textContent = fmtSuffix(summary.credit_sales);
+
+      const kpiCash = document.getElementById('gm-kpi-cash-val');
+      const kpiCashSub = document.getElementById('gm-kpi-cash-sub');
+      const kpiPos = document.getElementById('gm-kpi-pos-val');
+      const kpiVer = document.getElementById('gm-kpi-veresiye-val');
+      if (kpiCash) kpiCash.textContent = fmtPrefix(summary.expected_cash);
+      if (kpiPos) kpiPos.textContent = fmtPrefix(posTotal);
+      if (kpiVer) kpiVer.textContent = fmtPrefix(summary.credit_sales);
+      if (kpiCashSub) {
+        const pw = Number(summary.patron_withdrawals || 0);
+        kpiCashSub.textContent = pw > 0
+          ? `Kasada Mevcut · Patron Çekişi: -${fmtPrefix(pw)}`
+          : 'Kasada Nakit Mevcut';
+      }
+    }
+
+    function resolveProductImageUrl(prod) {
+      if (!prod) return '/static/img/products/genel-urun.jpg';
+      const raw = String(prod.image_path || '').trim();
+      if (raw.startsWith('data:image/') || raw.startsWith('/static/img/products/')) {
+        return raw;
+      }
+      const low = String(prod.name || prod.product_name || '').toLowerCase();
+      const unit = String(prod.unit || 'adet').toLowerCase();
+      if (low.includes('yumurta')) {
+        if (low.includes('15') || low.includes('10') || low.includes('20') || low.includes('1 adet') || low.includes('tek')) {
+          return '/static/img/products/yumurta-15.jpg';
+        }
+        return '/static/img/products/yumurta-30.jpg';
+      }
+      if (low.includes('kum') || low.includes('litter')) return '/static/img/products/kedi-kumu.jpg';
+      if (low.includes('tırmalama') || low.includes('tirmalama') || low.includes('minder')) return '/static/img/products/kedi-tirmalama.jpg';
+      if (low.includes('taşıma') || low.includes('tasima') || low.includes('kafes')) return '/static/img/products/tasima-kutusu.jpg';
+      if (low.includes('kuş') || low.includes('kus') || low.includes('muhabbet')) return '/static/img/products/kus-yemi.jpg';
+      if (low.includes('buğday') || low.includes('bugday')) return '/static/img/products/bugday.jpg';
+      if (low.includes('tavuk') || low.includes('civciv') || low.includes('yem')) return '/static/img/products/tavuk-yemi.jpg';
+      if (low.includes('köpek') || low.includes('kopek') || low.includes('dog') || low.includes('kuzulu') || low.includes('kuzu')) {
+        return (unit === 'kg' || low.includes('açık') || low.includes('acik'))
+          ? '/static/img/products/kopek-mamasi-acik.jpg'
+          : '/static/img/products/kopek-mamasi-cuval.jpg';
+      }
+      if (low.includes('kedi') || low.includes('cat') || low.includes('pancho') || low.includes('pure life') || low.includes('enjoy') || low.includes('reflex')) {
+        if (low.includes('85g') || low.includes('fish') || low.includes('yaş') || low.includes('yas') || low.includes('konserve')) {
+          return '/static/img/products/kedi-yas-mama.jpg';
+        }
+        return (unit === 'kg' || low.includes('açık') || low.includes('acik'))
+          ? '/static/img/products/kedi-mamasi-acik.jpg'
+          : '/static/img/products/kedi-mamasi-cuval.jpg';
+      }
+      return '/static/img/products/genel-urun.jpg';
+    }
+
+    let _posQuickFilter = 'popular';
+    function setPOSQuickFilter(mode, btnEl) {
+      _posQuickFilter = mode || 'popular';
+      document.querySelectorAll('.gm-prod-filter-btn').forEach((b) => b.classList.remove('active'));
+      if (btnEl) btnEl.classList.add('active');
+      renderPOSQuickProductsGrid();
+    }
+
+    function _guessProductEmoji(name, unit) {
+      const low = String(name || '').toLowerCase();
+      if (low.includes('yumurta')) return '🥚';
+      if (low.includes('kum')) return '🪣';
+      if (low.includes('kedi')) return '🐱';
+      if (low.includes('köpek') || low.includes('kopek')) return '🐶';
+      if (low.includes('tavuk') || low.includes('yem') || low.includes('buğday') || low.includes('bugday')) return '🌾';
+      if (low.includes('kuş') || low.includes('kus')) return '🐦';
+      if (unit === 'kg') return '⚖️';
+      return '📦';
+    }
+
+    let _popularSalesScoreMap = {};
+    let _popularSalesScoreLoaded = false;
+
+    function _normTrSearch(s) {
+      return String(s || '')
+        .replace(/İ/g, 'i').replace(/I/g, 'ı').toLowerCase()
+        .replace(/ı/g, 'i').replace(/ğ/g, 'g').replace(/ü/g, 'u')
+        .replace(/ş/g, 's').replace(/ö/g, 'o').replace(/ç/g, 'c');
+    }
+
+    function _isExcludedFromPopular(p) {
+      const raw = _normTrSearch(p && p.name);
+      const price = Number((p && p.sale_price) || 0);
+      // 150 TL olan 30'lu yumurta kolisi popülerlerde gözükmez (sadece 180 TL olan 30'lu gözükür)
+      if (raw.includes('yumurta') && (/(^|\D)30(\D|$)/.test(raw) || raw.includes('koli') || raw.includes('viyol'))) {
+        if (Math.abs(price - 150) < 0.5 || (price > 0 && price < 175)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function _getPopularProductRank(p) {
+      const raw = _normTrSearch(p && p.name);
+      const unit = String((p && p.unit) || '').toLowerCase();
+      if (raw.includes('yumurta')) {
+        if (/(^|\D)30(\D|$)/.test(raw) || raw.includes('koli') || raw.includes('viyol')) return 1;
+        if (/(^|\D)15(\D|$)/.test(raw)) return 2;
+        if (/(^|\D)10(\D|$)/.test(raw)) return 3;
+        if (/(^|\D)20(\D|$)/.test(raw)) return 4;
+        if (raw.includes('tek') || /(^|\D)1(\D|$)/.test(raw) || raw.includes('adet')) return 5;
+        return 5.5;
+      }
+      if (raw.includes('kedi') && (raw.includes('acik') || unit === 'kg')) return 6;
+      if (raw.includes('acik') && raw.includes('mama') && !raw.includes('kopek')) return 6.5;
+      return 100;
+    }
+
+    function _getPopularSalesScore(p) {
+      if (!p) return 0;
+      const byId = _popularSalesScoreMap[`id:${p.id}`] || 0;
+      const byName = _popularSalesScoreMap[`nm:${_normTrSearch(p.name)}`] || 0;
+      const direct = Number(p.sales_count || p.sold_count || p.total_sold || 0);
+      return Math.max(byId, byName, direct);
+    }
+
+    async function loadPopularSalesScoresOnce() {
+      if (_popularSalesScoreLoaded) return;
+      _popularSalesScoreLoaded = true;
+      try {
+        const res = await fetchWithAuth('/api/sales/history?limit=500');
+        if (!res.ok) return;
+        const json = await res.json();
+        const sales = Array.isArray(json.sales) ? json.sales : (Array.isArray(json) ? json : []);
+        const scores = {};
+        sales.forEach((s) => {
+          if (!s || s.status === 'cancelled') return;
+          const items = Array.isArray(s.items) ? s.items : [];
+          if (items.length) {
+            items.forEach((it) => {
+              const pid = it.product_id;
+              const nm = _normTrSearch(it.product_name || '');
+              const w = Math.max(1, Number(it.quantity || 1));
+              if (pid != null) scores[`id:${pid}`] = (scores[`id:${pid}`] || 0) + w;
+              if (nm) scores[`nm:${nm}`] = (scores[`nm:${nm}`] || 0) + w;
+            });
+          } else {
+            const pid = s.product_id;
+            const nm = _normTrSearch(s.product_name || '');
+            const w = Math.max(1, Number(s.quantity || 1));
+            if (pid != null) scores[`id:${pid}`] = (scores[`id:${pid}`] || 0) + w;
+            if (nm) scores[`nm:${nm}`] = (scores[`nm:${nm}`] || 0) + w;
+          }
+        });
+        _popularSalesScoreMap = scores;
+        if (_posQuickFilter === 'popular') renderPOSQuickProductsGrid();
+      } catch (e) {}
+    }
+
+    function renderPOSQuickProductsGrid() {
+      const grid = document.getElementById('pos-quick-products-grid');
+      if (!grid) return;
+      const list = Array.isArray(allProductsCache) ? allProductsCache : [];
+      if (!list.length) {
+        grid.innerHTML = '<div style="grid-column:1/-1; text-align:center; padding:22px 8px; color:var(--text-muted); font-size:0.8rem;">Henüz ürün bulunmuyor.</div>';
+        return;
+      }
+      let filtered = list.slice();
+      if (_posQuickFilter === 'kg') {
+        filtered = filtered.filter((p) => String(p.unit || '').toLowerCase() === 'kg');
+      } else if (_posQuickFilter === 'popular') {
+        if (!_popularSalesScoreLoaded) loadPopularSalesScoresOnce();
+        filtered = filtered
+          .filter((p) => !_isExcludedFromPopular(p))
+          .map((p, idx) => ({ p, idx, rank: _getPopularProductRank(p), sales: _getPopularSalesScore(p) }))
+          .sort((a, b) => (a.rank - b.rank) || (b.sales - a.sales) || (a.idx - b.idx))
+          .map((x) => x.p)
+          .slice(0, 15);
+      } else {
+        filtered = filtered.slice(0, 36);
+      }
+      if (!filtered.length) {
+        grid.innerHTML = '<div style="grid-column:1/-1; text-align:center; padding:22px 8px; color:var(--text-muted); font-size:0.8rem;">Bu filtrede ürün bulunamadı.</div>';
+        return;
+      }
+      grid.innerHTML = filtered.map((p) => {
+        const priceNum = Number(p.sale_price || 0);
+        const priceText = priceNum > 0 ? `${priceNum.toFixed(0)} ₺` : '—';
+        const safeName = String(p.name || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const imgUrl = resolveProductImageUrl(p);
+        const thumbHtml = `<img src="${imgUrl}" alt="${safeName}" loading="lazy" onerror="this.onerror=null;this.src='/static/img/products/genel-urun.jpg';">`;
+        return `
+          <div class="gm-prod-card" onclick="addProductByIdToPOS(${Number(p.id)})" title="${safeName} — Sepete ekle">
+            <div class="gm-prod-card-thumb">${thumbHtml}</div>
+            <div class="gm-prod-card-name">${safeName}</div>
+            <div class="gm-prod-card-foot">
+              <span class="gm-prod-card-price">${priceText}</span>
+              <span class="gm-prod-card-add">+</span>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function addProductByIdToPOS(prodId) {
+      const prod = (allProductsCache || []).find((p) => Number(p.id) === Number(prodId));
+      if (prod) addProductToPOSCart(prod);
+    }
+
+    function clearPOSCart() {
+      if (!posCart || posCart.length === 0) return;
+      posCart = [];
+      posCustomTotal = null;
+      renderPOSCart();
+      showToast('🗑️ Sepet temizlendi.');
+    }
+
+    function selectInlinePOSPayment(pm) {
+      const hid = document.getElementById('pos-selected-payment-hidden');
+      if (hid) hid.value = pm;
+      ['nakit', 'kart', 'veresiye'].forEach((k) => {
+        const b = document.getElementById('gm-pm-btn-' + k);
+        if (!b) return;
+        b.classList.remove('active-nakit', 'active-kart', 'active-veresiye');
+        if (k === pm) b.classList.add('active-' + k);
+      });
+    }
 
     let posCart = [];
     let codeReader = null;
@@ -3169,6 +3695,7 @@
         if (m) m.style.display = 'flex';
       });
     }
+    window.askUniversalConfirm = askUniversalConfirm;
 
     function resolveUniversalConfirm(accepted) {
       const m = document.getElementById('universal-confirm-modal-overlay');
@@ -3178,17 +3705,73 @@
       if (fn) fn(!!accepted);
     }
 
+    let _upromptResolver = null;
+    function askUniversalPrompt(title, messageText, defaultValue = '', opts = {}) {
+      return new Promise((resolve) => {
+        _upromptResolver = resolve;
+        const m = document.getElementById('universal-prompt-modal-overlay');
+        const tEl = document.getElementById('uprompt-title');
+        const bEl = document.getElementById('uprompt-body');
+        const inp = document.getElementById('uprompt-input');
+        const aBtn = document.getElementById('uprompt-accept-btn');
+        if (tEl) tEl.innerText = title || '✏️ Değer Giriniz';
+        if (bEl) {
+          const safeMsg = String(messageText || '')
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/\n/g, '<br>');
+          bEl.innerHTML = safeMsg;
+        }
+        if (aBtn) aBtn.innerText = opts.acceptText || '✅ Uygula';
+        if (inp) {
+          inp.type = opts.inputType === 'number' ? 'text' : (opts.inputType || 'text');
+          inp.inputMode = opts.inputMode || (opts.numeric ? 'decimal' : 'text');
+          inp.placeholder = opts.placeholder || '';
+          inp.value = defaultValue !== undefined && defaultValue !== null ? String(defaultValue) : '';
+          inp.onkeydown = (ev) => {
+            if (ev.key === 'Enter') { ev.preventDefault(); submitUniversalPrompt(); }
+            else if (ev.key === 'Escape') { ev.preventDefault(); resolveUniversalPrompt(null); }
+          };
+        }
+        if (m) m.style.display = 'flex';
+        setTimeout(() => {
+          if (inp) {
+            inp.focus();
+            inp.select();
+          }
+        }, 40);
+      });
+    }
+    window.askUniversalPrompt = askUniversalPrompt;
+
+    function submitUniversalPrompt() {
+      const inp = document.getElementById('uprompt-input');
+      resolveUniversalPrompt(inp ? inp.value : '');
+    }
+
+    function resolveUniversalPrompt(value) {
+      const m = document.getElementById('universal-prompt-modal-overlay');
+      if (m) m.style.display = 'none';
+      const fn = _upromptResolver;
+      _upromptResolver = null;
+      if (fn) fn(value);
+    }
+
     function setWebRole(role) {
       const isMaster = (role === 'admin');
       sessionStorage.setItem('user_role', isMaster ? 'admin' : 'personnel');
+      window.currentUserRole = isMaster ? 'patron' : 'calisan';
 
       const lockBadge = document.getElementById('nav-lock-badge');
       const profileName = document.getElementById('user-profile-name');
+      const trioGrid = document.getElementById('gm-kpi-trio-grid');
+      const liveGrp = document.getElementById('gm-live-telemetry-group');
 
       if (isMaster) {
         document.body.classList.remove('role-personnel');
         document.body.classList.add('role-admin');
         sessionStorage.setItem('farm_unlocked', 'true');
+        if (trioGrid) trioGrid.style.display = 'grid';
+        if (liveGrp) liveGrp.style.display = 'inline-flex';
 
         if (lockBadge) {
           lockBadge.style.display = 'inline-flex';
@@ -3290,6 +3873,18 @@
 
       document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
       document.querySelectorAll('.nav-item').forEach(el => el.classList.remove('active'));
+      document.querySelectorAll('.gm-side-item[data-side-tab]').forEach(el => {
+        el.classList.toggle('active', el.getAttribute('data-side-tab') === tabId);
+      });
+      const _tabTitles = {
+        pos: 'Hızlı Satış (POS)',
+        stock: 'Stok Kataloğu',
+        reports: 'Satış Raporları & Analiz',
+        ai: 'AI Ambalaj Kayıt',
+        'web-orders': 'Web Siparişleri & Bülten'
+      };
+      const _titleEl = document.getElementById('gm-active-view-title');
+      if (_titleEl && _tabTitles[tabId]) _titleEl.textContent = _tabTitles[tabId];
       
       const tabEl = document.getElementById('tab-' + tabId);
       if (tabEl) tabEl.classList.add('active');
@@ -4591,6 +5186,10 @@
         });
       }
 
+      if (posCustomTotal !== null) {
+        posCustomTotal = null;
+        showToast("ℹ️ Sepet güncellendiği için özel toplam sıfırlandı, yeni tutar hesaplandı.");
+      }
       playBeep();
       renderPOSCart();
       closeWeightSaleModal();
@@ -4643,28 +5242,37 @@
           subtotal: uPrice
         });
       }
+      if (posCustomTotal !== null) {
+        posCustomTotal = null;
+        showToast("ℹ️ Sepet değiştiği için özel toplam sıfırlandı.");
+      }
       playBeep();
       renderPOSCart();
       showToast("✅ " + prod.name + " sepete eklendi");
     }
 
-    function editPOSItemPrice(index) {
+    async function editPOSItemPrice(index) {
       const item = posCart[index];
       if (!item) return;
-      const currentPrice = item.unit_price.toFixed(2);
-      const origPrice = (item.original_unit_price !== undefined ? item.original_unit_price : item.unit_price).toFixed(2);
-      const input = prompt(
+      const currentPrice = Number(item.unit_price || 0).toFixed(2);
+      const origPrice = Number(item.original_unit_price !== undefined ? item.original_unit_price : item.unit_price).toFixed(2);
+      const input = await askUniversalPrompt(
+        '✏️ Birim Fiyatı Düzenle',
         `"${item.product_name}" için bu satışa özel birim satış fiyatını girin (TL):\n(Normal Liste Fiyatı: ${origPrice} ₺)`,
-        currentPrice
+        currentPrice,
+        { numeric: true, placeholder: '0.00', acceptText: '💾 Fiyatı Uygula' }
       );
       if (input === null) return;
-      const val = parseFloat(input.replace(',', '.').trim());
+      const val = parseFloat(String(input).replace(',', '.').trim());
       if (isNaN(val) || val < 0) {
         showToast("❌ Geçersiz birim fiyat!");
         return;
       }
       item.unit_price = Math.round(val * 100) / 100;
       item.subtotal = Math.round(item.quantity * item.unit_price * 100) / 100;
+      if (posCustomTotal !== null) {
+        posCustomTotal = null;
+      }
       showToast(`✏️ "${item.product_name}" birim fiyatı ${item.unit_price.toFixed(2)} ₺ yapıldı.`);
       renderPOSCart();
     }
@@ -4674,23 +5282,28 @@
       if (!item) return;
       item.unit_price = item.original_unit_price !== undefined ? item.original_unit_price : item.unit_price;
       item.subtotal = Math.round(item.quantity * item.unit_price * 100) / 100;
+      if (posCustomTotal !== null) {
+        posCustomTotal = null;
+      }
       showToast(`↺ "${item.product_name}" orijinal birim fiyatına (${item.unit_price.toFixed(2)} ₺) döndürüldü.`);
       renderPOSCart();
     }
 
-    function editPOSTotalAmount() {
+    async function editPOSTotalAmount() {
       if (posCart.length === 0) {
         showToast("⚠️ Sepetiniz henüz boş!");
         return;
       }
-      const calcTotal = Math.round(posCart.reduce((sum, item) => sum + item.subtotal, 0) * 100) / 100;
+      const calcTotal = Math.round(posCart.reduce((sum, item) => sum + Number(item.subtotal || 0), 0) * 100) / 100;
       const currentVal = (posCustomTotal !== null ? posCustomTotal : calcTotal).toFixed(2);
-      const input = prompt(
+      const input = await askUniversalPrompt(
+        '✏️ Fiş Genel Toplamını Düzenle',
         `Bu satış fişi için Genel Toplam Tutarı girin (İskonto / Yuvarlama):\n(Hesaplanan Normal Tutar: ${calcTotal.toFixed(2)} ₺)`,
-        currentVal
+        currentVal,
+        { numeric: true, placeholder: '0.00', acceptText: '💾 Toplamı Uygula' }
       );
       if (input === null) return;
-      const val = parseFloat(input.replace(',', '.').trim());
+      const val = parseFloat(String(input).replace(',', '.').trim());
       if (isNaN(val) || val < 0) {
         showToast("❌ Geçersiz toplam tutar!");
         return;
@@ -4729,9 +5342,11 @@
         const unitLabel = isKg ? 'kg' : 'adet';
         const qtyFormatted = isKg ? Number(item.quantity).toFixed(3) : item.quantity;
 
+        const cartImgUrl = resolveProductImageUrl(item);
         return `
-          <div style="display:flex; justify-content:space-between; align-items:center; padding:10px 0; border-bottom:1px solid var(--border);">
-            <div style="flex:1;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; padding:10px 0; border-bottom:1px solid var(--border);">
+            <img src="${cartImgUrl}" alt="" style="width:42px; height:42px; border-radius:9px; object-fit:cover; border:1px solid var(--border); flex-shrink:0;" onerror="this.onerror=null;this.src='/static/img/products/genel-urun.jpg';">
+            <div style="flex:1; min-width:0;">
               <div style="font-weight:600; font-size:0.95rem; display:flex; align-items:center; flex-wrap:wrap; gap:6px;">
                 <span>${item.product_name}</span>
                 ${isKg ? `
@@ -4791,6 +5406,10 @@
           posCart[index].quantity = isKg ? Math.round(newQ * 1000) / 1000 : Math.round(newQ);
           posCart[index].subtotal = Math.round(posCart[index].quantity * posCart[index].unit_price * 100) / 100;
         }
+        if (posCustomTotal !== null) {
+          posCustomTotal = null;
+          showToast("ℹ️ Miktar değiştiği için özel toplam sıfırlandı.");
+        }
         playBeep();
         renderPOSCart();
       }
@@ -4806,6 +5425,10 @@
         posCart[index].quantity = isKg ? Math.round(q * 1000) / 1000 : q;
         posCart[index].subtotal = Math.round(posCart[index].quantity * posCart[index].unit_price * 100) / 100;
       }
+      if (posCustomTotal !== null) {
+        posCustomTotal = null;
+        showToast("ℹ️ Miktar değiştiği için özel toplam sıfırlandı.");
+      }
       playBeep();
       renderPOSCart();
     }
@@ -4813,6 +5436,10 @@
     function removeFromPOSCart(index) {
       if (posCart[index]) {
         posCart.splice(index, 1);
+        if (posCustomTotal !== null) {
+          posCustomTotal = null;
+          if (posCart.length > 0) showToast("ℹ️ Ürün çıkarıldığı için özel toplam sıfırlandı.");
+        }
         renderPOSCart();
       }
     }
@@ -5444,7 +6071,8 @@
     }
 
     function openEditRecentSaleModal(saleId) {
-      const sale = (_recentPOSSalesCache || []).find(s => Number(s.id) === Number(saleId) && s.entry_type !== 'collection');
+      const sale = (_recentPOSSalesCache || []).find(s => Number(s.id) === Number(saleId) && s.entry_type !== 'collection')
+        || (_allSalesData || []).find(s => Number(s.id) === Number(saleId));
       if (!sale) {
         showToast("⚠️ Düzenlenecek satış bulunamadı.");
         return;
@@ -5471,7 +6099,12 @@
     async function submitEditRecentSale(e) {
       e.preventDefault();
       const saleId = parseInt(document.getElementById('pers-sale-id').value);
-      const total_amount = parseFloat(document.getElementById('pers-total-amount').value || '0');
+      const rawTotalStr = String(document.getElementById('pers-total-amount').value || '').replace(',', '.').trim();
+      const total_amount = Math.round(parseFloat(rawTotalStr) * 100) / 100;
+      if (isNaN(total_amount) || total_amount < 0) {
+        showToast("❌ Geçerli bir toplam tutar giriniz!");
+        return;
+      }
       const payment_method = document.getElementById('pers-payment-method').value;
       const customer_name = (document.getElementById('pers-customer-name').value || '').trim();
       if (payment_method === 'veresiye' && !customer_name) {
@@ -5480,7 +6113,8 @@
       }
       const pmLbl = payment_method === 'kart' ? 'POS' : (payment_method === 'veresiye' ? `Veresiye (${customer_name})` : 'Nakit');
       closeEditRecentSaleModal();
-      const editSaleObj = (_recentPOSSalesCache || []).find(s => Number(s.id) === Number(saleId) && s.entry_type !== 'collection');
+      const editSaleObj = (_recentPOSSalesCache || []).find(s => Number(s.id) === Number(saleId) && s.entry_type !== 'collection')
+        || (_allSalesData || []).find(s => Number(s.id) === Number(saleId));
       const dispSaleNo = (editSaleObj && editSaleObj.receipt_no) ? editSaleObj.receipt_no : saleId;
       const ok = await askUniversalConfirm(
         '✏️ Satış Düzenleme Onayı',
@@ -5501,6 +6135,7 @@
           if (Array.isArray(json.recent_sales)) loadRecentPOSSales(json.recent_sales);
           else loadRecentPOSSales();
           loadTodayCashSummary();
+          if (window.currentUserRole !== 'calisan' && typeof loadSalesHistory === 'function') loadSalesHistory();
         }
       } catch (err) {
         showToast("⚠️ Satış güncellenemedi.");
@@ -5670,7 +6305,12 @@
           return;
         }
         if (json && json.requires_confirmation) {
-          if (confirm(json.message || `⚠️ Yüksek tutar (${Number(finalTotal).toFixed(2)} ₺). Satışı onaylıyor musunuz?`)) {
+          const okHigh = await askUniversalConfirm(
+            '⚠️ Yüksek Tutar Onayı',
+            json.message || `⚠️ Yüksek tutar (${Number(finalTotal).toFixed(2)} ₺). Satışı onaylıyor musunuz?`,
+            '✅ Evet, Onayla'
+          );
+          if (okHigh) {
             json = await postSaleWithWakeupAndOfflineFallback({
               ...salePayload,
               idempotency_key: idempotencyKey + '_confirmed',
@@ -5937,7 +6577,12 @@
         };
         let json = await postSaleWithWakeupAndOfflineFallback(netPayload);
         if (json && json.requires_confirmation) {
-          if (confirm(json.message || `⚠️ Yüksek tutar (${Number(finalTotal).toFixed(2)} ₺). Onaylıyor musunuz?`)) {
+          const okHighNet = await askUniversalConfirm(
+            '⚠️ Yüksek Tutar Onayı',
+            json.message || `⚠️ Yüksek tutar (${Number(finalTotal).toFixed(2)} ₺). Onaylıyor musunuz?`,
+            '✅ Evet, Onayla'
+          );
+          if (okHighNet) {
             json = await postSaleWithWakeupAndOfflineFallback({
               ...netPayload,
               idempotency_key: idempotencyKey + '_confirmed',
@@ -6210,7 +6855,7 @@
         return `
           <div class="product-item" style="content-visibility:auto; contain-intrinsic-size:0 80px; flex-wrap:wrap; gap:10px; align-items:center; background:var(--card-hover); border-radius:12px; padding:12px; border:1px solid var(--border-subtle); margin-bottom:8px;">
             <div style="position:relative; cursor:pointer;" onclick="openEditProductModal(${p.id})" title="Fotoğraf Ekle / Ürünü Düzenle">
-              <img src="${p.image_path || '/static/placeholder.png'}" id="prod-img-${p.id}" onerror="handleProductImageError(this, '${p.image_path || ''}')" style="width:54px; height:54px; border-radius:10px; object-fit:cover; border:1px solid var(--border);">
+              <img src="${resolveProductImageUrl(p)}" id="prod-img-${p.id}" onerror="this.onerror=null;this.src='/static/img/products/genel-urun.jpg';" style="width:54px; height:54px; border-radius:10px; object-fit:cover; border:1px solid var(--border);">
               <span style="position:absolute; bottom:-4px; right:-4px; background:var(--accent); color:#fff; border-radius:50%; width:20px; height:20px; font-size:11px; display:flex; align-items:center; justify-content:center; box-shadow:0 2px 5px rgba(0,0,0,0.25);" title="Fotoğraf Değiştir">📷</span>
             </div>
             <div class="product-info" style="min-width:140px; flex:1; cursor:pointer;" onclick="openEditProductModal(${p.id})">
@@ -6466,9 +7111,14 @@
     }
 
     async function quickEditPrice(productId, currentPrice, productName) {
-      const input = prompt(`'${productName}' için yeni SATIŞ FİYATINI (₺) giriniz:`, currentPrice.toFixed(2));
+      const input = await askUniversalPrompt(
+        '✏️ Satış Fiyatını Düzenle',
+        `'${productName}' için yeni SATIŞ FİYATINI (₺) giriniz:`,
+        Number(currentPrice || 0).toFixed(2),
+        { numeric: true, placeholder: '0.00', acceptText: '💾 Kaydet' }
+      );
       if (input === null) return;
-      const newPrice = parseFloat(input.replace(',', '.').trim());
+      const newPrice = parseFloat(String(input).replace(',', '.').trim());
       if (isNaN(newPrice) || newPrice < 0) {
         showToast("⚠️ Geçersiz fiyat!");
         return;
@@ -6491,7 +7141,12 @@
     }
 
     async function editProductStockPrompt(id, currentStock, name) {
-      const input = prompt(`'${name}' için yeni stok miktarını giriniz:`, currentStock);
+      const input = await askUniversalPrompt(
+        '📦 Stok Miktarını Düzenle',
+        `'${name}' için yeni stok miktarını giriniz:`,
+        currentStock,
+        { numeric: true, placeholder: '0', acceptText: '💾 Kaydet' }
+      );
       if (input === null) return;
       const newStock = parseFloat(String(input).replace(',', '.').trim());
       if (isNaN(newStock) || newStock < 0) {
@@ -6509,7 +7164,12 @@
     }
 
     async function deleteProductPrompt(id, name) {
-      if (!confirm(`'${name}' ürününü stok kataloğundan silmek istediğinize emin misiniz?`)) return;
+      const okDel = await askUniversalConfirm(
+        '🗑️ Ürün Silme Onayı',
+        `'${name}' ürününü stok kataloğundan silmek istediğinize emin misiniz?`,
+        '🗑️ Evet, Sil'
+      );
+      if (!okDel) return;
       const res = await fetchWithAuth(`/api/products/${id}`, { method: 'DELETE' });
       const json = await res.json();
       showToast(json.message);
@@ -6525,7 +7185,8 @@
       const select = document.getElementById('pos-product-picker');
       if (!select) return;
 
-      select.innerHTML = '<option value="">-- Ürün Listesinden Seçin --</option>';
+      select.innerHTML = '<option value="">Tüm Ürünler</option>';
+      renderPOSQuickProductsGrid();
 
       const grouped = {};
       allProductsCache.forEach(p => {
@@ -6803,7 +7464,7 @@
 
         let { res, json } = await sendExp(false);
         if (res.status === 409 && json.requires_confirmation) {
-          if (confirm(json.message || `⚠️ Yüksek gider tutarı (${amount.toFixed(2)} ₺). Onaylıyor musunuz?`)) {
+          if (await askUniversalConfirm('⚠️ Yüksek Gider Onayı', json.message || `⚠️ Yüksek gider tutarı (${amount.toFixed(2)} ₺). Onaylıyor musunuz?`, '✅ Onayla')) {
             ({ res, json } = await sendExp(true));
           } else {
             return;
@@ -7391,7 +8052,10 @@
               ${s.note ? `<span>• <i>${s.note}</i></span>` : ''}
             </div>
             ${(!isCancelled && window.currentUserRole !== 'calisan') ? `
-            <div style="display:flex; gap:6px;">
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn" style="padding:4px 10px; font-size:0.75rem; font-weight:700; background:rgba(16,185,129,0.12); color:#059669; border:1px solid rgba(16,185,129,0.3); border-radius:6px; cursor:pointer;" onclick="openEditRecentSaleModal(${s.id})">
+                💰 Tutar/Ödeme Düzenle
+              </button>
               <button type="button" class="btn" style="padding:4px 10px; font-size:0.75rem; font-weight:700; background:rgba(14,165,233,0.12); color:#0284C7; border:1px solid rgba(14,165,233,0.3); border-radius:6px; cursor:pointer;" onclick="openEditSaleDatetimeModal('${s.id}', '${s.sold_at}', ${s.total_amount}, '${safeCustName}')">
                 ✏️ Tarih/Saat Düzenle
               </button>
@@ -7700,7 +8364,7 @@
           key = (s.customer_name && s.customer_name.trim()) ? s.customer_name.trim() : 'İsimsiz / Genel Müşteriler';
           icon = '👤';
         } else if (groupBy === 'date') {
-          key = (s.sold_at || '').split(' ')[0] || 'Tarihsiz';
+          key = (s.sold_at || '').replace('T', ' ').split(' ')[0] || 'Tarihsiz';
           icon = '📅';
         } else if (groupBy === 'channel') {
           if (s.channel === 'internet') {
@@ -7718,10 +8382,12 @@
       let html = '';
       for (const [key, grp] of Object.entries(groups)) {
         const grpSales = grp.sales;
-        const grpTotal = grpSales.reduce((sum, s) => sum + Number(s.total_amount || 0), 0);
-        const grpItems = grpSales.reduce((sum, s) => sum + Number(s.item_count || 0), 0);
-        const allGrpSelected = grpSales.every(s => _selectedSaleIds.has(String(s.id)));
-        const idsJson = JSON.stringify(grpSales.map(s => String(s.id)));
+        const activeGrpSales = grpSales.filter(s => String(s.status || 'active').toLowerCase() !== 'cancelled');
+        const cancelledCnt = grpSales.length - activeGrpSales.length;
+        const grpTotal = Math.round(activeGrpSales.reduce((sum, s) => sum + Number(s.total_amount || 0), 0) * 100) / 100;
+        const grpItems = activeGrpSales.reduce((sum, s) => sum + Number(s.item_count || (s.items ? s.items.length : 0)), 0);
+        const allGrpSelected = activeGrpSales.length > 0 && activeGrpSales.every(s => _selectedSaleIds.has(String(s.id)));
+        const idsJson = JSON.stringify(activeGrpSales.map(s => String(s.id)));
 
         html += `
           <div style="background:var(--card-hover); border:1px solid var(--border); border-radius:14px; padding:14px; margin-bottom:14px;">
@@ -7730,7 +8396,7 @@
                 <span style="font-size:1.25rem;">${grp.icon}</span>
                 <div>
                   <div style="font-weight:800; font-size:1rem; color:var(--text);">${key}</div>
-                  <div style="font-size:0.75rem; color:var(--text-muted);">${grpSales.length} fiş / işlem • ${grpItems} adet ürün</div>
+                  <div style="font-size:0.75rem; color:var(--text-muted);">${activeGrpSales.length} aktif fiş${cancelledCnt > 0 ? ` (+${cancelledCnt} iptal)` : ''} • ${grpItems} kalem ürün</div>
                 </div>
               </div>
               <div style="display:flex; align-items:center; gap:10px;">
@@ -9097,7 +9763,7 @@
           return;
         }
         if (res.status === 409 && json.requires_confirmation) {
-          if (confirm(json.message)) {
+          if (await askUniversalConfirm('⚠️ Onay Gerekli', json.message, '✅ Onayla')) {
             ({ res, json } = await sendOpen(true, _morningMismatchWarnedOnce));
           } else {
             return;
@@ -9145,8 +9811,11 @@
         const s = json.summary;
         window._todayCashSummary = s;
         const blind = isEmployeeBlindMode();
+        updateTopbarLiveCashTelemetry(s, blind);
+        if (typeof syncMiddayCloseUI === 'function') syncMiddayCloseUI(s);
 
         if (s.is_closed) {
+          bar.classList.remove('is-open-clean');
           const hasDiff = !!s.has_difference;
           bar.style.borderColor = hasDiff ? '#EF4444' : '#6366F1';
           bar.style.background = hasDiff ? 'rgba(239, 68, 68, 0.12)' : 'rgba(99, 102, 241, 0.1)';
@@ -9186,6 +9855,7 @@
             `;
           }
         } else if (!s.is_open) {
+          bar.classList.remove('is-open-clean');
           bar.style.borderColor = '#F59E0B';
           bar.style.background = 'rgba(245, 158, 11, 0.1)';
           txt.innerHTML = `<b style="color:#D97706;">🌅 Gün Açılışı Bekleniyor (${s.business_date})</b><div style="font-size:0.76rem; color:var(--text-muted); margin-top:2px;">Satışlara başlamak için kasadaki başlangıç nakit tutarını sayıp giriniz.</div>`;
@@ -9195,39 +9865,29 @@
             setTimeout(() => openCashDayModal(), 250);
           }
         } else {
-          bar.style.borderColor = 'rgba(16, 185, 129, 0.45)';
-          bar.style.background = 'var(--card)';
+          bar.classList.add('is-open-clean');
+          bar.style.borderColor = '';
+          bar.style.background = '';
           const openTime = (s.day?.opened_at || '').split(' ')[1]?.slice(0, 5) || '';
           const openBy = s.day?.opened_by || 'Kullanıcı';
+          const timeChip = openTime ? `<span class="gm-status-time-chip">🕒 ${openTime}</span>` : '';
+          txt.innerHTML = `
+            <span class="gm-day-open-pill"><span class="gm-day-open-dot"></span>Gün Açık — Satışa Hazır (${s.business_date})</span>
+            <span class="gm-status-sep" aria-hidden="true"></span>
+            <span class="gm-status-opener">👤 Günü açan: <b>${openBy}</b></span>
+            ${timeChip}
+          `;
           if (blind) {
             // ÇALIŞAN MODU: Kasada kaç para var veya bugünkü ciro kesinlikle gösterilmez!
-            txt.innerHTML = `
-              <div style="font-size:0.92rem; font-weight:900; color:#10B981;">
-                🟢 Gün Açık — Satışa Hazır (${s.business_date})
-              </div>
-              <div style="font-size:0.74rem; color:var(--text-muted); margin-top:2px;">
-                Günü açan: <b>${openBy}</b> (${openTime})
-              </div>
-            `;
-            acts.innerHTML = '';
-          } else {
-            // PATRON MODU: Tüm canlı kasa ve ciro bilgisi tek bakışta görünür
-            txt.innerHTML = `
-              <div style="font-size:0.9rem; font-weight:800; color:var(--text);">
-                👑 <b>Patron Özeti</b> — Sabah: <span style="color:var(--accent);">${Number(s.opening_amount).toFixed(2)} ₺</span>
-                → Beklenen Kasa: <span style="color:#10B981;">${Number(s.expected_cash).toFixed(2)} ₺</span>
-                · Bugünkü Ciro: <span style="color:#3B82F6;">${Number(s.total_revenue || 0).toFixed(2)} ₺</span>
-              </div>
-              <div style="font-size:0.73rem; color:var(--text-muted); margin-top:3px; display:flex; gap:10px; flex-wrap:wrap;">
-                <span>💵 Nakit: <b>+${Number(s.cash_sales).toFixed(2)} ₺</b></span>
-                <span>💳 POS: <b>+${Number(s.pos_sales || 0).toFixed(2)} ₺</b></span>
-                <span>📒 Veresiye: <b>${Number(s.credit_sales || 0).toFixed(2)} ₺</b></span>
-                <span>🧾 Gider: <b style="color:var(--danger);">−${Number(s.total_expenses || 0).toFixed(2)} ₺</b></span>
-              </div>
-            `;
             acts.innerHTML = `
-              <button type="button" class="btn btn-secondary" style="width:auto; padding:6px 10px; font-size:0.76rem; font-weight:700;" onclick="openCreditModal()">📒 Cari Liste</button>
-              <button type="button" class="btn btn-secondary" style="width:auto; padding:6px 10px; font-size:0.76rem; font-weight:700;" onclick="openCashDrawerModal()">💰 Kasa Detay</button>
+              <span class="gm-status-active-pill">✅ Kasa Durumu: <b>Aktif</b></span>
+              <span class="gm-status-live-text">Son Güncelleme: <b>Anlık</b></span>
+            `;
+          } else {
+            // PATRON MODU: Üst şerit temiz ve tek satır — detay için Kasa Durumu rozetine veya 3 KPI kartına tıklanır
+            acts.innerHTML = `
+              <button type="button" class="gm-status-active-pill is-clickable" onclick="openCashDrawerModal()" title="Kasa hareketlerini ve gün içi detayları aç">✅ Kasa Durumu: <b>Aktif</b></button>
+              <span class="gm-status-live-text">Son Güncelleme: <b>Anlık</b></span>
             `;
           }
         }
@@ -9303,7 +9963,7 @@
         let { res, json } = await sendReq(opts);
 
         while (res.status === 409 && json.requires_confirmation) {
-          if (!confirm(json.message)) return;
+          if (!await askUniversalConfirm('⚠️ Onay Gerekli', json.message, '✅ Onayla')) return;
           if (json.warning_type === 'short_description') {
             opts.confirmShort = true;
           } else {
@@ -9324,6 +9984,267 @@
         showToast("⚠️ Kasa hareketi kaydedilemedi.");
       }
     }
+
+    // ════════════════════════════════════════════════════════════════════
+    // ☀️ ÖĞLE DURUMU AL (13:00 OTOMATİK HATIRLATMA + SINIRSIZ 10 DK ERTELEME)
+    // ════════════════════════════════════════════════════════════════════
+    let _middayBlindWarnedOnce = false;
+    let _middaySnoozeTimer = null;
+
+    function syncMiddayCloseUI(summary) {
+      const tile = document.getElementById('gm-midday-quick-tile');
+      const titleEl = document.getElementById('gm-midday-tile-title');
+      const subEl = document.getElementById('gm-midday-tile-sub');
+      const remModal = document.getElementById('midday-reminder-modal-overlay');
+      const closeModal = document.getElementById('midday-close-modal-overlay');
+      const midday = summary && summary.midday ? summary.midday : null;
+
+      if (midday && midday.is_completed) {
+        if (titleEl) titleEl.textContent = 'Öğle Durumu Alındı';
+        if (subEl) {
+          const t = String(midday.closed_at || '').split(' ')[1]?.slice(0, 5) || '13:00';
+          subEl.textContent = `✅ Tamamlandı (${t})`;
+        }
+        if (tile) tile.style.opacity = '0.82';
+        if (remModal) remModal.style.display = 'none';
+        if (_middaySnoozeTimer) { clearTimeout(_middaySnoozeTimer); _middaySnoozeTimer = null; }
+        return;
+      }
+
+      if (titleEl) titleEl.textContent = 'Öğle Durumu Al';
+      if (tile) tile.style.opacity = '1';
+
+      if (midday && midday.is_snoozed && midday.snooze_remaining_seconds > 0) {
+        const minsLeft = Math.max(1, Math.ceil(midday.snooze_remaining_seconds / 60));
+        if (subEl) subEl.textContent = `⏰ Ertelendi (${minsLeft} dk sonra hatırlatır)`;
+        if (remModal) remModal.style.display = 'none';
+        if (_middaySnoozeTimer) clearTimeout(_middaySnoozeTimer);
+        _middaySnoozeTimer = setTimeout(() => {
+          loadTodayCashSummary();
+        }, (midday.snooze_remaining_seconds + 2) * 1000);
+        return;
+      }
+
+      if (subEl) subEl.textContent = 'Alt çekmece & bozuk kontrol';
+
+      const gateUnlocked = sessionStorage.getItem('gate_unlocked') === 'true';
+      const isModalAlreadyOpen = closeModal && closeModal.style.display === 'flex';
+      if (gateUnlocked && summary && summary.is_open && !summary.is_closed && midday && midday.should_prompt && !isModalAlreadyOpen) {
+        if (remModal) remModal.style.display = 'flex';
+      } else if (remModal && (!midday || !midday.should_prompt)) {
+        remModal.style.display = 'none';
+      }
+    }
+
+    function openMiddayCloseModal() {
+      const s = window._todayCashSummary;
+      if (s && s.is_closed) { showToast('🔒 Gün kapatılmış!'); return; }
+      if (s && !s.is_open) { showToast('⚠️ Önce sabah kasasını girerek günü açınız!'); openCashDayModal(); return; }
+      if (s && s.midday && s.midday.is_completed) {
+        showToast('✅ Bugünün öğle durumu zaten alınmış.');
+        return;
+      }
+      _middayBlindWarnedOnce = false;
+      const remModal = document.getElementById('midday-reminder-modal-overlay');
+      if (remModal) remModal.style.display = 'none';
+      const warnEl = document.getElementById('midday-blind-warning');
+      if (warnEl) { warnEl.style.display = 'none'; warnEl.innerHTML = ''; }
+      const lowerEl = document.getElementById('midday-lower-cash');
+      const upperEl = document.getElementById('midday-upper-cash');
+      const posEl = document.getElementById('midday-pos-total');
+      const noteEl = document.getElementById('midday-note');
+      if (lowerEl) lowerEl.value = '';
+      if (upperEl) upperEl.value = '';
+      if (posEl) posEl.value = '';
+      if (noteEl) noteEl.value = '';
+      updateMiddayTotalPreview();
+      const m = document.getElementById('midday-close-modal-overlay');
+      if (m) m.style.display = 'flex';
+      setTimeout(() => { if (lowerEl) lowerEl.focus(); }, 80);
+    }
+
+    function closeMiddayCloseModal() {
+      const m = document.getElementById('midday-close-modal-overlay');
+      if (m) m.style.display = 'none';
+    }
+
+    function updateMiddayTotalPreview() {
+      const l = parseFloat(document.getElementById('midday-lower-cash')?.value || '0') || 0;
+      const u = parseFloat(document.getElementById('midday-upper-cash')?.value || '0') || 0;
+      const el = document.getElementById('midday-total-preview');
+      if (el) el.textContent = (l + u).toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' ₺';
+    }
+
+    async function snoozeMiddayClose(minutes = 10) {
+      const remModal = document.getElementById('midday-reminder-modal-overlay');
+      const closeModal = document.getElementById('midday-close-modal-overlay');
+      if (remModal) remModal.style.display = 'none';
+      if (closeModal) closeModal.style.display = 'none';
+      try {
+        const res = await fetchWithAuth('/api/cash-day/midday/snooze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ minutes: minutes || 10 })
+        });
+        const json = await res.json();
+        showToast(json.message || `⏰ Öğle durumu ${minutes} dakika ertelendi.`);
+        if (_middaySnoozeTimer) clearTimeout(_middaySnoozeTimer);
+        _middaySnoozeTimer = setTimeout(() => { loadTodayCashSummary(); }, (minutes || 10) * 60 * 1000 + 1500);
+        loadTodayCashSummary();
+      } catch (err) {
+        showToast('⏰ Öğle durumu 10 dakika ertelendi.');
+        if (_middaySnoozeTimer) clearTimeout(_middaySnoozeTimer);
+        _middaySnoozeTimer = setTimeout(() => { loadTodayCashSummary(); }, 10 * 60 * 1000);
+      }
+    }
+
+    async function submitMiddayClose(e) {
+      e.preventDefault();
+      const lowerVal = parseFloat(document.getElementById('midday-lower-cash')?.value || '');
+      const upperVal = parseFloat(document.getElementById('midday-upper-cash')?.value || '');
+      const posRaw = (document.getElementById('midday-pos-total')?.value || '').trim();
+      const note = (document.getElementById('midday-note')?.value || '').trim();
+      const warnEl = document.getElementById('midday-blind-warning');
+
+      if (isNaN(lowerVal) || lowerVal < 0 || isNaN(upperVal) || upperVal < 0) {
+        showToast('❌ Alt çekmece ve üst çekmece tutarlarını geçerli giriniz!');
+        return;
+      }
+      const countedCash = Math.round((lowerVal + upperVal) * 100) / 100;
+      const enteredPos = posRaw !== '' ? parseFloat(posRaw) : null;
+
+      try {
+        if (!_middayBlindWarnedOnce) {
+          const chkRes = await fetchWithAuth('/api/cash-day/midday/check-blind', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              counted_cash: countedCash,
+              lower_drawer_cash: lowerVal,
+              upper_drawer_cash: upperVal,
+              entered_pos_total: enteredPos
+            })
+          });
+          const chkJson = await chkRes.json();
+          if (chkRes.ok && chkJson.ok && chkJson.has_difference) {
+            _middayBlindWarnedOnce = true;
+            if (warnEl) {
+              warnEl.style.display = 'block';
+              warnEl.innerHTML = `${chkJson.message || '⚠️ Sayım tutarında fark tespit edildi.'}<br><span style="font-size:0.74rem; font-weight:600;">Lütfen çekmeceleri tekrar sayınız; aynı sonuç çıkıyorsa tekrar "Öğle Durumunu Kaydet" butonuna basınız.</span>`;
+            }
+            showToast('⚠️ Kasa sayımında fark var, lütfen tekrar kontrol ediniz.', 4500);
+            return;
+          }
+        }
+
+        const sendClose = async (confirmHigh = false) => {
+          const r = await fetchWithAuth('/api/cash-day/midday/close', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              counted_cash: countedCash,
+              lower_drawer_cash: lowerVal,
+              upper_drawer_cash: upperVal,
+              entered_pos_total: enteredPos,
+              closing_note: note,
+              confirm_insist: _middayBlindWarnedOnce,
+              confirm_high_amount: confirmHigh
+            })
+          });
+          return { res: r, json: await r.json() };
+        };
+
+        let { res, json } = await sendClose(false);
+        if (res.status === 409 && json.requires_confirmation) {
+          if (await askUniversalConfirm('⚠️ Onay Gerekli', json.message, '✅ Onayla')) {
+            ({ res, json } = await sendClose(true));
+          } else {
+            return;
+          }
+        }
+        showToast(json.message || '☀️ Öğle durumu kaydedildi.');
+        if (json.ok) {
+          closeMiddayCloseModal();
+          loadTodayCashSummary();
+        }
+      } catch (err) {
+        showToast('⚠️ Öğle durumu kaydedilemedi.');
+      }
+    }
+
+    // Her 60 saniyede bir saat 13:00 öğle durumu hatırlatıcısını kontrol et
+    setInterval(() => {
+      try {
+        const s = window._todayCashSummary;
+        if (s && s.is_open && !s.is_closed && (!s.midday || !s.midday.is_completed)) {
+          const now = new Date();
+          if (now.getHours() >= 13) {
+            loadTodayCashSummary();
+          }
+        }
+      } catch (e) {}
+    }, 60000);
+
+    // ════════════════════════════════════════════════════════════════════
+    // 🌙 3 DAKİKA HAREKETSİZLİK BEKLEME / UYKU MODU (KEDİ-KÖPEK-HOROZ)
+    // ════════════════════════════════════════════════════════════════════
+    const GM_IDLE_TIMEOUT_MS = 3 * 60 * 1000; // 3 dakika
+    let _gmIdleTimer = null;
+    let _gmIdleActive = false;
+
+    function _updateIdleScreensaverClock() {
+      const cEl = document.getElementById('gm-idle-clock');
+      const dEl = document.getElementById('gm-idle-date');
+      const now = new Date();
+      if (cEl) {
+        cEl.textContent = now.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
+      }
+      if (dEl) {
+        dEl.textContent = 'Gallus Mama POS · ' + now.toLocaleDateString('tr-TR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+      }
+    }
+
+    function enterIdleScreensaver() {
+      const el = document.getElementById('gm-idle-screensaver');
+      const gate = document.getElementById('gate-lock-overlay');
+      if (!el) return;
+      if (gate && gate.style.display !== 'none') return;
+      _updateIdleScreensaverClock();
+      _gmIdleActive = true;
+      el.classList.add('is-active');
+    }
+
+    function wakeFromIdleScreensaver() {
+      if (_gmIdleActive) {
+        const el = document.getElementById('gm-idle-screensaver');
+        if (el) el.classList.remove('is-active');
+        _gmIdleActive = false;
+      }
+      resetIdleScreensaverTimer();
+    }
+
+    function resetIdleScreensaverTimer() {
+      if (_gmIdleTimer) clearTimeout(_gmIdleTimer);
+      _gmIdleTimer = setTimeout(enterIdleScreensaver, GM_IDLE_TIMEOUT_MS);
+    }
+
+    ['pointerdown', 'keydown', 'touchstart', 'wheel'].forEach((evtName) => {
+      window.addEventListener(evtName, () => {
+        if (_gmIdleActive) {
+          wakeFromIdleScreensaver();
+        } else {
+          resetIdleScreensaverTimer();
+        }
+      }, { passive: true });
+    });
+    window.addEventListener('mousemove', () => {
+      if (!_gmIdleActive) resetIdleScreensaverTimer();
+    }, { passive: true });
+
+    setInterval(() => {
+      if (_gmIdleActive) _updateIdleScreensaverClock();
+    }, 15000);
+    resetIdleScreensaverTimer();
 
     // ════════════════════════════════════════════════════════════════════
     // 💵 POS VERESİYE ÖDEMESİ AL, 💸 PATRON HIZLI ÇEKİM & 🧾 GİDER EKLE/DÜZENLE/SİL
@@ -9445,7 +10366,7 @@
       try {
         let { res, json } = await sendReq(false);
         if (res.status === 409 && json.requires_confirmation) {
-          if (!confirm(json.message)) return;
+          if (!await askUniversalConfirm('⚠️ Onay Gerekli', json.message, '✅ Onayla')) return;
           ({ res, json } = await sendReq(true));
         }
         showToast(json.message || "Tahsilat kaydedildi.");
@@ -9501,7 +10422,7 @@
       try {
         let { res, json } = await sendW(false);
         if (res.status === 409 && json.requires_confirmation) {
-          if (!confirm(json.message)) return;
+          if (!await askUniversalConfirm('⚠️ Onay Gerekli', json.message, '✅ Onayla')) return;
           ({ res, json } = await sendW(true));
         }
         showToast(json.message || "Nakit çıkışı kaydedildi.");
@@ -9659,7 +10580,7 @@
       try {
         let { res, json } = await sendExp(false);
         if (res.status === 409 && json.requires_confirmation) {
-          if (!confirm(json.message)) return;
+          if (!await askUniversalConfirm('⚠️ Onay Gerekli', json.message, '✅ Onayla')) return;
           ({ res, json } = await sendExp(true));
         }
         if (json.ok) {
@@ -10017,7 +10938,7 @@
       try {
         let { res, json } = await sendClose(false);
         if (res.status === 409 && json.requires_confirmation) {
-          if (!confirm(json.message)) return;
+          if (!await askUniversalConfirm('⚠️ Onay Gerekli', json.message, '✅ Onayla')) return;
           ({ res, json } = await sendClose(true));
         }
         if (!json.ok) {
@@ -10265,7 +11186,12 @@
     }
 
     async function promptReopenCashDay(businessDate) {
-      const reason = prompt(`${businessDate} gününü yeniden açmak için neden giriniz (denetim kaydına işlenecektir):`);
+      const reason = await askUniversalPrompt(
+        '🔓 Kapanan Günü Yeniden Aç',
+        `${businessDate} gününü yeniden açmak için neden giriniz (denetim kaydına işlenecektir):`,
+        '',
+        { placeholder: 'Örn: Eksik fiş düzeltmesi', acceptText: '🔓 Günü Yeniden Aç' }
+      );
       if (!reason || !reason.trim()) return;
       try {
         const res = await fetchWithAuth('/api/day/reopen', {
@@ -10308,8 +11234,8 @@
       const overpayBox = document.getElementById('pos-overpay-box');
       const overpayTitle = document.getElementById('pos-overpay-title');
       const previewLine = document.getElementById('pos-credit-preview-line');
-      const totalEl = document.getElementById('pos-total-amount');
-      const total = parseFloat((totalEl?.innerText || '0').replace(/[^0-9.,-]/g, '').replace(',', '.')) || 0;
+      const calcTotal = Math.round((posCart || []).reduce((sum, item) => sum + Number(item.subtotal || 0), 0) * 100) / 100;
+      const total = posCustomTotal !== null ? posCustomTotal : calcTotal;
 
       if (pm === 'veresiye') {
         if (overpayBox) overpayBox.style.display = 'none';
@@ -10485,7 +11411,7 @@
           return;
         }
         if (res.status === 409 && json.requires_confirmation) {
-          if (!confirm(json.message)) return;
+          if (!await askUniversalConfirm('⚠️ Onay Gerekli', json.message, '✅ Onayla')) return;
           ({ res, json } = await sendCol(true));
         }
         showToast(json.message || "Tahsilat alındı.");
@@ -10760,7 +11686,7 @@
       try {
         let { res, json } = await sendReq(false);
         if (res.status === 409 && json.requires_confirmation) {
-          if (confirm(json.message || `⚠️ Yüksek tutar (${amount.toFixed(2)} ₺). Onaylıyor musunuz?`)) {
+          if (await askUniversalConfirm('⚠️ Yüksek Tutar Onayı', json.message || `⚠️ Yüksek tutar (${amount.toFixed(2)} ₺). Onaylıyor musunuz?`, '✅ Onayla')) {
             ({ res, json } = await sendReq(true));
           } else {
             return;
@@ -12513,7 +13439,7 @@
     }
 
     async function deleteFarmEggSaleWeb(id) {
-      if (!confirm("Bu satış kaydını silmek istediğinize emin misiniz?")) return;
+      if (!await askUniversalConfirm('🗑️ Kayıt Silme Onayı', 'Bu satış kaydını silmek istediğinize emin misiniz?', '🗑️ Evet, Sil')) return;
       try {
         const res = await apiFetch('/api/farm/egg-sales/' + id, { method: 'DELETE' });
         const json = await res.json();
@@ -12655,7 +13581,7 @@
     }
 
     async function deleteFarmFeedPurchaseWeb(id) {
-      if (!confirm("Bu yem alım kaydını silmek istediğinize emin misiniz?")) return;
+      if (!await askUniversalConfirm('🗑️ Kayıt Silme Onayı', 'Bu yem alım kaydını silmek istediğinize emin misiniz?', '🗑️ Evet, Sil')) return;
       try {
         const res = await apiFetch('/api/farm/feed-purchases/' + id, { method: 'DELETE' });
         const json = await res.json();
@@ -13014,9 +13940,9 @@
     // ════════════════════════════════════════════════════════════════════
     const IDLE_REDIRECT_MS = 5 * 60 * 1000;
     const IDLE_REDIRECT_URL = 'https://gallusmama.com';
-    let _lastUserClickAt = Date.now();
-    let _idleListenersAttached = false;
-    let _idleRedirecting = false;
+    var _lastUserClickAt = Date.now();
+    var _idleListenersAttached = false;
+    var _idleRedirecting = false;
 
     function _handleUserInteractionForIdle(e) {
       if (_idleRedirecting) return;
@@ -13298,7 +14224,7 @@
     function _fmtQtyTr(val) {
       const num = Number(val || 0);
       if (Number.isInteger(num)) return String(num);
-      return num.toFixed(2).replace(/\.?0+$/, '').replace('.', ',');
+      return num.toFixed(3).replace(/\.?0+$/, '').replace('.', ',');
     }
 
     function _fmtReceiptDate(raw) {
@@ -13359,9 +14285,10 @@
         `;
       }).join('');
 
-      const totalAmount = Number(saleData.total_amount != null ? saleData.total_amount : calcTotal);
-      const hasDiff = items.length > 0 && Math.abs(calcTotal - totalAmount) >= 0.01;
-      const diff = totalAmount - calcTotal;
+      calcTotal = Math.round(calcTotal * 100) / 100;
+      const totalAmount = Math.round(Number(saleData.total_amount != null ? saleData.total_amount : calcTotal) * 100) / 100;
+      const diff = Math.round((totalAmount - calcTotal) * 100) / 100;
+      const hasDiff = items.length > 0 && Math.abs(diff) >= 0.01;
 
       const veresiyeBannerHtml = isVeresiye
         ? `<div class="veresiye-banner">VERESİYE</div>`
@@ -13436,7 +14363,22 @@
 
       const bodyMatch = html.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
       const styleMatch = html.match(/<style[^>]*>([\s\S]*?)<\/style>/i);
-      _triggerDirect80mmPrint(bodyMatch ? bodyMatch[1] : html, styleMatch ? styleMatch[1] : '');
+      const receiptData = {
+        title,
+        channelText,
+        isVeresiye,
+        saleId,
+        dateStr,
+        customerName,
+        noteText,
+        items,
+        calcTotal,
+        totalAmount,
+        diff,
+        hasDiff,
+        totalQty
+      };
+      _triggerDirect80mmPrint(bodyMatch ? bodyMatch[1] : html, styleMatch ? styleMatch[1] : '', receiptData);
     }
 
     function _ensureDirect80mmPrintInfrastructure() {
@@ -13488,7 +14430,7 @@
       return root;
     }
 
-    function _triggerDirect80mmPrint(innerHtml, extraCss) {
+    function _triggerDirect80mmPrint(innerHtml, extraCss, receiptData = null) {
       const root = _ensureDirect80mmPrintInfrastructure();
       let dynStyle = document.getElementById('direct-80mm-print-dyn-style');
       if (!dynStyle) {
@@ -13506,7 +14448,26 @@
       window.onafterprint = cleanup;
 
       requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
+        requestAnimationFrame(async () => {
+          // Electron Masaüstü (.exe) modunda pencere açmadan doğrudan sessiz otomatik yazdır!
+          if (window.gallusDesktop && window.gallusDesktop.hardware && typeof window.gallusDesktop.hardware.printReceipt === 'function') {
+            try {
+              const standaloneHtml = `<!DOCTYPE html><html lang="tr"><head><meta charset="utf-8"><style>@page { margin: 0; } * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; } html, body { margin: 0; padding: 0; width: 72mm; background: #fff; color: #000; font-family: 'Segoe UI', Arial, Helvetica, sans-serif; font-size: 11.5px; line-height: 1.22; } ${extraCss || ''}</style></head><body>${innerHtml || ''}</body></html>`;
+              const res = await window.gallusDesktop.hardware.printReceipt({ silent: true, html: standaloneHtml, receiptData });
+              cleanup();
+              if (!res || !res.ok) {
+                showToast('⚠️ Fiş yazdırılamadı: ' + ((res && res.message) || 'Yazıcı yanıt vermedi.'));
+              } else {
+                showToast('🖨️ Fiş yazdırıldı (' + (res.printer || 'POS-80') + ')', 2200);
+              }
+              return;
+            } catch (err) {
+              console.error('Electron sessiz 80mm yazdırma hatası:', err);
+              cleanup();
+              showToast('⚠️ Sessiz yazdırma hatası: ' + (err && err.message ? err.message : 'Yazıcı kontrol ediniz.'));
+              return;
+            }
+          }
           try {
             window.focus();
             window.print();

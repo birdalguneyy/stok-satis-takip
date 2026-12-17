@@ -307,10 +307,11 @@ class TestPosBlindAndWorkflow(unittest.TestCase):
         )
         self.assertEqual(r_close.status_code, 200)
         cj = r_close.get_json()
-        self.assertIn("700.00 ₺ tutarlık iş oldu", cj["patron_notification"]["body"])
-        self.assertIn("-50.00 ₺ fark var (Nakit eksik)", cj["patron_notification"]["body"])
-        self.assertIn("Alt Çekmece (Bütün Para): 700.00 ₺", cj["patron_notification"]["body"])
-        self.assertIn("Üst Çekmece (Bozuk Para): 250.00 ₺", cj["patron_notification"]["body"])
+        body = cj["patron_notification"]["body"]
+        self.assertIn("TOPLAM CİRO: 700,00 ₺", body)
+        self.assertIn("Fark: -50.00 ₺", body)
+        self.assertIn("Alt Çekmece: 700,00 ₺", body)
+        self.assertIn("Üst Çekmece: 250,00 ₺", body)
 
     def test_idempotency_hourly_operations_and_camera_drive_config(self):
         """Aynı idempotency_key ile mükerrer satış engellenmeli, farklı key'li aynı tutarlı satışlar eksiksiz kaydolmalı ve saatlik özet çalışmalı."""

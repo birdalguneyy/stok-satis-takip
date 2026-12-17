@@ -26,6 +26,7 @@ from app.services.security_service import log_audit, normalize_role
 
 
 ADJUSTMENT_SUBTYPES = {
+    "set_balance": ("duzeltme", 0, "duzeltme", "Yönetici Bakiye Düzeltmesi"),
     "manual_debt": ("borc", 1, "duzeltme", "Manuel Borç Ekleme"),
     "adjustment_plus": ("borc", 1, "duzeltme", "Borç Artırma Düzeltmesi"),
     "debt_decrease": ("odeme", -1, "duzeltme", "Borç Azaltma Düzeltmesi"),
@@ -323,11 +324,15 @@ class VeresiyeAdminService:
         if len(clean_reason) < 3:
             return False, "Borç düzenleme nedeni en az 3 karakter olmalıdır!", None
 
-        amt_k = to_kurus(amount)
-        if amt_k <= 0:
+        target_or_amt_k = to_kurus(amount)
+        if adj_key == "set_balance":
+            if target_or_amt_k < 0:
+                return False, "Hedef bakiye negatif olamaz!", None
+        elif target_or_amt_k <= 0:
             return False, "Düzenleme tutarı 0'dan büyük olmalıdır!", None
 
         tx_type, sign, pm_tag, default_label = ADJUSTMENT_SUBTYPES[adj_key]
+        amt_k = target_or_amt_k
         signed_k = sign * amt_k
 
         uid = self.cloud_db._resolve_user_id(user_id)
@@ -361,8 +366,23 @@ class VeresiyeAdminService:
                 return False, "Cari müşteri bulunamadı!", None
 
             prev_bal_k = _get_customer_balance_kurus(conn, int(customer_id))
-            new_bal_k = prev_bal_k + signed_k
-            desc = f"{default_label} — {clean_reason}"
+            if adj_key == "set_balance":
+                delta_k = target_or_amt_k - prev_bal_k
+                if delta_k == 0:
+                    return True, f"'{cust['name']}' bakiyesi zaten {from_kurus(prev_bal_k):.2f} ₺.", {
+                        "customer_id": int(customer_id),
+                        "unchanged": True,
+                        "new_balance": from_kurus(prev_bal_k),
+                    }
+                tx_type = "borc" if delta_k > 0 else "odeme"
+                amt_k = abs(delta_k)
+                signed_k = delta_k
+                pm_tag = "duzeltme"
+                new_bal_k = target_or_amt_k
+                desc = f"{default_label} ({from_kurus(prev_bal_k):.2f} ₺ → {from_kurus(new_bal_k):.2f} ₺) — {clean_reason}"
+            else:
+                new_bal_k = prev_bal_k + signed_k
+                desc = f"{default_label} — {clean_reason}"
 
             cur = conn.execute(
                 """

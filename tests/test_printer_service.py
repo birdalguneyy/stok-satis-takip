@@ -116,13 +116,16 @@ class TestPrinterService(unittest.TestCase):
     def test_get_cash_summary_uses_edited_total_amount_over_stale_paid_fields(self) -> None:
         from app.database.cloud_db import CloudDatabase
         from app.database.connection import Database
+        from app.database.migrations import run_migrations
 
         db = Database()
         orig_path = db.db_path
         with tempfile.TemporaryDirectory() as tmpdir:
             try:
                 db.db_path = Path(tmpdir) / "test_cash.db"
+                run_migrations(db)
                 cdb = CloudDatabase()
+                cdb.db = db
                 b_date = "2026-12-09"
                 cdb.open_cash_day(opening_amount=100.0, business_date=b_date, user_id=1)
                 with db.get_connection() as conn:
@@ -159,8 +162,9 @@ class TestPrinterService(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             try:
                 db.db_path = Path(tmpdir) / "test_recover_credit.db"
-                run_migrations()
+                run_migrations(db)
                 cdb = CloudDatabase()
+                cdb.db = db
                 cdb._hydration_completed = True
                 with db.get_connection() as conn:
                     conn.execute("PRAGMA foreign_keys = OFF")

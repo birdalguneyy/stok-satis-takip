@@ -412,6 +412,7 @@ function createMainWindow() {
     mainWindow = null;
   });
 
+  require('./mama-bridge').watch(mainWindow, allowedOrigin, dialog);
   mainWindow.loadURL(`${allowedOrigin}/`);
 }
 

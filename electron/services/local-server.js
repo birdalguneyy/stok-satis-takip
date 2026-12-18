@@ -624,6 +624,7 @@ class LocalDesktopServer {
           if (upstream.ok && method === 'GET') {
             this._updateLocalCacheFromResponse(pathname, parsedUrl.searchParams, parsed);
             if (pathname === '/api/sales/recent' && Array.isArray(parsed.sales)) {
+              if (parsedUrl.searchParams.get('limit') === '50') require('../mama-bridge').snapshot(parsed, this.store);
               const limit = Number(parsedUrl.searchParams.get('limit') || 5);
               const merged = this._mergeQueuedSalesIntoRecent(parsed.sales, limit);
               if (merged.length !== parsed.sales.length || merged.some((x) => x && x.is_queued)) {

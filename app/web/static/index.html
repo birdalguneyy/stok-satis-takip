@@ -2522,7 +2522,7 @@
             </div>
             <input type="hidden" id="pos-crm-customer-id" value="">
             <input type="hidden" id="pos-crm-customer-phone" value="">
-            <div id="pos-crm-search-dropdown" role="listbox" aria-label="Kayıtlı müşteriler" style="display:none; position:absolute; left:0; right:0; top:calc(100% + 4px); z-index:1200; max-height:240px; overflow-y:auto; background:var(--bg-card, #1e293b); border:1.5px solid var(--accent, #3b82f6); border-radius:10px; box-shadow:0 12px 28px rgba(0,0,0,0.45);"></div>
+            <div id="pos-crm-search-dropdown" role="listbox" aria-label="Kayıtlı müşteriler" style="display:none; position:absolute; left:0; right:0; top:calc(100% + 4px); z-index:1200; max-height:240px; overflow-y:auto; background:var(--card); border:1.5px solid var(--accent); border-radius:12px; box-shadow:var(--card-shadow);"></div>
           </div>
           <div class="form-group" style="margin-bottom:0;">
             <label for="pos-product-picker" style="font-size:0.72rem;">🏷️ Kategori / Ürün</label>
@@ -2545,8 +2545,9 @@
         </div>
       </div>
 
-      <!-- SÜTUN 2: SATIŞ SEPETİ (HERO KART) -->
-      <div class="card gm-cart-hero-card">
+      <!-- SÜTUN 2: SATIŞ SEPETİ + BAĞIMSIZ MÜŞTERİ KAYIT KUTUSU -->
+      <div style="display:flex; flex-direction:column; gap:14px; min-width:0;">
+      <div class="card gm-cart-hero-card" style="margin-bottom:0;">
         <div class="gm-cart-header">
           <div style="display:flex; align-items:center; gap:8px; min-width:0;">
             <h2 style="margin:0; white-space:nowrap;">🛒 Satış Sepeti</h2>
@@ -2582,22 +2583,24 @@
               🌐
             </button>
           </div>
-
-          <!-- SATIŞI TAMAMLA ALTINDAKİ MÜŞTERİ EKLE & SEÇİLİ MÜŞTERİ ALANI -->
-          <div id="pos-crm-quick-bar" style="margin-top:2px; padding-top:8px; border-top:1px dashed var(--border); display:flex; flex-direction:column; gap:8px;">
-            <div id="pos-selected-crm-badge" style="display:none; align-items:center; justify-content:space-between; gap:8px; padding:8px 11px; border-radius:10px; background:rgba(34,197,94,0.12); border:1px solid rgba(34,197,94,0.35); font-size:0.8rem;">
-              <div style="min-width:0; overflow:hidden;">
-                <div id="pos-selected-crm-title" style="font-weight:800; color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;"></div>
-                <div id="pos-selected-crm-sub" style="font-size:0.72rem; color:var(--text-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;"></div>
-              </div>
-              <button type="button" id="pos-badge-clear-crm-btn" class="btn btn-secondary" style="width:auto; padding:4px 9px; font-size:0.72rem; border-radius:7px; flex-shrink:0;">Kaldır</button>
-            </div>
-            <button id="pos-open-add-customer-btn" type="button" class="btn btn-secondary" style="width:100%; padding:11px 14px; font-size:0.92rem; font-weight:800; border-radius:11px; border:1.5px solid rgba(59,130,246,0.45); background:linear-gradient(135deg, rgba(59,130,246,0.14), rgba(16,185,129,0.12)); color:var(--text); display:flex; align-items:center; justify-content:center; gap:8px;">
-              <span>👤+</span>
-              <span>Müşteri Ekle</span>
-            </button>
-          </div>
         </div>
+      </div>
+
+      <!-- POS'TAN BAĞIMSIZ AYRI MÜŞTERİ EKLEME & SON 3 MÜŞTERİ KUTUCUĞU -->
+      <div class="card" id="pos-independent-crm-card" style="margin-bottom:0; padding:16px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; border-bottom:1px solid var(--border); padding-bottom:10px; margin-bottom:10px;">
+          <h3 style="margin:0; font-size:0.95rem; font-weight:800; color:var(--text); display:flex; align-items:center; gap:6px; white-space:nowrap;">
+            <span>👥</span>
+            <span>Son Eklenen 3 Müşteri</span>
+          </h3>
+          <button id="pos-open-add-customer-btn" type="button" class="btn" style="width:auto; padding:8px 14px; font-size:0.82rem; font-weight:700; border-radius:10px; white-space:nowrap;">
+            👤+ Müşteri Ekle
+          </button>
+        </div>
+        <div id="pos-last-3-customers-list" style="display:flex; flex-direction:column; gap:8px;">
+          <div style="font-size:0.8rem; color:var(--text-muted); text-align:center; padding:10px 6px;">Henüz eklenen müşteri yok.</div>
+        </div>
+      </div>
       </div>
 
       <!-- SON YAPILAN 5 İŞLEM PANELİ (POS KENAR PANELİ) -->
@@ -14884,7 +14887,7 @@
     </div>
   </div>
 
-  <!-- POS MÜŞTERİ KAYIT & ÖZELLEŞTİRME DİYALOĞU (MODERN NATIVE <dialog>) -->
+  <!-- POS MÜŞTERİ KAYIT & ÖZELLEŞTİRME DİYALOĞU (MEVCUT POS TEMASIYLA BİREBİR UYUMLU) -->
   <style>
     dialog:modal {
       overscroll-behavior: contain;
@@ -14892,18 +14895,20 @@
     dialog::backdrop {
       overflow: hidden;
       overscroll-behavior: contain;
-      background: rgba(2, 6, 23, 0.72);
-      backdrop-filter: blur(4px);
+      background: rgba(15, 23, 42, 0.72);
+      backdrop-filter: blur(6px);
     }
     dialog#pos-crm-customer-dialog {
-      border: 1px solid var(--border, rgba(148,163,184,0.25));
-      border-radius: 16px;
-      background: var(--bg-card, #0f172a);
-      color: var(--text, #f8fafc);
-      width: min(470px, calc(100vw - 24px));
+      margin: auto;
+      border: 1.5px solid var(--border);
+      border-radius: 18px;
+      background: var(--card);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      width: min(460px, calc(100vw - 24px));
       max-height: min(88vh, 720px);
       padding: 0;
-      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+      box-shadow: var(--card-shadow), 0 22px 56px rgba(0, 0, 0, 0.45);
     }
     dialog#pos-crm-customer-dialog[open] {
       display: flex;
@@ -14914,83 +14919,97 @@
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 16px 18px 12px;
-      border-bottom: 1px solid var(--border, rgba(148,163,184,0.2));
+      padding: 16px 20px 12px;
+      border-bottom: 1px solid var(--border);
+      background: var(--card);
     }
     .pos-crm-dlg-head h1 {
       margin: 0;
-      font-size: 1.08rem;
+      font-size: 1.05rem;
       font-weight: 800;
+      letter-spacing: -0.01em;
+      color: var(--text);
     }
     .pos-crm-form-body {
-      padding: 16px 18px 18px;
+      padding: 16px 20px 20px;
       overflow-y: auto;
       display: flex;
       flex-direction: column;
-      gap: 1rem;
+      gap: 12px;
+      background: var(--card);
     }
     .pos-crm-field {
       display: flex;
       flex-direction: column;
-      gap: 0.28rem;
+      gap: 5px;
     }
     .pos-crm-field label {
-      font-size: 0.8rem;
+      font-size: 0.78rem;
       font-weight: 700;
-      color: var(--text, #e2e8f0);
+      color: var(--text-muted);
     }
     .pos-crm-field input,
     .pos-crm-field textarea {
-      font: inherit;
-      font-size: max(0.95rem, 1em);
-      min-height: 48px;
-      padding: 0.65rem 0.8rem;
-      border-radius: 10px;
-      border: 1.5px solid var(--border, #475569);
-      background: var(--bg-input, rgba(15, 23, 42, 0.75));
-      color: var(--text, #f8fafc);
+      font-family: inherit;
+      font-size: 0.9rem;
+      font-weight: 500;
+      min-height: 44px;
+      padding: 10px 13px;
+      border-radius: 12px;
+      border: 1px solid var(--input-border);
+      background: var(--input-bg);
+      color: var(--text);
       box-sizing: border-box;
       width: 100%;
+      transition: border-color 0.18s ease, background-color 0.18s ease, box-shadow 0.18s ease;
     }
     .pos-crm-field textarea {
       min-height: 68px;
       resize: vertical;
     }
+    .pos-crm-field input:focus,
+    .pos-crm-field textarea:focus {
+      border-color: var(--accent);
+      background: var(--input-focus-bg);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+      outline: none;
+    }
     .pos-crm-field input:focus-visible,
     .pos-crm-field textarea:focus-visible,
     #pos-crm-customer-dialog button:focus-visible {
-      outline: 3px solid #3b82f6;
+      outline: 2px solid var(--accent);
       outline-offset: 2px;
     }
     .pos-crm-field input:user-invalid {
-      border-color: #ef4444;
+      border-color: var(--danger);
     }
     .pos-crm-hint {
-      font-size: 0.72rem;
-      color: var(--text-muted, #94a3b8);
+      font-size: 0.73rem;
+      color: var(--text-muted);
     }
     .pos-crm-err {
-      font-size: 0.75rem;
+      font-size: 0.78rem;
       font-weight: 700;
-      color: #f87171;
+      color: var(--danger);
       min-height: 1rem;
     }
     .pos-crm-tags-fieldset {
-      border: 1px solid var(--border, rgba(148,163,184,0.25));
-      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--card-subtle);
+      border-radius: 12px;
       padding: 10px 12px;
       margin: 0;
     }
     .pos-crm-tags-fieldset legend {
-      font-size: 0.78rem;
+      font-size: 0.76rem;
       font-weight: 700;
       padding: 0 6px;
-      color: var(--text-muted, #cbd5e1);
+      color: var(--text-muted);
     }
     .pos-crm-tag-chips {
       display: flex;
       flex-wrap: wrap;
-      gap: 8px;
+      gap: 7px;
       margin-top: 4px;
     }
     .pos-crm-tag-chip {
@@ -14999,15 +15018,25 @@
       gap: 6px;
       padding: 6px 10px;
       border-radius: 999px;
-      border: 1px solid var(--border, rgba(148,163,184,0.3));
-      background: rgba(30, 41, 59, 0.6);
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
       font-size: 0.78rem;
+      font-weight: 600;
       cursor: pointer;
     }
+    .pos-crm-tag-chip label {
+      cursor: pointer;
+      color: var(--text);
+      font-size: 0.78rem;
+      font-weight: 600;
+    }
     .pos-crm-tag-chip input[type="checkbox"] {
-      accent-color: #22c55e;
-      width: 16px;
-      height: 16px;
+      accent-color: var(--accent);
+      width: 15px;
+      height: 15px;
+      min-height: 15px;
+      padding: 0;
       margin: 0;
     }
     .pos-crm-search-item {
@@ -15020,39 +15049,49 @@
       padding: 9px 12px;
       background: transparent;
       border: none;
-      border-bottom: 1px solid rgba(148,163,184,0.14);
-      color: var(--text, #f8fafc);
+      border-bottom: 1px solid var(--border);
+      color: var(--text);
       cursor: pointer;
-      font: inherit;
+      font-family: inherit;
     }
     .pos-crm-search-item:hover,
     .pos-crm-search-item:focus-visible {
-      background: rgba(59, 130, 246, 0.18);
+      background: var(--accent-soft);
       outline: none;
+    }
+    .pos-last3-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 9px 11px;
+      border-radius: 11px;
+      background: var(--card-subtle);
+      border: 1px solid var(--border);
     }
   </style>
 
   <dialog id="pos-crm-customer-dialog" aria-labelledby="pos-crm-dialog-title" closedby="any">
     <div class="pos-crm-dlg-head">
       <h1 id="pos-crm-dialog-title">👤 Yeni Müşteri Kaydı</h1>
-      <button type="button" id="pos-crm-close-x-btn" aria-label="Pencereyi kapat" style="background:none; border:none; color:var(--text-muted); font-size:1.5rem; cursor:pointer; min-width:40px; min-height:40px; line-height:1;">&times;</button>
+      <button type="button" id="pos-crm-close-x-btn" aria-label="Pencereyi kapat" style="background:none; border:none; color:var(--text-muted); font-size:1.45rem; cursor:pointer; min-width:36px; min-height:36px; line-height:1;">&times;</button>
     </div>
     <form id="pos-crm-customer-form" method="post" action="/api/crm/customers" aria-labelledby="pos-crm-dialog-title" class="pos-crm-form-body" novalidate>
       <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
         <div class="pos-crm-field">
-          <label for="pos-crm-first-name">Ad <span aria-hidden="true" style="color:#ef4444;">*</span></label>
-          <input type="text" id="pos-crm-first-name" name="first_name" autocomplete="given-name" enterkeyhint="next" maxlength="80" required autofocus>
+          <label for="pos-crm-first-name">Ad <span aria-hidden="true" style="color:var(--danger);">*</span></label>
+          <input type="text" id="pos-crm-first-name" name="first_name" autocomplete="given-name" enterkeyhint="next" maxlength="80" placeholder="Adı" required autofocus>
         </div>
         <div class="pos-crm-field">
-          <label for="pos-crm-last-name">Soyad <span aria-hidden="true" style="color:#ef4444;">*</span></label>
-          <input type="text" id="pos-crm-last-name" name="last_name" autocomplete="family-name" enterkeyhint="next" maxlength="80" required>
+          <label for="pos-crm-last-name">Soyad <span aria-hidden="true" style="color:var(--danger);">*</span></label>
+          <input type="text" id="pos-crm-last-name" name="last_name" autocomplete="family-name" enterkeyhint="next" maxlength="80" placeholder="Soyadı" required>
         </div>
       </div>
 
       <div class="pos-crm-field">
-        <label for="pos-crm-phone">Telefon Numarası <span aria-hidden="true" style="color:#ef4444;">*</span></label>
+        <label for="pos-crm-phone">Telefon Numarası <span aria-hidden="true" style="color:var(--danger);">*</span></label>
         <input type="text" id="pos-crm-phone" name="phone" autocomplete="tel" inputmode="tel" enterkeyhint="next" maxlength="25" aria-describedby="pos-crm-phone-hint pos-crm-form-error" required placeholder="05XX XXX XX XX">
-        <span id="pos-crm-phone-hint" class="pos-crm-hint">WhatsApp mesajı ve satış ekranında hızlı arama için kullanılır.</span>
+        <span id="pos-crm-phone-hint" class="pos-crm-hint">WhatsApp mesajı ve müşteri araması için kaydedilir.</span>
       </div>
 
       <div class="pos-crm-field">
@@ -15061,12 +15100,12 @@
       </div>
 
       <div class="pos-crm-field">
-        <label for="pos-crm-custom-title">Özel Hitap / Takma İsim (Opsiyonel)</label>
+        <label for="pos-crm-custom-title">Özel Hitap / İsim (Opsiyonel)</label>
         <input type="text" id="pos-crm-custom-title" name="custom_title" enterkeyhint="next" maxlength="120" placeholder="Örn: Ahmet Abi, Ayşe Hanım">
       </div>
 
       <fieldset class="pos-crm-tags-fieldset">
-        <legend>Müşteri / Ürün Grubu Etiketleri (Kampanya Özelleştirme)</legend>
+        <legend>Ürün / Hayvan Grubu Etiketleri</legend>
         <div class="pos-crm-tag-chips">
           <div class="pos-crm-tag-chip">
             <input type="checkbox" id="pos-crm-tag-kedi" name="tags" value="Kedi">
@@ -15093,14 +15132,14 @@
 
       <div class="pos-crm-field">
         <label for="pos-crm-note">Özel Müşteri Notu (Opsiyonel)</label>
-        <textarea id="pos-crm-note" name="note" maxlength="500" placeholder="Aldığı mama markası, özel indirim veya hatırlatma notu..."></textarea>
+        <textarea id="pos-crm-note" name="note" maxlength="500" placeholder="Tercih ettiği ürün, indirim veya özel not..."></textarea>
       </div>
 
       <div id="pos-crm-form-error" class="pos-crm-err" role="status" aria-live="polite"></div>
 
       <div style="display:flex; gap:10px; justify-content:flex-end; padding-top:4px;">
-        <button type="button" id="pos-crm-cancel-btn" class="btn btn-secondary" style="width:auto; min-height:48px; padding:10px 16px;">Vazgeç</button>
-        <button type="submit" id="pos-crm-save-btn" class="btn" style="flex:1; min-height:48px; font-weight:800;">💾 Müşteriyi Kaydet ve Seç</button>
+        <button type="button" id="pos-crm-cancel-btn" class="btn btn-secondary" style="width:auto; min-height:44px; padding:10px 16px;">Vazgeç</button>
+        <button type="submit" id="pos-crm-save-btn" class="btn" style="flex:1; min-height:44px; font-weight:800;">💾 Müşteriyi Kaydet</button>
       </div>
     </form>
   </dialog>
@@ -15120,13 +15159,10 @@
       const searchInput = document.getElementById('pos-customer-name');
       const dropdown = document.getElementById('pos-crm-search-dropdown');
       const clearInputBtn = document.getElementById('pos-clear-customer-btn');
-      const badge = document.getElementById('pos-selected-crm-badge');
-      const badgeTitle = document.getElementById('pos-selected-crm-title');
-      const badgeSub = document.getElementById('pos-selected-crm-sub');
-      const badgeClearBtn = document.getElementById('pos-badge-clear-crm-btn');
       const crmIdHidden = document.getElementById('pos-crm-customer-id');
       const crmPhoneHidden = document.getElementById('pos-crm-customer-phone');
       const countHint = document.getElementById('pos-crm-count-hint');
+      const last3ListEl = document.getElementById('pos-last-3-customers-list');
 
       function escHtml(str) {
         const d = document.createElement('div');
@@ -15134,7 +15170,6 @@
         return d.innerHTML;
       }
 
-      // Light-dismiss fallback where native <dialog closedby="any"> is missing
       if (dialog && !('closedBy' in HTMLDialogElement.prototype)) {
         const isOutside = (e, dlg) => {
           const r = dlg.getBoundingClientRect();
@@ -15151,8 +15186,41 @@
         });
       }
 
+      function renderLast3Customers() {
+        if (!last3ListEl) return;
+        // Sadece yeni eklenen CRM müşterilerinden son 3 kaydı (en yeniden eskiye) göster
+        const registeredOnly = _crmCustomersCache.filter((c) => c && (c.id != null || c.source === 'pos' || c.source === 'pos_offline' || c.source === 'crm'));
+        const sortedRecent = [...registeredOnly].sort((a, b) => {
+          const dateCmp = String(b.created_at || '').localeCompare(String(a.created_at || ''));
+          if (dateCmp !== 0) return dateCmp;
+          return Number(b.id || 0) - Number(a.id || 0);
+        }).slice(0, 3);
+
+        if (sortedRecent.length === 0) {
+          last3ListEl.innerHTML = '<div style="font-size:0.8rem; color:var(--text-muted); text-align:center; padding:10px 6px;">Henüz eklenen müşteri yok.</div>';
+          return;
+        }
+
+        last3ListEl.innerHTML = sortedRecent.map((c) => {
+          const tagsStr = Array.isArray(c.tags) && c.tags.length ? ` • ${escHtml(c.tags.slice(0, 2).join(', '))}` : '';
+          return `
+            <div class="pos-last3-item">
+              <div style="min-width:0; overflow:hidden;">
+                <div style="font-size:0.84rem; font-weight:700; color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">
+                  👤 ${escHtml(c.full_name)}
+                </div>
+                <div style="font-size:0.74rem; color:var(--text-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">
+                  ${c.phone ? '📞 ' + escHtml(c.phone) : ''}${c.email ? ' • ✉️ ' + escHtml(c.email) : ''}${tagsStr}
+                </div>
+              </div>
+            </div>
+          `;
+        }).join('');
+      }
+
       async function loadPosCrmCustomers(force = false) {
         if (_crmLoadedOnce && !force && _crmCustomersCache.length > 0) {
+          renderLast3Customers();
           return _crmCustomersCache;
         }
         try {
@@ -15166,6 +15234,7 @@
             if (countHint) {
               countHint.textContent = _crmCustomersCache.length > 0 ? `${_crmCustomersCache.length} kayıtlı` : '';
             }
+            renderLast3Customers();
           }
         } catch (_) {}
         return _crmCustomersCache;
@@ -15179,19 +15248,9 @@
         if (crmPhoneHidden) crmPhoneHidden.value = cust.phone || '';
         if (clearInputBtn) clearInputBtn.style.display = 'inline-block';
 
-        // Cari/veresiye eşleşmesi varsa ödeme modalındaki cari seçiciyi de hazırla
         if (cust.linked_credit_customer_id) {
           const creditSel = document.getElementById('pos-credit-customer-select');
           if (creditSel) creditSel.value = String(cust.linked_credit_customer_id);
-        }
-
-        if (badge && badgeTitle && badgeSub) {
-          badge.style.display = 'flex';
-          badgeTitle.textContent = `👤 ${cust.full_name}${cust.custom_title ? ' (' + cust.custom_title + ')' : ''}`;
-          const parts = [];
-          if (cust.phone) parts.push(`📞 ${cust.phone}`);
-          if (Array.isArray(cust.tags) && cust.tags.length) parts.push(`🏷️ ${cust.tags.join(', ')}`);
-          badgeSub.textContent = parts.join(' • ') || 'Satış bu müşteriye kaydedilecek';
         }
         hideDropdown();
       }
@@ -15202,7 +15261,6 @@
         if (crmPhoneHidden) crmPhoneHidden.value = '';
         if (searchInput) searchInput.value = '';
         if (clearInputBtn) clearInputBtn.style.display = 'none';
-        if (badge) badge.style.display = 'none';
         hideDropdown();
       }
       window.clearSelectedPosCrmCustomer = clearSelectedPosCrmCustomer;
@@ -15223,21 +15281,7 @@
         }).slice(0, 12);
 
         if (matches.length === 0) {
-          if (!q) {
-            hideDropdown();
-            return;
-          }
-          dropdown.innerHTML = '';
-          const addQuickBtn = document.createElement('button');
-          addQuickBtn.type = 'button';
-          addQuickBtn.className = 'pos-crm-search-item';
-          addQuickBtn.innerHTML = `<span style="font-size:0.8rem;">➕ <b>"${escHtml(queryText.trim())}"</b> yeni müşteri olarak ekle</span>`;
-          addQuickBtn.addEventListener('click', () => {
-            hideDropdown();
-            openPosAddCustomerDialog(queryText.trim());
-          });
-          dropdown.appendChild(addQuickBtn);
-          dropdown.style.display = 'block';
+          hideDropdown();
           return;
         }
 
@@ -15252,7 +15296,7 @@
               <div style="font-size:0.83rem; font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">👤 ${escHtml(c.full_name)}</div>
               <div style="font-size:0.72rem; color:var(--text-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${c.phone ? '📞 ' + escHtml(c.phone) : 'Telefon kayıtlı değil'}${tagText}</div>
             </div>
-            <span style="font-size:0.72rem; color:#38bdf8; font-weight:700; flex-shrink:0;">Seç</span>
+            <span style="font-size:0.72rem; color:var(--accent); font-weight:700; flex-shrink:0;">Seç</span>
           `;
           itemBtn.addEventListener('click', () => selectPosCrmCustomer(c));
           dropdown.appendChild(itemBtn);
@@ -15260,23 +15304,11 @@
         dropdown.style.display = 'block';
       }
 
-      function openPosAddCustomerDialog(prefillText = '') {
+      function openPosAddCustomerDialog() {
         if (!dialog || !form) return;
         form.reset();
         if (errBox) errBox.textContent = '';
         form.querySelectorAll('[aria-invalid]').forEach((el) => el.removeAttribute('aria-invalid'));
-
-        const pre = String(prefillText || (searchInput ? searchInput.value : '') || '').trim();
-        if (pre && !crmIdHidden?.value) {
-          const digits = pre.replace(/\D/g, '');
-          if (digits.length >= 7) {
-            document.getElementById('pos-crm-phone').value = pre;
-          } else {
-            const parts = pre.split(/\s+/);
-            document.getElementById('pos-crm-first-name').value = parts[0] || '';
-            document.getElementById('pos-crm-last-name').value = parts.slice(1).join(' ') || '';
-          }
-        }
         dialog.showModal();
       }
       window.openPosAddCustomerDialog = openPosAddCustomerDialog;
@@ -15293,9 +15325,6 @@
       if (clearInputBtn) {
         clearInputBtn.addEventListener('click', clearSelectedPosCrmCustomer);
       }
-      if (badgeClearBtn) {
-        badgeClearBtn.addEventListener('click', clearSelectedPosCrmCustomer);
-      }
 
       if (searchInput) {
         searchInput.addEventListener('focus', async () => {
@@ -15306,11 +15335,9 @@
           if (e.isComposing) return;
           const val = searchInput.value;
           if (clearInputBtn) clearInputBtn.style.display = val ? 'inline-block' : 'none';
-          // Kullanıcı elle farklı bir isim yazıyorsa önceki CRM ID bağını temizle
           if (crmIdHidden && crmIdHidden.value) {
             crmIdHidden.value = '';
             if (crmPhoneHidden) crmPhoneHidden.value = '';
-            if (badge) badge.style.display = 'none';
           }
           renderSearchDropdown(val);
         });
@@ -15411,10 +15438,11 @@
               else _crmCustomersCache.unshift(saved);
               _crmLoadedOnce = true;
               if (countHint) countHint.textContent = `${_crmCustomersCache.length} kayıtlı`;
-              selectPosCrmCustomer(saved);
+              // POS sepetinden bağımsız: sepete otomatik seçmez, yalnızca Son Eklenen 3 Müşteri kutusunu günceller
+              renderLast3Customers();
               dialog.close('saved');
               if (typeof showToast === 'function') {
-                showToast(`✅ ${json.message || 'Müşteri kaydedildi ve seçildi!'}`);
+                showToast(`✅ ${json.message || 'Müşteri başarıyla kaydedildi!'}`);
               }
             } else {
               errBox.textContent = (json && json.message) || 'Müşteri kaydedilemedi!';
@@ -15424,14 +15452,13 @@
           } finally {
             if (saveBtn) {
               saveBtn.disabled = false;
-              saveBtn.textContent = '💾 Müşteriyi Kaydet ve Seç';
+              saveBtn.textContent = '💾 Müşteriyi Kaydet';
             }
           }
         });
       }
 
-      // Oturum açıldıktan kısa süre sonra arka planda müşteri listesini ısıt
-      setTimeout(() => { loadPosCrmCustomers(false); }, 1800);
+      setTimeout(() => { loadPosCrmCustomers(false); }, 1500);
     })();
   </script>
 

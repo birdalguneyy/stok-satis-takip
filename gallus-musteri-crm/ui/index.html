@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:;">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; frame-src https://web.whatsapp.com https://*.whatsapp.com;">
   <title>Gallus Müşteri &amp; Kampanya CRM</title>
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -264,8 +264,14 @@
             <button type="button" id="btn-wa-logout" class="btn btn-danger btn-sm">🚪 Oturumu Sıfırla</button>
           </div>
         </div>
-        <div id="wa-view-anchor" class="wa-host-frame">
-          WhatsApp Web yükleniyor...
+        <div id="wa-view-anchor" class="wa-host-frame" style="padding:0; overflow:hidden;">
+          <webview
+            id="wa-webview"
+            src="https://web.whatsapp.com/"
+            partition="persist:gallus-whatsapp"
+            useragent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+            style="width:100%; height:100%; border:none; background:#ffffff; display:inline-flex;"
+          ></webview>
         </div>
       </section>
 

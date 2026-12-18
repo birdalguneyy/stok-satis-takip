@@ -184,6 +184,7 @@ function createMainWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      webviewTag: true,
       spellcheck: false
     }
   });
@@ -194,8 +195,30 @@ function createMainWindow() {
     onProgress: sendProgress
   });
 
+  // Enforce strict security on attached WhatsApp <webview>
+  mainWindow.webContents.on('will-attach-webview', (event, webPreferences, params) => {
+    delete webPreferences.preload;
+    webPreferences.nodeIntegration = false;
+    webPreferences.contextIsolation = true;
+    webPreferences.sandbox = true;
+    try {
+      const u = new URL(params.src || '');
+      if (!u.hostname.endsWith('whatsapp.com')) {
+        event.preventDefault();
+      }
+    } catch (_) {
+      event.preventDefault();
+    }
+  });
+
   mainWindow.loadFile(path.join(__dirname, '..', 'ui', 'index.html'));
 }
+
+app.on('web-contents-created', (_event, contents) => {
+  if (contents.getType() === 'webview' && whatsappController) {
+    whatsappController.attachWebContents(contents);
+  }
+});
 
 app.on('second-instance', () => {
   if (mainWindow && !mainWindow.isDestroyed()) {

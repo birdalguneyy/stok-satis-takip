@@ -274,6 +274,18 @@ textarea:focus-visible,
   display: none !important;
 }
 
+/* Keep WhatsApp Web <webview> mounted even when user is on Customers or Bulk Campaign tab! */
+#tab-whatsapp[hidden] {
+  display: block !important;
+  position: fixed !important;
+  left: -9999px !important;
+  top: 0 !important;
+  width: 1050px !important;
+  height: 720px !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
 /* KPI Strip */
 .kpi-grid {
   display: grid;

@@ -1121,7 +1121,19 @@
         <h3 style="margin:0; font-size:1.12rem; font-weight:900;">💳 Ödeme Yöntemi Seçin</h3>
         <button type="button" style="background:none; border:none; color:var(--text-muted); font-size:1.5rem; cursor:pointer;" onclick="closePosPaymentModal()">&times;</button>
       </div>
-      <div id="pos-paymodal-summary" style="background:var(--card-subtle); border:1px solid var(--border); border-radius:12px; padding:12px; margin-bottom:14px;"></div>
+      <div id="pos-paymodal-summary" style="background:var(--card-subtle); border:1px solid var(--border); border-radius:12px; padding:12px; margin-bottom:12px;"></div>
+
+      <!-- KAYITLI MÜŞTERİ SEÇİM BÖLÜMÜ (NAKİT / KART / VERESİYE TÜM SATIŞLAR İÇİN) -->
+      <div id="pos-paymodal-crm-picker-box" style="background:var(--card-subtle); border:1.5px solid var(--border); border-radius:12px; padding:11px 12px; margin-bottom:12px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; gap:8px;">
+          <label for="pos-paymodal-crm-select" style="font-size:0.8rem; font-weight:800; color:var(--text); margin:0;">👤 Kayıtlı Müşteri Seçin (İsteğe Bağlı)</label>
+          <button type="button" id="pos-paymodal-crm-clear-btn" onclick="if(typeof clearPayModalCrmCustomer==='function') clearPayModalCrmCustomer()" style="display:none; background:none; border:none; color:var(--danger); font-size:0.75rem; font-weight:800; cursor:pointer; padding:2px 6px;">✕ Seçimi Kaldır</button>
+        </div>
+        <input type="text" id="pos-paymodal-crm-filter" autocomplete="off" placeholder="🔍 İsim veya telefon ile listede filtrele..." oninput="if(typeof filterPayModalCrmOptions==='function') filterPayModalCrmOptions(this.value)" style="width:100%; padding:8px 10px; font-size:0.83rem; margin-bottom:7px; border-radius:9px;">
+        <select id="pos-paymodal-crm-select" onchange="if(typeof onPayModalCrmSelectChange==='function') onPayModalCrmSelectChange(this.value)" style="width:100%; padding:10px; border-radius:10px; border:1px solid var(--input-border); background:var(--input-bg); color:var(--text); font-size:0.9rem; font-weight:700; cursor:pointer;">
+          <option value="">— Müşteri seçmeden hızlı satış —</option>
+        </select>
+      </div>
 
       <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:10px;">
         <button type="button" class="btn" style="padding:18px 12px; font-size:1.05rem; font-weight:900; background:linear-gradient(135deg, #10B981, #059669); color:#fff; border-radius:14px; display:flex; flex-direction:column; align-items:center; gap:4px;" onclick="choosePosPaymentAndConfirm('nakit')">
@@ -6040,6 +6052,9 @@
       const vBox = document.getElementById('pos-paymodal-veresiye-box');
       if (vBox) vBox.style.display = 'none';
       populatePosCreditCustomers();
+      if (typeof populatePayModalCrmCustomers === 'function') {
+        populatePayModalCrmCustomers();
+      }
       const m = document.getElementById('pos-payment-modal-overlay');
       if (m) m.style.display = 'flex';
     }
@@ -6083,7 +6098,7 @@
 
       const pmLabels = { nakit: 'NAKİT', kart: 'POS (Kart)', veresiye: 'VERESİYE' };
       const itemsText = formatCartSummaryForConfirm(posCart);
-      const custPart = (pm === 'veresiye' && custDisplay) ? ` <b>${custDisplay}</b> adına` : '';
+      const custPart = custDisplay ? ` <b>${custDisplay}</b> müşterisi adına` : '';
 
       closePosPaymentModal();
       const ok = await askUniversalConfirm(
@@ -15252,6 +15267,7 @@
           const creditSel = document.getElementById('pos-credit-customer-select');
           if (creditSel) creditSel.value = String(cust.linked_credit_customer_id);
         }
+        syncPayModalSelectionUI();
         hideDropdown();
       }
       window.selectPosCrmCustomer = selectPosCrmCustomer;
@@ -15261,9 +15277,97 @@
         if (crmPhoneHidden) crmPhoneHidden.value = '';
         if (searchInput) searchInput.value = '';
         if (clearInputBtn) clearInputBtn.style.display = 'none';
+        syncPayModalSelectionUI();
         hideDropdown();
       }
       window.clearSelectedPosCrmCustomer = clearSelectedPosCrmCustomer;
+
+      function getCustomerOptionKey(c, idx) {
+        if (c && c.id != null) return `crm_${c.id}`;
+        if (c && c.legacy_key) return `leg_${c.legacy_key}`;
+        return `idx_${idx}`;
+      }
+
+      function renderPayModalSelectOptions(filterQuery = '') {
+        const sel = document.getElementById('pos-paymodal-crm-select');
+        if (!sel) return;
+        const q = String(filterQuery || '').trim().toLocaleLowerCase('tr-TR');
+        const qDigits = q.replace(/\D/g, '');
+        const currentCrmId = crmIdHidden?.value || '';
+        const currentName = (searchInput?.value || '').trim().toLocaleLowerCase('tr-TR');
+
+        let matchedVal = '';
+        const opts = ['<option value="">— Müşteri seçmeden hızlı satış —</option>'];
+
+        _crmCustomersCache.forEach((c, idx) => {
+          const key = getCustomerOptionKey(c, idx);
+          const isCurrentlySelected =
+            (currentCrmId && c.id != null && String(c.id) === currentCrmId) ||
+            (!currentCrmId && currentName && String(c.full_name || '').trim().toLocaleLowerCase('tr-TR') === currentName);
+          if (isCurrentlySelected) matchedVal = key;
+
+          if (q && !isCurrentlySelected) {
+            const hay = `${c.full_name || ''} ${c.phone || ''} ${(c.tags || []).join(' ')}`.toLocaleLowerCase('tr-TR');
+            const cDigits = String(c.phone || '').replace(/\D/g, '');
+            const matches = hay.includes(q) || (qDigits.length >= 2 && cDigits.includes(qDigits));
+            if (!matches) return;
+          }
+
+          const phonePart = c.phone ? ` — 📞 ${escHtml(c.phone)}` : '';
+          opts.push(`<option value="${escHtml(key)}">👤 ${escHtml(c.full_name)}${phonePart}</option>`);
+        });
+
+        sel.innerHTML = opts.join('');
+        // Filtreleme sırasında tek veya eşleşen kayıt varsa koru; filtre yazılmışsa ve hiç seçili yoksa ilk eşleşeni otomatik göster
+        if (matchedVal) {
+          sel.value = matchedVal;
+        } else if (q && sel.options.length === 2) {
+          sel.selectedIndex = 1;
+          onPayModalCrmSelectChange(sel.value);
+        }
+        const clrBtn = document.getElementById('pos-paymodal-crm-clear-btn');
+        if (clrBtn) clrBtn.style.display = (sel.value || currentName) ? 'inline-block' : 'none';
+      }
+
+      function syncPayModalSelectionUI() {
+        const filterInp = document.getElementById('pos-paymodal-crm-filter');
+        renderPayModalSelectOptions(filterInp ? filterInp.value : '');
+      }
+
+      async function populatePayModalCrmCustomers() {
+        const filterInp = document.getElementById('pos-paymodal-crm-filter');
+        if (filterInp) filterInp.value = '';
+        await loadPosCrmCustomers(true);
+        renderPayModalSelectOptions('');
+      }
+      window.populatePayModalCrmCustomers = populatePayModalCrmCustomers;
+
+      function filterPayModalCrmOptions(val) {
+        renderPayModalSelectOptions(val);
+      }
+      window.filterPayModalCrmOptions = filterPayModalCrmOptions;
+
+      function onPayModalCrmSelectChange(optKey) {
+        const clrBtn = document.getElementById('pos-paymodal-crm-clear-btn');
+        if (!optKey) {
+          clearSelectedPosCrmCustomer();
+          if (clrBtn) clrBtn.style.display = 'none';
+          return;
+        }
+        const found = _crmCustomersCache.find((c, idx) => getCustomerOptionKey(c, idx) === optKey);
+        if (found) {
+          selectPosCrmCustomer(found);
+          if (clrBtn) clrBtn.style.display = 'inline-block';
+        }
+      }
+      window.onPayModalCrmSelectChange = onPayModalCrmSelectChange;
+
+      function clearPayModalCrmCustomer() {
+        const filterInp = document.getElementById('pos-paymodal-crm-filter');
+        if (filterInp) filterInp.value = '';
+        clearSelectedPosCrmCustomer();
+      }
+      window.clearPayModalCrmCustomer = clearPayModalCrmCustomer;
 
       function hideDropdown() {
         if (dropdown) dropdown.style.display = 'none';

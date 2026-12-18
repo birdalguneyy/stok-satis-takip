@@ -31,6 +31,8 @@ let firebaseService = null;
 let emailService = null;
 let whatsappController = null;
 
+const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
+
 function resolveIconPath() {
   const candidates = [
     path.join(app.getAppPath(), 'assets', 'gallus_mama.ico'),
@@ -74,6 +76,9 @@ function registerIpcHandlers() {
     if (patch.firebaseCredPath !== undefined) {
       firebaseService.connect(true);
     }
+    if (patch.tenantUserId !== undefined) {
+      firebaseService._cache = null;
+    }
     return updated;
   });
 
@@ -90,6 +95,38 @@ function registerIpcHandlers() {
     settingsVault.updateSettings({ firebaseCredPath: chosen });
     const conn = firebaseService.connect(true);
     return { ...conn, credPath: chosen };
+  });
+
+  ipcMain.handle('crm:pick-media', async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Gönderilecek Ürün Görseli veya Videosu Seçin',
+      filters: [
+        { name: 'Görsel ve Video Dosyaları', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'mp4', 'mov', 'webm', 'm4v'] },
+        { name: 'Görseller', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif'] },
+        { name: 'Videolar', extensions: ['mp4', 'mov', 'webm', 'm4v'] }
+      ],
+      properties: ['openFile']
+    });
+    if (res.canceled || !res.filePaths || !res.filePaths[0]) {
+      return { ok: false, canceled: true };
+    }
+    const filePath = res.filePaths[0];
+    const stat = fs.statSync(filePath);
+    const ext = path.extname(filePath).toLowerCase();
+    const isImage = IMAGE_EXTS.has(ext);
+    let previewDataUrl = '';
+    if (isImage && stat.size <= 8 * 1024 * 1024) {
+      const mime = ext === '.png' ? 'image/png' : (ext === '.webp' ? 'image/webp' : (ext === '.gif' ? 'image/gif' : 'image/jpeg'));
+      previewDataUrl = `data:${mime};base64,${fs.readFileSync(filePath).toString('base64')}`;
+    }
+    return {
+      ok: true,
+      filePath,
+      fileName: path.basename(filePath),
+      kind: isImage ? 'image' : 'video',
+      sizeBytes: stat.size,
+      previewDataUrl
+    };
   });
 
   // WhatsApp Web Embedded Panel & Queue
@@ -113,6 +150,7 @@ function registerIpcHandlers() {
     const res = await whatsappController.runBulkCampaign({
       recipients: payload.recipients || [],
       bodyTemplate: payload.bodyTemplate || '',
+      mediaPath: payload.mediaPath || '',
       autoClickSend: payload.autoClickSend !== false,
       delayMinSec: settingsVault.data.whatsappDelayMinSec,
       delayMaxSec: settingsVault.data.whatsappDelayMaxSec
@@ -122,6 +160,7 @@ function registerIpcHandlers() {
         channel: 'whatsapp',
         title: payload.title || 'WhatsApp Kampanyası',
         template_body: payload.bodyTemplate || '',
+        has_media: Boolean(payload.mediaPath),
         total_targets: res.total,
         sent_count: res.sentCount,
         failed_count: res.failedCount
@@ -149,6 +188,7 @@ function registerIpcHandlers() {
       recipients: payload.recipients || [],
       subjectTemplate: payload.subjectTemplate || '',
       bodyTemplate: payload.bodyTemplate || '',
+      mediaPath: payload.mediaPath || '',
       delayMs: 1100
     });
     if (res.ok && res.sentCount > 0) {
@@ -157,6 +197,7 @@ function registerIpcHandlers() {
         title: payload.title || 'E-posta Kampanyası',
         subject: payload.subjectTemplate || '',
         template_body: payload.bodyTemplate || '',
+        has_media: Boolean(payload.mediaPath),
         total_targets: res.total,
         sent_count: res.sentCount,
         failed_count: res.failedCount
@@ -195,7 +236,6 @@ function createMainWindow() {
     onProgress: sendProgress
   });
 
-  // Enforce strict security on attached WhatsApp <webview>
   mainWindow.webContents.on('will-attach-webview', (event, webPreferences, params) => {
     delete webPreferences.preload;
     webPreferences.nodeIntegration = false;

@@ -2998,7 +2998,7 @@ class CloudDatabase:
                 elif needs_credit_customer:
                     return False, "Seçilen cari müşteri bulunamadı!"
         elif needs_credit_customer and cust_name:
-            ok_c, _, cust_rec = self.get_or_create_credit_customer(cust_name, user_id=uid, actor=act)
+            ok_c, _, cust_rec = self.get_or_create_credit_customer(cust_name, phone=cust_phone or "", user_id=uid, actor=act)
             if ok_c and cust_rec:
                 resolved_cust_id = int(cust_rec["id"])
                 cust_name = cust_rec["name"]

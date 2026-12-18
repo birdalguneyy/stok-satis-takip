@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld('gallusCrm', {
   getSettings: () => ipcRenderer.invoke('crm:get-settings'),
   updateSettings: (patch) => ipcRenderer.invoke('crm:update-settings', patch),
   pickFirebaseCredFile: () => ipcRenderer.invoke('crm:pick-firebase-cred'),
+  pickMediaFile: () => ipcRenderer.invoke('crm:pick-media'),
 
   // WhatsApp Web Embedded Panel & Queue Controls
   setWhatsAppPanel: (visible, rect) => ipcRenderer.invoke('wa:set-panel', { visible, rect }),

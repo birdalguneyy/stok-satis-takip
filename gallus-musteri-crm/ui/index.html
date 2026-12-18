@@ -85,11 +85,19 @@
           <section class="card">
             <search>
               <form id="customer-filter-form" action="#customers" method="get" class="filter-bar" aria-label="Müşteri arama ve filtreleme">
-                <div class="field" style="flex: 1.5; min-width: 200px;">
+                <div class="field" style="flex: 1.4; min-width: 185px;">
                   <label for="filter-q">Müşteri veya Ürün Ara</label>
                   <input type="search" id="filter-q" name="q" autocorrect="off" spellcheck="false" placeholder="İsim, telefon, e-posta veya aldığı ürün...">
                 </div>
-                <div class="field" style="flex: 1; min-width: 150px;">
+                <div class="field" style="flex: 1; min-width: 165px;">
+                  <label for="filter-contact">İletişim Filtresi</label>
+                  <select id="filter-contact" name="contact">
+                    <option value="all">Tüm Müşteriler</option>
+                    <option value="has_phone">📞 Sadece Numarası Olanlar</option>
+                    <option value="has_email">📧 Sadece E-postası Olanlar</option>
+                  </select>
+                </div>
+                <div class="field" style="flex: 0.95; min-width: 145px;">
                   <label for="filter-tag">Kategori / Etiket</label>
                   <select id="filter-tag" name="tag">
                     <option value="">Tüm Etiketler</option>
@@ -101,8 +109,11 @@
                     <option value="Veresiye / Cari">📒 Veresiye / Cari</option>
                   </select>
                 </div>
+                <button type="button" id="btn-toggle-only-phone" class="btn btn-secondary" aria-pressed="false" title="Sadece telefon numarası kayıtlı müşterileri göster">
+                  📞 Sadece Numaralılar
+                </button>
                 <button type="button" id="btn-send-filtered-campaign" class="btn btn-whatsapp" title="Filtrelenen müşterileri kampanya ekranına aktar">
-                  🚀 Bu Listeye Kampanya Yap
+                  🚀 Bu Listeye Kampanya
                 </button>
               </form>
             </search>
@@ -117,7 +128,7 @@
                     <th scope="col">Etiketler</th>
                     <th scope="col">Alışveriş</th>
                     <th scope="col">Toplam Tutar</th>
-                    <th scope="col">Hızlı Mesaj</th>
+                    <th scope="col">Mesaj &amp; Medya</th>
                   </tr>
                 </thead>
                 <tbody id="customers-tbody">
@@ -133,9 +144,9 @@
           <aside class="card detail-panel" id="customer-detail-card" aria-live="polite">
             <div style="text-align:center; padding:42px 16px; color:var(--text-muted);">
               <div style="font-size:2.4rem; margin-bottom:8px;">🛍️</div>
-              <div style="font-weight:700; color:var(--text);">Müşteri Alışveriş Geçmişi</div>
+              <div style="font-weight:700; color:var(--text);">Müşteri Alışveriş Geçmişi &amp; Görsel/Video Gönderimi</div>
               <p style="font-size:0.84rem; margin-top:6px;">
-                Müşterinin bugüne kadar hangi ürünleri ne zaman aldığını görmek, bilgilerini özelleştirmek veya tek tıkla WhatsApp / E-posta göndermek için soldaki tablodan bir müşteriye tıklayın.
+                Müşterinin hangi ürünleri ne zaman aldığını görmek, ürün görseli/videosu göndermek veya bilgilerini özelleştirmek için soldaki tablodan bir müşteriye tıklayın.
               </p>
             </div>
           </aside>
@@ -149,6 +160,11 @@
           <div class="card">
             <h2 style="margin:0 0 12px; font-size:1.05rem;">1. Hedef Müşteri Kitlesi Seçimi</h2>
             <div style="display:flex; flex-direction:column; gap:12px;">
+              <div class="chk-pill" style="width:100%; justify-content:flex-start; padding:9px 12px;">
+                <input type="checkbox" id="camp-only-with-phone" checked>
+                <label for="camp-only-with-phone" style="cursor:pointer; font-weight:700;">📞 Sadece telefon numarası kayıtlı müşterileri listele</label>
+              </div>
+
               <div class="field">
                 <label for="camp-filter-tag">Etikete Göre Filtrele</label>
                 <select id="camp-filter-tag" name="camp_tag">
@@ -186,13 +202,13 @@
                 </div>
               </div>
 
-              <div id="camp-recipients-checklist" style="max-height:310px; overflow-y:auto; border:1px solid var(--border); border-radius:10px; padding:8px; display:flex; flex-direction:column; gap:6px;"></div>
+              <div id="camp-recipients-checklist" style="max-height:285px; overflow-y:auto; border:1px solid var(--border); border-radius:10px; padding:8px; display:flex; flex-direction:column; gap:6px;"></div>
             </div>
           </div>
 
-          <!-- KAMPANYA MESAJ TASARIMI VE GÖNDERİM -->
+          <!-- KAMPANYA MESAJ TASARIMI VE MEDYA GÖNDERİM -->
           <div class="card">
-            <h2 style="margin:0 0 12px; font-size:1.05rem;">2. Kişiye Özel Kampanya Mesajı &amp; Gönderim</h2>
+            <h2 style="margin:0 0 12px; font-size:1.05rem;">2. Kişiye Özel Kampanya Mesajı &amp; Ürün Görseli / Videosu</h2>
 
             <div style="display:flex; flex-direction:column; gap:12px;">
               <div class="field">
@@ -207,13 +223,28 @@
 
               <div class="field">
                 <label for="camp-body">Kampanya Mesaj Metni (WhatsApp &amp; E-posta Ortak)</label>
-                <textarea id="camp-body" rows="6" placeholder="Mesajınızı yazın... Kişiye özel değişken eklemek için aşağıdaki etiketlere tıklayın."></textarea>
+                <textarea id="camp-body" rows="5" placeholder="Mesajınızı yazın... Kişiye özel değişken eklemek için aşağıdaki etiketlere tıklayın."></textarea>
                 <div class="var-chip-bar" aria-label="Kişiselleştirme değişkenleri">
                   <button type="button" class="var-chip" data-insert="{hitap}">+ {hitap}</button>
                   <button type="button" class="var-chip" data-insert="{ad}">+ {ad}</button>
                   <button type="button" class="var-chip" data-insert="{soyad}">+ {soyad}</button>
                   <button type="button" class="var-chip" data-insert="{favori_urun}">+ {favori_urun}</button>
                   <button type="button" class="var-chip" data-insert="{son_urun}">+ {son_urun}</button>
+                </div>
+              </div>
+
+              <!-- ÜRÜN GÖRSELİ VEYA VİDEOSU EKLEME ALANI -->
+              <div style="background:rgba(15,23,42,0.72); border:1px solid var(--border-strong); border-radius:10px; padding:11px 13px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+                <div style="display:flex; align-items:center; gap:10px; min-width:0;">
+                  <img id="camp-media-thumb" src="" alt="Seçili ürün görseli" hidden style="width:46px; height:46px; object-fit:cover; border-radius:8px; border:1px solid var(--border-strong);">
+                  <div style="min-width:0;">
+                    <div id="camp-media-label" style="font-size:0.83rem; font-weight:700; color:var(--text);">🖼️ Ürün Görseli veya 🎬 Videosu (İsteğe Bağlı)</div>
+                    <div id="camp-media-sub" style="font-size:0.74rem; color:var(--text-muted);">Kampanya mesajıyla birlikte fotoğraf (.jpg, .png) veya video (.mp4, .mov) gönderebilirsiniz.</div>
+                  </div>
+                </div>
+                <div style="display:flex; gap:6px;">
+                  <button type="button" id="btn-camp-pick-media" class="btn btn-secondary btn-sm">📎 Görsel / Video Seç</button>
+                  <button type="button" id="btn-camp-clear-media" class="btn btn-danger btn-sm" hidden>✕ Kaldır</button>
                 </div>
               </div>
 
@@ -275,7 +306,7 @@
         </div>
       </section>
 
-      <!-- SEKME 4: AYARLAR (E-POSTA SMTP & FIREBASE & WHATSAPP HIZI) -->
+      <!-- SEKME 4: AYARLAR (E-POSTA SMTP & FIREBASE & MAĞAZA HESABI) -->
       <section id="tab-settings" class="view-pane" hidden>
         <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap:16px;">
           <div class="card">
@@ -316,8 +347,16 @@
           </div>
 
           <div class="card">
-            <h2 style="margin:0 0 12px; font-size:1.05rem;">💬 WhatsApp Güvenli Gönderim &amp; Firebase Altyapısı</h2>
+            <h2 style="margin:0 0 12px; font-size:1.05rem;">🏪 Aktif POS Mağaza Hesabı &amp; WhatsApp Ayarları</h2>
             <form id="general-settings-form" action="#general-settings" method="post" style="display:flex; flex-direction:column; gap:14px;" novalidate>
+              <div class="field">
+                <label for="tenant-store-select">Bağlı POS Mağaza / Kullanıcı Hesabı</label>
+                <select id="tenant-store-select" name="tenantUserId">
+                  <option value="0">✨ Otomatik Algıla (Aktif POS Mağazası)</option>
+                </select>
+                <span style="font-size:0.73rem; color:var(--text-muted);">POS satış uygulamasında giriş yaptığınız mağaza hesabıyla birebir aynı müşteri ve satış verilerini gösterir.</span>
+              </div>
+
               <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
                 <div class="field">
                   <label for="wa-delay-min">Min. Mesaj Aralığı (Saniye)</label>
@@ -330,7 +369,7 @@
               </div>
               <div class="chk-pill" style="width:fit-content;">
                 <input type="checkbox" id="wa-auto-send" name="whatsappAutoClickSend" checked>
-                <label for="wa-auto-send">Toplu gönderimde WhatsApp "Gönder" butonuna otomatik bas</label>
+                <label for="wa-auto-send">Gönderimde WhatsApp "Gönder" butonuna otomatik bas</label>
               </div>
 
               <div style="padding:12px; border-radius:10px; background:rgba(15,23,42,0.7); border:1px solid var(--border);">
@@ -339,7 +378,7 @@
                 <button type="button" id="btn-pick-cred" class="btn btn-secondary btn-sm">📂 Farklı firebase_credentials.json Seç</button>
               </div>
 
-              <button type="submit" class="btn">💾 Gönderim Ayarlarını Kaydet</button>
+              <button type="submit" class="btn">💾 Mağaza &amp; Gönderim Ayarlarını Kaydet</button>
             </form>
           </div>
         </div>
@@ -423,22 +462,40 @@
     </form>
   </dialog>
 
-  <!-- TEKLİ HIZLI MESAJ (WHATSAPP / E-POSTA) NATIVE <dialog> -->
+  <!-- TEKLİ HIZLI MESAJ + ÜRÜN GÖRSELİ / VİDEOSU GÖNDERME NATIVE <dialog> -->
   <dialog id="quick-msg-dialog" class="crm-dialog" aria-labelledby="quick-msg-title" closedby="any">
     <div class="dlg-header">
-      <h1 id="quick-msg-title">💬 Müşteriye Özel Mesaj Gönder</h1>
+      <h1 id="quick-msg-title">💬 Müşteriye Mesaj &amp; Görsel/Video Gönder</h1>
       <button type="button" id="btn-close-quick-msg" aria-label="Pencereyi kapat" style="background:none; border:none; color:var(--text-muted); font-size:1.5rem; cursor:pointer;">&times;</button>
     </div>
     <form id="quick-msg-form" action="#quick-send" method="post" aria-labelledby="quick-msg-title" class="dlg-body" novalidate>
       <div id="quick-msg-target-info" style="font-size:0.86rem; font-weight:700; color:#4ade80;"></div>
+
       <div class="field" id="quick-msg-subject-wrap" hidden>
         <label for="quick-msg-subject">E-posta Konusu</label>
         <input type="text" id="quick-msg-subject" name="subject" value="Gallus Mama - Size Özel Bilgilendirme">
       </div>
-      <div class="field">
-        <label for="quick-msg-body">Mesajınız</label>
-        <textarea id="quick-msg-body" name="body" rows="5" required></textarea>
+
+      <!-- TEKLİ GÖNDERİM GÖRSEL / VİDEO SEÇİCİ -->
+      <div style="background:rgba(15,23,42,0.75); border:1px solid var(--border-strong); border-radius:10px; padding:11px 12px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+        <div style="display:flex; align-items:center; gap:10px; min-width:0;">
+          <img id="quick-media-thumb" src="" alt="Seçili ürün görseli" hidden style="width:48px; height:48px; object-fit:cover; border-radius:8px; border:1px solid var(--border-strong);">
+          <div style="min-width:0;">
+            <div id="quick-media-label" style="font-size:0.82rem; font-weight:700; color:var(--text);">🖼️ Ürün Görseli veya 🎬 Videosu Ekle</div>
+            <div id="quick-media-sub" style="font-size:0.73rem; color:var(--text-muted);">Fotoğraf (.jpg, .png, .webp) veya video (.mp4, .mov) seçebilirsiniz.</div>
+          </div>
+        </div>
+        <div style="display:flex; gap:6px;">
+          <button type="button" id="btn-quick-pick-media" class="btn btn-secondary btn-sm">📎 Görsel / Video Seç</button>
+          <button type="button" id="btn-quick-clear-media" class="btn btn-danger btn-sm" hidden>✕</button>
+        </div>
       </div>
+
+      <div class="field">
+        <label for="quick-msg-body">Mesaj / Görsel Açıklaması</label>
+        <textarea id="quick-msg-body" name="body" rows="5"></textarea>
+      </div>
+
       <div style="display:flex; justify-content:flex-end; gap:10px;">
         <button type="button" id="btn-cancel-quick-msg" class="btn btn-secondary">Kapat</button>
         <button type="submit" id="btn-submit-quick-msg" class="btn btn-whatsapp">🚀 Gönder</button>

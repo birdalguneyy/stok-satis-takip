@@ -64,6 +64,7 @@ class FirebaseCrmService {
     this.lastError = null;
     this._cache = null;
     this._lastSyncAt = null;
+    this._resolvedTenantId = null;
   }
 
   connect(forceReconnect = false) {
@@ -110,6 +111,7 @@ class FirebaseCrmService {
       connected: Boolean(this.db),
       projectId: this.projectId,
       credPath: this.credPath,
+      resolvedTenantId: this._resolvedTenantId,
       lastSyncAt: this._lastSyncAt,
       error: this.lastError
     };
@@ -121,6 +123,59 @@ class FirebaseCrmService {
     return Number(docData.user_id) === Number(tenantId);
   }
 
+  _detectBestTenantId(usersSnap, salesSnap, crmSnap, creditCustSnap) {
+    const configured = Number(this.vault.data.tenantUserId || 0);
+    if (configured > 0) return configured;
+
+    // Score each user_id by real POS activity (sales + credit_customers + POS-created crm_customers)
+    const scores = new Map();
+    const bump = (uid, pts) => {
+      const id = Number(uid);
+      if (id > 0) scores.set(id, (scores.get(id) || 0) + pts);
+    };
+
+    for (const doc of salesSnap.docs) {
+      const d = doc.data() || {};
+      bump(d.user_id, 5);
+    }
+    for (const doc of creditCustSnap.docs) {
+      const d = doc.data() || {};
+      bump(d.user_id, 20);
+    }
+    for (const doc of crmSnap.docs) {
+      const d = doc.data() || {};
+      if (d.source === 'pos') bump(d.user_id, 50);
+      else if (d.phone) bump(d.user_id, 10);
+    }
+    for (const doc of usersSnap.docs) {
+      const d = doc.data() || {};
+      const uid = Number(d.id || doc.id);
+      const comp = String(d.company_name || '').toUpperCase();
+      if (comp.includes('GALLUS')) bump(uid, 30);
+    }
+
+    let bestId = 1;
+    let bestScore = -1;
+    for (const [uid, sc] of scores.entries()) {
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestId = uid;
+      }
+    }
+    return bestId;
+  }
+
+  async _resolveActiveTenantId() {
+    const configured = Number(this.vault.data.tenantUserId || 0);
+    if (configured > 0) {
+      this._resolvedTenantId = configured;
+      return configured;
+    }
+    if (this._resolvedTenantId > 0) return this._resolvedTenantId;
+    const dash = await this.fetchFullDashboard(true);
+    return dash.tenantId || 1;
+  }
+
   async fetchFullDashboard(forceRefresh = true) {
     const conn = this.connect(false);
     if (!conn.ok || !this.db) {
@@ -130,10 +185,8 @@ class FirebaseCrmService {
       return { ok: true, ...this._cache };
     }
 
-    const tenantId = Number(this.vault.data.tenantUserId || 1);
-
-    // Parallel read of relevant Firestore collections (single-field/collection streams — zero composite index requirement!)
     const [
+      usersSnap,
       crmSnap,
       creditCustSnap,
       creditTxSnap,
@@ -142,6 +195,7 @@ class FirebaseCrmService {
       eggSalesSnap,
       campaignsSnap
     ] = await Promise.all([
+      this.db.collection('users').get().catch(() => ({ docs: [] })),
       this.db.collection('crm_customers').get(),
       this.db.collection('credit_customers').get(),
       this.db.collection('credit_transactions').get(),
@@ -150,6 +204,25 @@ class FirebaseCrmService {
       this.db.collection('farm_egg_sales').get(),
       this.db.collection('campaign_logs').get().catch(() => ({ docs: [] }))
     ]);
+
+    const stores = usersSnap.docs
+      .map((doc) => {
+        const d = doc.data() || {};
+        const id = Number(d.id || ( /^\d+$/.test(doc.id) ? doc.id : 0 ));
+        if (!id) return null;
+        return {
+          id,
+          company_name: String(d.company_name || `Mağaza #${id}`),
+          email: String(d.email || ''),
+          full_name: String(d.full_name || '')
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.id - b.id);
+
+    const tenantId = this._detectBestTenantId(usersSnap, salesSnap, crmSnap, creditCustSnap);
+    this._resolvedTenantId = tenantId;
+    const activeStore = stores.find((s) => s.id === tenantId) || { id: tenantId, company_name: `Mağaza #${tenantId}`, email: '' };
 
     // 1. Compute live credit balances per credit_customer_id
     const creditBalancesKurus = new Map();
@@ -169,9 +242,18 @@ class FirebaseCrmService {
     const byPhoneKey = new Map();
     const byNameKey = new Map();
 
-    for (const doc of crmSnap.docs) {
+    // First load active tenant's CRM customers; also rescue any manually-entered CRM customer with phone from user_id=1 (created before auto-tenant migration, excluding test dummy 'ayse@example.com')
+    const sortedCrmDocs = [...crmSnap.docs].sort((a, b) => {
+      const aMatch = this._matchesTenant(a.data(), tenantId) ? 0 : 1;
+      const bMatch = this._matchesTenant(b.data(), tenantId) ? 0 : 1;
+      return aMatch - bMatch;
+    });
+
+    for (const doc of sortedCrmDocs) {
       const d = doc.data() || {};
-      if (!this._matchesTenant(d, tenantId)) continue;
+      const isPrimaryTenant = this._matchesTenant(d, tenantId);
+      const isRescuedManualCrm = !isPrimaryTenant && Number(this.vault.data.tenantUserId || 0) === 0 && d.source === 'crm' && Boolean(d.phone) && d.email !== 'ayse@example.com';
+      if (!isPrimaryTenant && !isRescuedManualCrm) continue;
       if (d.is_active === 0 || d.is_active === false) continue;
 
       let numericId = d.id != null ? Number(d.id) : null;
@@ -181,14 +263,22 @@ class FirebaseCrmService {
 
       const fullName = String(d.full_name || `${d.first_name || ''} ${d.last_name || ''}`).trim();
       if (!fullName) continue;
-      const parts = fullName.split(/\s+/);
       const normPhone = normalizePhone(d.phone);
+      const pk = phoneKey(normPhone);
+      const nk = normalizeNameKey(fullName);
+
+      // Deduplicate if rescued record already exists in active tenant
+      if (!isPrimaryTenant && ((pk && byPhoneKey.has(pk)) || byNameKey.has(nk))) {
+        continue;
+      }
+
+      const parts = fullName.split(/\s+/);
       const tags = Array.isArray(d.tags) ? d.tags.filter(Boolean) : [];
-      const linkedCcId = d.linked_credit_customer_id ? Number(d.linked_credit_customer_id) : null;
+      const linkedCcId = isPrimaryTenant && d.linked_credit_customer_id ? Number(d.linked_credit_customer_id) : null;
 
       const custObj = {
         doc_id: doc.id,
-        id: numericId,
+        id: isPrimaryTenant ? numericId : null,
         is_registered_crm: true,
         user_id: tenantId,
         first_name: String(d.first_name || parts[0] || '').trim(),
@@ -217,14 +307,13 @@ class FirebaseCrmService {
       };
 
       customers.push(custObj);
-      if (numericId) byCrmId.set(numericId, custObj);
+      if (isPrimaryTenant && numericId) byCrmId.set(numericId, custObj);
       if (linkedCcId) byCreditId.set(linkedCcId, custObj);
-      const pk = phoneKey(custObj.phone);
       if (pk) byPhoneKey.set(pk, custObj);
-      byNameKey.set(normalizeNameKey(fullName), custObj);
+      byNameKey.set(nk, custObj);
     }
 
-    // 3. Virtual / Legacy unimported Credit & Farm customers (shown seamlessly & ready for 1-click import!)
+    // 3. Virtual / Legacy unimported Credit & Farm customers on active tenant
     let unimportedLegacyCount = 0;
     for (const doc of creditCustSnap.docs) {
       const d = doc.data() || {};
@@ -382,7 +471,7 @@ class FirebaseCrmService {
       });
     }
 
-    // 5. Also attach direct Farm Egg Sales (`farm_egg_sales`, excluding 'Dükkan' auto-mirrored sales to avoid double counting!)
+    // 5. Attach direct Farm Egg Sales (`farm_egg_sales`, excluding 'Dükkan' auto-mirrored sales)
     for (const doc of eggSalesSnap.docs) {
       const es = doc.data() || {};
       if (!this._matchesTenant(es, tenantId)) continue;
@@ -420,7 +509,7 @@ class FirebaseCrmService {
       });
     }
 
-    // 6. Compute per-customer aggregates (Top products, last product, total spent, recency)
+    // 6. Compute per-customer aggregates
     const nowMs = Date.now();
     for (const c of customers) {
       c.purchases.sort((a, b) => String(b.sold_at).localeCompare(String(a.sold_at)));
@@ -458,9 +547,13 @@ class FirebaseCrmService {
       }
     }
 
+    // Sort: customers WITH phone numbers and recent registrations / spending first!
     customers.sort((a, b) => {
+      const aHasPhone = a.phone ? 1 : 0;
+      const bHasPhone = b.phone ? 1 : 0;
+      if (bHasPhone !== aHasPhone) return bHasPhone - aHasPhone;
       if (b.total_spent !== a.total_spent) return b.total_spent - a.total_spent;
-      return a.full_name.localeCompare(b.full_name, 'tr-TR');
+      return String(b.created_at || '').localeCompare(String(a.created_at || '')) || a.full_name.localeCompare(b.full_name, 'tr-TR');
     });
 
     const campaigns = campaignsSnap.docs
@@ -482,6 +575,9 @@ class FirebaseCrmService {
     this._lastSyncAt = formatTurkeyNow();
     this._cache = {
       projectId: this.projectId,
+      tenantId,
+      activeStore,
+      stores,
       lastSyncAt: this._lastSyncAt,
       summary,
       customers,
@@ -495,12 +591,15 @@ class FirebaseCrmService {
   async _allocateNextCustomerId(tenantId) {
     const snap = await this.db.collection('crm_customers').get();
     let maxId = 0;
+    const prefix = `u${tenantId}_cust`;
     for (const doc of snap.docs) {
       const d = doc.data() || {};
-      const cand = Number(d.id || 0);
-      if (cand > maxId) maxId = cand;
-      if (doc.id.includes('_cust')) {
-        const tail = Number(doc.id.split('_cust').pop() || 0);
+      if (this._matchesTenant(d, tenantId)) {
+        const cand = Number(d.id || 0);
+        if (cand > maxId) maxId = cand;
+      }
+      if (doc.id.startsWith(prefix)) {
+        const tail = Number(doc.id.slice(prefix.length) || 0);
         if (tail > maxId) maxId = tail;
       }
     }
@@ -511,7 +610,7 @@ class FirebaseCrmService {
     const conn = this.connect(false);
     if (!conn.ok || !this.db) return { ok: false, message: conn.error || 'Firebase bağlantısı yok.' };
 
-    const tenantId = Number(this.vault.data.tenantUserId || 1);
+    const tenantId = await this._resolveActiveTenantId();
     let firstName = String(payload.first_name || '').trim();
     let lastName = String(payload.last_name || '').trim();
     const fullName = String(payload.full_name || `${firstName} ${lastName}`).trim();
@@ -543,7 +642,6 @@ class FirebaseCrmService {
     let createdAt = now;
 
     if (!cid) {
-      // Check duplicate phone
       const existingSnap = await this.db.collection('crm_customers').where('phone', '==', cleanPhone).get();
       const dupDoc = existingSnap.docs.find((doc) => this._matchesTenant(doc.data(), tenantId));
       if (dupDoc) {
@@ -592,7 +690,7 @@ class FirebaseCrmService {
   async archiveCustomer(customerId) {
     const conn = this.connect(false);
     if (!conn.ok || !this.db) return { ok: false, message: conn.error };
-    const tenantId = Number(this.vault.data.tenantUserId || 1);
+    const tenantId = await this._resolveActiveTenantId();
     const cid = Number(customerId);
     if (!cid) return { ok: false, message: 'Geçersiz müşteri ID!' };
 
@@ -608,18 +706,23 @@ class FirebaseCrmService {
     const dash = await this.fetchFullDashboard(true);
     if (!dash.ok) return dash;
 
-    const tenantId = Number(this.vault.data.tenantUserId || 1);
+    const tenantId = dash.tenantId || (await this._resolveActiveTenantId());
     const legacyList = dash.customers.filter((c) => !c.is_registered_crm);
     if (legacyList.length === 0) {
-      return { ok: true, importedCount: 0, skippedNoPhone: 0, message: 'İçeri aktarılacak yeni Veresiye/Çiftlik müşterisi bulunmuyor.' };
+      return { ok: true, importedCount: 0, message: 'İçeri aktarılacak yeni Veresiye/Çiftlik müşterisi bulunmuyor.' };
     }
 
     let nextId = await this._allocateNextCustomerId(tenantId);
     const now = formatTurkeyNow();
     let importedCount = 0;
     const batch = this.db.batch();
+    const seenNames = new Set(dash.customers.filter((c) => c.is_registered_crm).map((c) => normalizeNameKey(c.full_name)));
 
     for (const leg of legacyList) {
+      const nk = normalizeNameKey(leg.full_name);
+      if (seenNames.has(nk)) continue;
+      seenNames.add(nk);
+
       const cid = nextId++;
       const cleanPhone = normalizePhone(leg.phone) || leg.phone || '';
       const docRef = this.db.collection('crm_customers').doc(`u${tenantId}_cust${cid}`);
@@ -646,7 +749,9 @@ class FirebaseCrmService {
       importedCount += 1;
     }
 
-    await batch.commit();
+    if (importedCount > 0) {
+      await batch.commit();
+    }
     this._cache = null;
     return {
       ok: true,
@@ -658,7 +763,7 @@ class FirebaseCrmService {
   async logCampaign(entry = {}) {
     const conn = this.connect(false);
     if (!conn.ok || !this.db) return;
-    const tenantId = Number(this.vault.data.tenantUserId || 1);
+    const tenantId = await this._resolveActiveTenantId();
     const now = formatTurkeyNow();
     const docId = `u${tenantId}_camp_${Date.now()}`;
     await this.db.collection('campaign_logs').doc(docId).set({
@@ -667,6 +772,7 @@ class FirebaseCrmService {
       title: String(entry.title || 'Kampanya'),
       subject: String(entry.subject || ''),
       template_body: String(entry.template_body || '').slice(0, 2000),
+      has_media: Boolean(entry.has_media),
       total_targets: Number(entry.total_targets || 0),
       sent_count: Number(entry.sent_count || 0),
       failed_count: Number(entry.failed_count || 0),

@@ -34,7 +34,9 @@ class SettingsVault {
 
   _defaults() {
     return {
-      tenantUserId: 1,
+      // 0 = Auto-detect active store (e.g., GALLUS2 user_id=6 with active POS sales)
+      tenantUserId: 0,
+      tenantManuallyChosen: false,
       firebaseCredPath: '',
       whatsappDelayMinSec: 8,
       whatsappDelayMaxSec: 15,
@@ -57,6 +59,10 @@ class SettingsVault {
     try {
       if (fs.existsSync(this.filePath)) {
         const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
+        // Migrate old default tenantUserId=1 from v1.0.0/1.0.1 to auto-detect (0) unless explicitly chosen
+        if (parsed.tenantUserId === 1 && !parsed.tenantManuallyChosen) {
+          parsed.tenantUserId = 0;
+        }
         return {
           ...def,
           ...parsed,
@@ -88,8 +94,10 @@ class SettingsVault {
   }
 
   updateSettings(patch = {}) {
-    if (patch.tenantUserId != null) {
-      this.data.tenantUserId = Math.max(1, Number(patch.tenantUserId) || 1);
+    if (patch.tenantUserId !== undefined) {
+      const val = Number(patch.tenantUserId) || 0;
+      this.data.tenantUserId = val >= 0 ? val : 0;
+      this.data.tenantManuallyChosen = val > 0;
     }
     if (typeof patch.firebaseCredPath === 'string') {
       this.data.firebaseCredPath = patch.firebaseCredPath.trim();

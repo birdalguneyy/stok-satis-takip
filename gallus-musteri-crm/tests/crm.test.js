@@ -73,6 +73,12 @@ test('FirebaseCrmService connects to shared stoktakip-1fe40 Firestore and aggreg
 
   const dash = await service.fetchFullDashboard(true);
   assert.equal(dash.ok, true);
+  assert.equal(dash.tenantId, 6, 'Expected auto-detected active POS store GALLUS2 (user_id=6)');
   assert.ok(Array.isArray(dash.customers));
+  assert.ok(dash.customers.some((c) => c.full_name.toLowerCase().includes('emirhan')), 'Expected POS-saved customer emirhan to appear in CRM');
+  assert.ok(dash.customers.some((c) => c.full_name.toLowerCase().includes('birdal')), 'Expected POS-saved customer birdal to appear in CRM');
   assert.equal(typeof dash.summary.total_customers, 'number');
+
+  const htmlInline = buildBrandedHtmlEmail('Ürün', 'Açıklama', 'Gallus Mama', 'gallus_product_media');
+  assert.ok(htmlInline.includes('cid:gallus_product_media'));
 });

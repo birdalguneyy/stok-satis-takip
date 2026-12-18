@@ -6,12 +6,16 @@
   let activeTab = 'customers';
   let allCustomers = [];
   let knownProducts = [];
+  let availableStores = [];
   let appSettings = null;
   let selectedCustomerKey = null;
   let selectedCampaignRecipients = new Set();
   let quickMsgContext = null;
 
-  // Light-dismiss fallback for <dialog closedby="any">
+  // Selected media state for Single Customer dialog & Bulk Campaign tab
+  let quickSelectedMedia = null;
+  let campaignSelectedMedia = null;
+
   if (!('closedBy' in HTMLDialogElement.prototype)) {
     const outside = (e, dlg) => {
       const r = dlg.getBoundingClientRect();
@@ -24,21 +28,10 @@
     }
   }
 
-  // Always clear returnValue on dialog close & restore WhatsApp WebContentsView if on whatsapp tab
   for (const dlg of document.querySelectorAll('dialog')) {
     dlg.addEventListener('close', () => {
       dlg.returnValue = '';
-      if (activeTab === 'whatsapp') syncWhatsAppViewVisibility();
     });
-  }
-
-  function openModalDialog(dlg) {
-    if (!dlg) return;
-    // Temporarily hide native WebContentsView so top-layer HTML dialog is never covered
-    if (activeTab === 'whatsapp') {
-      api.setWhatsAppPanel(false);
-    }
-    dlg.showModal();
   }
 
   function esc(str) {
@@ -47,8 +40,13 @@
     return div.innerHTML;
   }
 
+  function formatSizeMb(bytes) {
+    const mb = Number(bytes || 0) / (1024 * 1024);
+    return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(Number(bytes || 0) / 1024))} KB`;
+  }
+
   let toastTimer = null;
-  function showToast(msg, durationMs = 3600) {
+  function showToast(msg, durationMs = 3800) {
     const el = document.getElementById('toast-container');
     if (!el) return;
     el.textContent = msg;
@@ -75,24 +73,6 @@
       .replace(/\{favori_urun\}/gi, favProd);
   }
 
-  // ── NAVIGATION & EMBEDDED WHATSAPP BOUNDS ──
-  function getWhatsAppAnchorRect() {
-    const anchor = document.getElementById('wa-view-anchor');
-    if (!anchor) return null;
-    const r = anchor.getBoundingClientRect();
-    return { x: r.left, y: r.top, width: r.width, height: r.height };
-  }
-
-  function syncWhatsAppViewVisibility() {
-    const anyDialogOpen = Boolean(document.querySelector('dialog[open]'));
-    if (activeTab === 'whatsapp' && !anyDialogOpen) {
-      const rect = getWhatsAppAnchorRect();
-      api.setWhatsAppPanel(true, rect);
-    } else {
-      api.setWhatsAppPanel(false);
-    }
-  }
-
   function switchTab(tabId) {
     activeTab = tabId;
     document.querySelectorAll('.nav-btn').forEach((btn) => {
@@ -102,7 +82,6 @@
       const pane = document.getElementById(`tab-${t}`);
       if (pane) pane.hidden = t !== tabId;
     });
-    requestAnimationFrame(() => syncWhatsAppViewVisibility());
     if (tabId === 'campaigns') {
       refreshCampaignAudienceList();
     }
@@ -112,11 +91,58 @@
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
 
-  window.addEventListener('resize', () => {
-    if (activeTab === 'whatsapp') {
-      const rect = getWhatsAppAnchorRect();
-      if (rect) api.updateWhatsAppBounds(rect);
+  // ── MEDIA PICKER UI HELPERS ──
+  function updateMediaPreviewUI(prefix, mediaObj) {
+    const thumb = document.getElementById(`${prefix}-media-thumb`);
+    const label = document.getElementById(`${prefix}-media-label`);
+    const sub = document.getElementById(`${prefix}-media-sub`);
+    const clr = document.getElementById(`btn-${prefix}-clear-media`);
+
+    if (!mediaObj) {
+      if (thumb) { thumb.hidden = true; thumb.src = ''; }
+      if (label) label.textContent = '🖼️ Ürün Görseli veya 🎬 Videosu Ekle';
+      if (sub) sub.textContent = 'Fotoğraf (.jpg, .png, .webp) veya video (.mp4, .mov) seçebilirsiniz.';
+      if (clr) clr.hidden = true;
+      return;
     }
+
+    if (clr) clr.hidden = false;
+    const icon = mediaObj.kind === 'video' ? '🎬 Video Seçildi:' : '🖼️ Görsel Seçildi:';
+    if (label) label.textContent = `${icon} ${mediaObj.fileName}`;
+    if (sub) sub.textContent = `Boyut: ${formatSizeMb(mediaObj.sizeBytes)} • Mesajla birlikte gönderilecek`;
+    if (thumb) {
+      if (mediaObj.kind === 'image' && mediaObj.previewDataUrl) {
+        thumb.src = mediaObj.previewDataUrl;
+        thumb.hidden = false;
+      } else {
+        thumb.hidden = true;
+        thumb.src = '';
+      }
+    }
+  }
+
+  document.getElementById('btn-quick-pick-media')?.addEventListener('click', async () => {
+    const res = await api.pickMediaFile();
+    if (res && res.ok) {
+      quickSelectedMedia = res;
+      updateMediaPreviewUI('quick', quickSelectedMedia);
+    }
+  });
+  document.getElementById('btn-quick-clear-media')?.addEventListener('click', () => {
+    quickSelectedMedia = null;
+    updateMediaPreviewUI('quick', null);
+  });
+
+  document.getElementById('btn-camp-pick-media')?.addEventListener('click', async () => {
+    const res = await api.pickMediaFile();
+    if (res && res.ok) {
+      campaignSelectedMedia = res;
+      updateMediaPreviewUI('camp', campaignSelectedMedia);
+    }
+  });
+  document.getElementById('btn-camp-clear-media')?.addEventListener('click', () => {
+    campaignSelectedMedia = null;
+    updateMediaPreviewUI('camp', null);
   });
 
   // ── DATA LOADING FROM FIREBASE ──
@@ -130,7 +156,7 @@
       if (!res || !res.ok) {
         if (pill) {
           pill.className = 'status-pill offline';
-          pill.textContent = `🔴 Firebase Bağlantı Hatası`;
+          pill.textContent = '🔴 Firebase Bağlantı Hatası';
         }
         showToast(res?.error || 'Firebase verileri okunamadı.');
         return;
@@ -138,22 +164,32 @@
 
       allCustomers = Array.isArray(res.customers) ? res.customers : [];
       knownProducts = Array.isArray(res.knownProducts) ? res.knownProducts : [];
+      availableStores = Array.isArray(res.stores) ? res.stores : [];
 
+      const storeLabel = res.activeStore?.company_name ? `${res.activeStore.company_name} • ` : '';
       if (pill) {
         pill.className = 'status-pill';
-        pill.textContent = `🟢 Firebase Aktif (${res.projectId})`;
+        pill.textContent = `🟢 ${storeLabel}Firebase Aktif`;
       }
       const syncLbl = document.getElementById('sync-time-label');
       if (syncLbl) syncLbl.textContent = `Son eşitleme: ${res.lastSyncAt || '-'}`;
 
-      // KPI updates
+      // Populate store dropdown in Settings
+      const storeSel = document.getElementById('tenant-store-select');
+      if (storeSel) {
+        const curSetting = Number(appSettings?.tenantUserId || 0);
+        const autoName = res.activeStore ? `${res.activeStore.company_name} (#${res.tenantId})` : `#${res.tenantId}`;
+        storeSel.innerHTML = `<option value="0">✨ Otomatik Algıla (${esc(autoName)})</option>` +
+          availableStores.map((st) => `<option value="${st.id}">🏪 ${esc(st.company_name)} (${esc(st.email || 'ID: ' + st.id)})</option>`).join('');
+        storeSel.value = String(curSetting);
+      }
+
       const s = res.summary || {};
       document.getElementById('kpi-total-customers').textContent = String(s.total_customers || 0);
       document.getElementById('kpi-phone-customers').textContent = String(s.with_phone_count || 0);
       document.getElementById('kpi-email-customers').textContent = String(s.with_email_count || 0);
       document.getElementById('kpi-tracked-revenue').textContent = `${Number(s.total_tracked_revenue || 0).toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₺`;
 
-      // Legacy import button
       const legBtn = document.getElementById('btn-import-legacy');
       const legSpan = document.getElementById('legacy-count-span');
       if (legBtn && legSpan) {
@@ -162,7 +198,6 @@
         legBtn.hidden = cnt <= 0;
       }
 
-      // Datalist of known products
       const dl = document.getElementById('known-products-datalist');
       if (dl) {
         dl.innerHTML = knownProducts.map((p) => `<option value="${esc(p)}"></option>`).join('');
@@ -181,13 +216,16 @@
     }
   }
 
-  // ── CUSTOMER FILTERING & TABLE RENDER ──
+  // ── CUSTOMER FILTERING (INCLUDING "SADECE NUMARASI OLANLAR") ──
   function getFilteredCustomers() {
     const q = (document.getElementById('filter-q')?.value || '').trim().toLocaleLowerCase('tr-TR');
     const qDigits = q.replace(/\D/g, '');
     const tag = document.getElementById('filter-tag')?.value || '';
+    const contactMode = document.getElementById('filter-contact')?.value || 'all';
 
     return allCustomers.filter((c) => {
+      if (contactMode === 'has_phone' && !c.phone) return false;
+      if (contactMode === 'has_email' && !c.email) return false;
       if (tag && !(c.tags || []).includes(tag)) return false;
       if (!q) return true;
       const prodNames = (c.top_products || []).map((p) => p.product_name).join(' ');
@@ -197,13 +235,36 @@
     });
   }
 
+  function syncPhoneToggleButtonUI() {
+    const contactSel = document.getElementById('filter-contact');
+    const btn = document.getElementById('btn-toggle-only-phone');
+    if (!contactSel || !btn) return;
+    const active = contactSel.value === 'has_phone';
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    btn.className = active ? 'btn' : 'btn btn-secondary';
+    btn.textContent = active ? '✅ Sadece Numaralılar Açık' : '📞 Sadece Numaralılar';
+  }
+
+  document.getElementById('btn-toggle-only-phone')?.addEventListener('click', () => {
+    const contactSel = document.getElementById('filter-contact');
+    if (!contactSel) return;
+    contactSel.value = contactSel.value === 'has_phone' ? 'all' : 'has_phone';
+    syncPhoneToggleButtonUI();
+    renderCustomersTable();
+  });
+
+  document.getElementById('filter-contact')?.addEventListener('change', () => {
+    syncPhoneToggleButtonUI();
+    renderCustomersTable();
+  });
+
   function renderCustomersTable() {
     const tbody = document.getElementById('customers-tbody');
     if (!tbody) return;
     const list = getFilteredCustomers();
 
     if (list.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:28px; color:var(--text-muted);">Aramanızla eşleşen müşteri bulunamadı. Sağ üstten <b>Yeni Müşteri Ekle</b> ile ilk kaydı oluşturabilirsiniz.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:28px; color:var(--text-muted);">Seçili filtreyle eşleşen müşteri bulunamadı.</td></tr>`;
       return;
     }
 
@@ -237,8 +298,9 @@
           ${c.credit_balance > 0 ? `<div style="font-size:0.72rem; color:#f87171;">Veresiye: ${c.credit_balance.toFixed(2)} ₺</div>` : ''}
         </td>
         <td>
-          <div style="display:flex; gap:6px;">
+          <div style="display:flex; gap:5px;">
             <button type="button" class="btn btn-whatsapp btn-sm act-wa" ${!c.phone ? 'disabled title="Telefon numarası yok"' : 'title="WhatsApp mesajı gönder"'}>💬</button>
+            <button type="button" class="btn btn-secondary btn-sm act-media" ${!c.phone ? 'disabled title="Telefon numarası yok"' : 'title="Ürün görseli veya videosu gönder"'}>🖼️</button>
             <button type="button" class="btn btn-secondary btn-sm act-edit" title="Müşteriyi düzenle / özelleştir">✏️</button>
           </div>
         </td>
@@ -253,7 +315,12 @@
 
       tr.querySelector('.act-wa')?.addEventListener('click', (e) => {
         e.stopPropagation();
-        openQuickMessageDialog(c, 'whatsapp');
+        openQuickMessageDialog(c, 'whatsapp', false);
+      });
+
+      tr.querySelector('.act-media')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openQuickMessageDialog(c, 'whatsapp', true);
       });
 
       tr.querySelector('.act-edit')?.addEventListener('click', (e) => {
@@ -265,7 +332,7 @@
     }
   }
 
-  // ── CUSTOMER DETAIL & ITEMIZED PURCHASE HISTORY ──
+  // ── CUSTOMER DETAIL & ITEMIZED PURCHASE HISTORY + MEDIA SEND BUTTON ──
   function renderCustomerDetail(c) {
     const panel = document.getElementById('customer-detail-card');
     if (!panel || !c) return;
@@ -295,7 +362,7 @@
             </div>
           `;
         }).join('')
-      : `<div style="padding:18px; text-align:center; color:var(--text-muted); font-size:0.83rem; border:1px dashed var(--border); border-radius:10px;">Bu müşteriye ait eşleşen satış fişi henüz yok. POS satış ekranından bu müşteriyi seçerek yaptığınız satışlar anında burada listelenir.</div>`;
+      : `<div style="padding:18px; text-align:center; color:var(--text-muted); font-size:0.83rem; border:1px dashed var(--border); border-radius:10px;">Bu müşteriye ait eşleşen satış fişi henüz yok. POS satış ekranında Satışı Tamamla diyerek bu müşteriyi seçtiğinizde yaptığı alışverişler anında burada listelenir.</div>`;
 
     panel.innerHTML = `
       <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:10px; border-bottom:1px solid var(--border); padding-bottom:12px;">
@@ -313,8 +380,9 @@
       ${c.note ? `<div style="margin-top:10px; padding:9px 12px; border-radius:9px; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.35); font-size:0.81rem; color:#fde68a;">📝 <b>Özel Not:</b> ${esc(c.note)}</div>` : ''}
 
       <div style="display:flex; gap:8px; margin-top:12px; flex-wrap:wrap;">
-        <button type="button" id="detail-wa-btn" class="btn btn-whatsapp btn-sm" style="flex:1;" ${!c.phone ? 'disabled' : ''}>💬 WhatsApp Gönder</button>
-        <button type="button" id="detail-email-btn" class="btn btn-sm" style="flex:1;" ${!c.email ? 'disabled' : ''}>📧 E-posta Gönder</button>
+        <button type="button" id="detail-wa-btn" class="btn btn-whatsapp btn-sm" style="flex:1;" ${!c.phone ? 'disabled' : ''}>💬 WhatsApp Mesaj</button>
+        <button type="button" id="detail-media-btn" class="btn btn-secondary btn-sm" style="flex:1.15; border-color:#38bdf8; color:#93c5fd;" ${!c.phone ? 'disabled' : ''}>🖼️🎬 Ürün Görseli / Video Gönder</button>
+        <button type="button" id="detail-email-btn" class="btn btn-sm" style="flex:0.85;" ${!c.email ? 'disabled' : ''}>📧 E-posta</button>
       </div>
 
       <div style="margin-top:14px;">
@@ -329,8 +397,9 @@
     `;
 
     panel.querySelector('#detail-edit-btn')?.addEventListener('click', () => openCustomerEditDialog(c));
-    panel.querySelector('#detail-wa-btn')?.addEventListener('click', () => openQuickMessageDialog(c, 'whatsapp'));
-    panel.querySelector('#detail-email-btn')?.addEventListener('click', () => openQuickMessageDialog(c, 'email'));
+    panel.querySelector('#detail-wa-btn')?.addEventListener('click', () => openQuickMessageDialog(c, 'whatsapp', false));
+    panel.querySelector('#detail-media-btn')?.addEventListener('click', () => openQuickMessageDialog(c, 'whatsapp', true));
+    panel.querySelector('#detail-email-btn')?.addEventListener('click', () => openQuickMessageDialog(c, 'email', false));
   }
 
   // ── CUSTOMER ADD / EDIT DIALOG ──
@@ -360,7 +429,7 @@
       cb.checked = tags.has(cb.value);
     });
 
-    openModalDialog(custDialog);
+    custDialog.showModal();
   }
 
   document.getElementById('btn-open-new-customer')?.addEventListener('click', () => openCustomerEditDialog(null));
@@ -429,7 +498,7 @@
         custDialog.close('saved');
         showToast(`✅ ${res.message}`);
         if (res.customer && res.customer.id) {
-          selectedCustomerKey = `u1_cust${res.customer.id}`;
+          selectedCustomerKey = `u${res.customer.user_id}_cust${res.customer.id}`;
         }
         await loadDashboardData(true);
       } else {
@@ -440,29 +509,41 @@
     }
   });
 
-  // ── QUICK SINGLE WHATSAPP / EMAIL DIALOG ──
+  // ── QUICK SINGLE WHATSAPP / EMAIL + MEDIA DIALOG ──
   const quickDialog = document.getElementById('quick-msg-dialog');
   const quickForm = document.getElementById('quick-msg-form');
 
-  function openQuickMessageDialog(cust, channel) {
+  async function openQuickMessageDialog(cust, channel, promptMediaImmediately = false) {
     quickMsgContext = { cust, channel };
+    quickSelectedMedia = null;
+    updateMediaPreviewUI('quick', null);
+
     document.getElementById('quick-msg-title').textContent = channel === 'whatsapp'
-      ? `💬 WhatsApp Mesajı — ${cust.full_name}`
-      : `📧 Özel E-posta — ${cust.full_name}`;
+      ? `💬 WhatsApp & Görsel/Video — ${cust.full_name}`
+      : `📧 Özel E-posta & Görsel — ${cust.full_name}`;
     document.getElementById('quick-msg-target-info').textContent = channel === 'whatsapp'
       ? `Alıcı WhatsApp: ${cust.phone}`
       : `Alıcı E-posta: ${cust.email}`;
     document.getElementById('quick-msg-subject-wrap').hidden = channel !== 'email';
 
     const defaultMsg = cust.last_product
-      ? renderTemplateLocal('Merhaba {hitap}, en son aldığınız {son_urun} ürünümüzle ilgili memnuniyetinizi sormak ve yeni kampanyamızı haber vermek istedik. Mağazamıza bekleriz! 🐾', cust)
-      : renderTemplateLocal('Merhaba {hitap}, Gallus Mama\'da size özel yeni indirimlerimiz başladı! Mağazamıza bekleriz. 🐾', cust);
+      ? renderTemplateLocal('Merhaba {hitap}, en son aldığınız {son_urun} ürünümüzle ilgili memnuniyetinizi sormak ve yeni ürünümüzü paylaşmak istedik. Mağazamıza bekleriz! 🐾', cust)
+      : renderTemplateLocal('Merhaba {hitap}, Gallus Mama\'da size özel yeni ürün ve indirimlerimiz başladı! Mağazamıza bekleriz. 🐾', cust);
 
     document.getElementById('quick-msg-body').value = defaultMsg;
     const submitBtn = document.getElementById('btn-submit-quick-msg');
     submitBtn.className = channel === 'whatsapp' ? 'btn btn-whatsapp' : 'btn';
-    submitBtn.textContent = channel === 'whatsapp' ? '💬 WhatsApp Web\'de Aç & Gönder' : '📧 E-postayı Gönder';
-    openModalDialog(quickDialog);
+    submitBtn.textContent = channel === 'whatsapp' ? '💬 WhatsApp Web ile Gönder' : '📧 E-postayı Gönder';
+
+    quickDialog.showModal();
+
+    if (promptMediaImmediately) {
+      const picked = await api.pickMediaFile();
+      if (picked && picked.ok) {
+        quickSelectedMedia = picked;
+        updateMediaPreviewUI('quick', quickSelectedMedia);
+      }
+    }
   }
 
   document.getElementById('btn-close-quick-msg')?.addEventListener('click', () => quickDialog.close());
@@ -473,7 +554,12 @@
     if (!quickMsgContext) return;
     const { cust, channel } = quickMsgContext;
     const bodyText = document.getElementById('quick-msg-body').value.trim();
-    if (!bodyText) return;
+    const mediaPath = quickSelectedMedia?.filePath || '';
+
+    if (!bodyText && !mediaPath) {
+      showToast('⚠️ Lütfen bir mesaj yazın veya ürün görseli/videosu seçin.');
+      return;
+    }
 
     const btn = document.getElementById('btn-submit-quick-msg');
     btn.disabled = true;
@@ -481,21 +567,23 @@
       if (channel === 'whatsapp') {
         quickDialog.close('sent');
         switchTab('whatsapp');
-        showToast('💬 WhatsApp Web ekranında sohbet açılıyor...');
+        showToast(mediaPath ? '🖼️🎬 Görsel/video WhatsApp sohbetine ekleniyor...' : '💬 WhatsApp sohbeti açılıyor...', 5000);
         const autoSend = appSettings?.whatsappAutoClickSend !== false;
         const res = await api.sendSingleWhatsApp({
           phone: cust.phone,
           message: bodyText,
+          mediaPath,
           autoSend
         });
-        showToast(res?.message || 'WhatsApp sohbeti hazır.');
+        showToast(res?.message || 'WhatsApp gönderimi tamamlandı.', 4800);
       } else {
         const subjectText = document.getElementById('quick-msg-subject').value.trim() || 'Gallus Mama Bilgilendirme';
         const res = await api.startBulkEmail({
           title: `Tekli E-posta: ${cust.full_name}`,
           recipients: [cust],
           subjectTemplate: subjectText,
-          bodyTemplate: bodyText
+          bodyTemplate: bodyText,
+          mediaPath
         });
         if (res && res.ok) {
           quickDialog.close('sent');
@@ -509,11 +597,13 @@
 
   // ── CAMPAIGN AUDIENCE & BULK DISPATCH ──
   function getCampaignFilteredCandidates() {
+    const onlyPhone = document.getElementById('camp-only-with-phone')?.checked;
     const tag = document.getElementById('camp-filter-tag')?.value || '';
     const prod = (document.getElementById('camp-filter-product')?.value || '').trim().toLocaleLowerCase('tr-TR');
     const inact = Number(document.getElementById('camp-filter-inactive-days')?.value || 0);
 
     return allCustomers.filter((c) => {
+      if (onlyPhone && !c.phone) return false;
       if (tag) {
         const hasTag = (c.tags || []).includes(tag);
         const boughtMatchingCat = (c.top_products || []).some((p) => p.product_name.toLocaleLowerCase('tr-TR').includes(tag.split(' ')[0].toLocaleLowerCase('tr-TR')));
@@ -548,7 +638,7 @@
       row.innerHTML = `
         <input type="checkbox" id="${chkId}" ${checked ? 'checked' : ''} style="accent-color:#22c55e; width:16px; height:16px;">
         <label for="${chkId}" style="flex:1; cursor:pointer; display:flex; justify-content:space-between; gap:8px;">
-          <span><b>${esc(c.full_name)}</b> ${c.favorite_product ? `<span style="color:var(--text-muted); font-size:0.74rem;">(${esc(c.favorite_product)})</span>` : ''}</span>
+          <span><b>${esc(c.full_name)}</b> ${c.phone ? `<span style="color:#4ade80; font-size:0.74rem;">(${esc(c.phone)})</span>` : ''}</span>
           <span style="color:var(--text-muted); font-size:0.75rem;">${c.phone ? '💬' : ''} ${c.email ? '📧' : ''}</span>
         </label>
       `;
@@ -586,7 +676,7 @@
     }
   }
 
-  ['camp-filter-tag', 'camp-filter-product', 'camp-filter-inactive-days'].forEach((id) => {
+  ['camp-only-with-phone', 'camp-filter-tag', 'camp-filter-product', 'camp-filter-inactive-days'].forEach((id) => {
     document.getElementById(id)?.addEventListener('input', () => refreshCampaignAudienceList(true));
     document.getElementById(id)?.addEventListener('change', () => refreshCampaignAudienceList(true));
   });
@@ -599,6 +689,10 @@
 
   document.getElementById('btn-send-filtered-campaign')?.addEventListener('click', () => {
     const filtered = getFilteredCustomers();
+    if (filtered.some((c) => !c.phone)) {
+      const onlyPh = document.getElementById('camp-only-with-phone');
+      if (onlyPh) onlyPh.checked = false;
+    }
     selectedCampaignRecipients = new Set(filtered.map((c) => c.doc_id));
     switchTab('campaigns');
     refreshCampaignAudienceList(false);
@@ -620,16 +714,17 @@
     });
   });
 
-  // Launch Bulk WhatsApp
+  // Launch Bulk WhatsApp (Text + Optional Image/Video!)
   document.getElementById('btn-launch-whatsapp-bulk')?.addEventListener('click', async () => {
     const recipients = getSelectedCampaignCustomerObjects().filter((c) => Boolean(c.phone));
     const bodyTemplate = document.getElementById('camp-body')?.value || '';
+    const mediaPath = campaignSelectedMedia?.filePath || '';
     if (recipients.length === 0) {
       showToast('⚠️ Seçili müşteriler arasında telefon numarası kayıtlı kimse yok!');
       return;
     }
-    if (!bodyTemplate.trim()) {
-      showToast('⚠️ Lütfen kampanya mesaj metnini yazınız!');
+    if (!bodyTemplate.trim() && !mediaPath) {
+      showToast('⚠️ Lütfen kampanya mesaj metnini yazın veya ürün görseli/videosu seçin!');
       return;
     }
 
@@ -638,6 +733,7 @@
       title: 'WhatsApp Toplu Kampanya',
       recipients,
       bodyTemplate,
+      mediaPath,
       autoClickSend: appSettings?.whatsappAutoClickSend !== false
     });
     if (res?.qrRequired) {
@@ -648,17 +744,18 @@
     showToast(res?.message || 'WhatsApp kampanyası tamamlandı.', 5000);
   });
 
-  // Launch Bulk Email
+  // Launch Bulk Email (Text + Optional Image/Video!)
   document.getElementById('btn-launch-email-bulk')?.addEventListener('click', async () => {
     const recipients = getSelectedCampaignCustomerObjects().filter((c) => Boolean(c.email));
     const subjectTemplate = document.getElementById('camp-subject')?.value || '';
     const bodyTemplate = document.getElementById('camp-body')?.value || '';
+    const mediaPath = campaignSelectedMedia?.filePath || '';
     if (recipients.length === 0) {
       showToast('⚠️ Seçili müşteriler arasında e-posta adresi kayıtlı kimse yok!');
       return;
     }
-    if (!subjectTemplate.trim() || !bodyTemplate.trim()) {
-      showToast('⚠️ E-posta gönderimi için hem konu başlığı hem mesaj metni gereklidir!');
+    if (!subjectTemplate.trim() || (!bodyTemplate.trim() && !mediaPath)) {
+      showToast('⚠️ E-posta gönderimi için konu başlığı ve mesaj/medya gereklidir!');
       return;
     }
 
@@ -667,7 +764,8 @@
       title: subjectTemplate,
       recipients,
       subjectTemplate,
-      bodyTemplate
+      bodyTemplate,
+      mediaPath
     });
     showToast(res?.message || 'E-posta kampanyası tamamlandı.', 5000);
   });
@@ -719,7 +817,6 @@
     document.getElementById('wa-auto-send').checked = appSettings.whatsappAutoClickSend !== false;
     document.getElementById('cred-path-display').textContent = appSettings.resolvedFirebaseCredPath || 'Bulunamadı — lütfen dosya seçin.';
 
-    // Populate templates dropdown
     const tplPicker = document.getElementById('camp-template-picker');
     if (tplPicker && Array.isArray(appSettings.templates)) {
       tplPicker.innerHTML = appSettings.templates.map((t, idx) => `<option value="${idx}">${esc(t.name)}</option>`).join('');
@@ -762,12 +859,15 @@
 
   document.getElementById('general-settings-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
+    const chosenStore = Number(document.getElementById('tenant-store-select')?.value || 0);
     appSettings = await api.updateSettings({
+      tenantUserId: chosenStore,
       whatsappDelayMinSec: Number(document.getElementById('wa-delay-min').value || 8),
       whatsappDelayMaxSec: Number(document.getElementById('wa-delay-max').value || 15),
       whatsappAutoClickSend: document.getElementById('wa-auto-send').checked
     });
-    showToast('✅ Gönderim ayarları kaydedildi.');
+    showToast('✅ Mağaza ve gönderim ayarları kaydedildi.');
+    await loadDashboardData(true);
   });
 
   document.getElementById('btn-pick-cred')?.addEventListener('click', async () => {
@@ -799,7 +899,6 @@
     renderCustomersTable();
   });
 
-  // Boot!
   (async function boot() {
     await loadSettingsIntoForms();
     await loadDashboardData(true);

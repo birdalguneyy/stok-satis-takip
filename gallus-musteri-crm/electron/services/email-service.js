@@ -1,7 +1,11 @@
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
 const nodemailer = require('nodemailer');
 const { renderPersonalizedTemplate } = require('./firebase-crm-service');
+
+const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
 
 function escapeHtml(str) {
   return String(str || '')
@@ -11,12 +15,18 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
-function buildBrandedHtmlEmail(subject, plainBody, senderName = 'Gallus Mama') {
+function buildBrandedHtmlEmail(subject, plainBody, senderName = 'Gallus Mama', inlineImageCid = '') {
   const paragraphs = String(plainBody || '')
     .split(/\r?\n/)
     .map((line) => line.trim())
     .map((line) => (line ? `<p style="margin:0 0 12px; line-height:1.6; color:#1e293b; font-size:15px;">${escapeHtml(line)}</p>` : '<div style="height:8px;"></div>'))
     .join('');
+
+  const mediaBlock = inlineImageCid
+    ? `<div style="margin:16px 0 8px; text-align:center;">
+         <img src="cid:${escapeHtml(inlineImageCid)}" alt="Ürün Görseli" style="max-width:100%; border-radius:12px; border:1px solid #e2e8f0;">
+       </div>`
+    : '';
 
   return `<!DOCTYPE html>
 <html lang="tr">
@@ -29,6 +39,7 @@ function buildBrandedHtmlEmail(subject, plainBody, senderName = 'Gallus Mama') {
     </div>
     <div style="padding:24px;">
       ${paragraphs}
+      ${mediaBlock}
     </div>
     <div style="padding:14px 24px; background:#f8fafc; border-top:1px solid #e2e8f0; font-size:12px; color:#64748b;">
       Bu e-posta ${escapeHtml(senderName)} müşteri bilgilendirme sistemi üzerinden gönderilmiştir.
@@ -88,7 +99,7 @@ class EmailCampaignService {
     return { ok: true };
   }
 
-  async sendBulkCampaign({ recipients = [], subjectTemplate = '', bodyTemplate = '', delayMs = 1200 }) {
+  async sendBulkCampaign({ recipients = [], subjectTemplate = '', bodyTemplate = '', mediaPath = '', delayMs = 1200 }) {
     if (this.running) {
       return { ok: false, message: 'Şu an devam eden bir e-posta gönderimi var.' };
     }
@@ -96,8 +107,22 @@ class EmailCampaignService {
     if (validTargets.length === 0) {
       return { ok: false, message: 'Seçili müşteriler arasında geçerli e-posta adresi olan kimse bulunamadı!' };
     }
-    if (!String(subjectTemplate || '').trim() || !String(bodyTemplate || '').trim()) {
-      return { ok: false, message: 'E-posta konusu ve mesaj metni boş olamaz!' };
+    if (!String(subjectTemplate || '').trim() || (!String(bodyTemplate || '').trim() && !mediaPath)) {
+      return { ok: false, message: 'E-posta konusu ve mesaj metni (veya medya dosyası) boş olamaz!' };
+    }
+
+    const cleanMediaPath = String(mediaPath || '').trim();
+    let attachments = [];
+    let inlineCid = '';
+    if (cleanMediaPath && fs.existsSync(cleanMediaPath)) {
+      const ext = path.extname(cleanMediaPath).toLowerCase();
+      const filename = path.basename(cleanMediaPath);
+      if (IMAGE_EXTS.has(ext)) {
+        inlineCid = 'gallus_product_media';
+        attachments = [{ filename, path: cleanMediaPath, cid: inlineCid }];
+      } else {
+        attachments = [{ filename, path: cleanMediaPath }];
+      }
     }
 
     let transporter;
@@ -140,7 +165,8 @@ class EmailCampaignService {
             replyTo: smtp.replyTo || smtp.user,
             subject: personalizedSubject,
             text: personalizedBody,
-            html: buildBrandedHtmlEmail(personalizedSubject, personalizedBody, smtp.senderName)
+            html: buildBrandedHtmlEmail(personalizedSubject, personalizedBody, smtp.senderName, inlineCid),
+            attachments
           });
           sentCount += 1;
           results.push({ customer: cust.full_name, email: cust.email, ok: true });

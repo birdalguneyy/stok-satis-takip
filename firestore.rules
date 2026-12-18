@@ -1,16 +1,17 @@
 rules_version = '2';
 
 // ===============================================================
-// Gallus Mama POS — Cloud Firestore Security Rules (Defense-in-Depth)
+// Gallus Mama POS & CRM — Cloud Firestore Security Rules (Defense-in-Depth)
 // ===============================================================
 //
 // Architecture Overview:
-//   The Python/Flask backend (Render + local SQLite) connects via the
+//   The Python/Flask POS backend (Render + local SQLite) and the Gallus
+//   Müşteri & Kampanya CRM Windows desktop app connect primarily via the
 //   Firebase Admin SDK (Service Account), which bypasses client-side
 //   Security Rules. These rules enforce defense-in-depth so that NO
 //   unauthenticated client and NO low-privilege/compromised Firebase
 //   Client SDK can read server secrets, enumerate PII, escalate
-//   privileges, or tamper with immutable financial/audit records.
+//   privileges, or tamper with immutable financial/audit/campaign records.
 //
 // Trusted Authority Source (RBAC):
 //   Role authorization derives EXCLUSIVELY from server-minted Firebase
@@ -147,7 +148,8 @@ rules_version = '2';
 // Document ID: 'u{userId}_s{id}'
 // Fields:
 //   - id, user_id, total_amount, item_count, sold_at, note, channel,
-//     payment_method, customer_id, customer_name, paid_cash_amount,
+//     payment_method, customer_id, customer_name, crm_customer_id (optional),
+//     customer_phone (optional), paid_cash_amount,
 //     paid_pos_amount, credit_amount, overpayment_mode, status,
 //     cancel fields, created_by, created_by_role, idempotency_key, items, created_at
 //   - Patron reads all; staff reads ONLY today's active records.
@@ -189,6 +191,36 @@ rules_version = '2';
 //   - created_at: timestamp|string (required & recent timestamp on create; immutable on update)
 //   - updated_at: timestamp|string (optional; recent timestamp on write)
 //   - NOTE: No balance field permitted; balances are derived from credit_transactions.
+//
+// Collection: crm_customers
+// Document ID: 'u{userId}_cust{id}' or auto ID
+// Fields:
+//   - id: int (optional, > 0, immutable)
+//   - user_id: int (required, > 0, immutable)
+//   - first_name: string (optional, <= 80 chars)
+//   - last_name: string (optional, <= 80 chars)
+//   - full_name: string (required, 1..140 chars)
+//   - phone: string (required, 7..30 chars)
+//   - email: string (optional, '' or valid email <= 160 chars)
+//   - custom_title: string (optional, <= 120 chars)
+//   - tags: list<string> (optional, max 20 items, each 1..80 chars)
+//   - note: string (optional, <= 1000 chars)
+//   - source: string (optional, <= 40 chars)
+//   - whatsapp_opt_in: bool or int (0|1) (optional)
+//   - email_opt_in: bool or int (0|1) (optional)
+//   - linked_credit_customer_id: int (> 0) or null (optional)
+//   - is_active: bool or int (0|1) (optional; soft-delete only)
+//   - synced_to_cloud: int (optional, 0|1)
+//   - created_at: timestamp|string (required & recent timestamp on client create; immutable on update)
+//   - updated_at: timestamp|string (optional; recent timestamp on client write)
+//   - Patron & staff read/create; Patron-only update; delete denied.
+//
+// Collection: campaign_logs
+// Document ID: 'u{userId}_camp{id}' or campaign ID
+// Fields:
+//   - id, user_id, campaign_name/title, channel, message_template, filter_tags,
+//     recipient_count, sent_count, failed_count, status, created_by, created_at
+//   - Patron read-only; backend/CRM Admin SDK writes exclusively (immutable).
 //
 // Collection: approval_requests
 // Document ID: request ID
@@ -377,6 +409,43 @@ service cloud.firestore {
              email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
     }
 
+    function isValidOptionalEmail(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is string &&
+              (data[field] == '' || isValidEmail(data[field])));
+    }
+
+    function isValidCrmTagAt(tags, idx) {
+      return tags.size() <= idx || isNonEmptyString(tags[idx], 1, 80);
+    }
+
+    // Bounded deep list validation for CRM customer tags (max 20 non-empty strings <= 80 chars)
+    function isValidCrmTags(tags) {
+      return tags is list &&
+             tags.size() <= 20 &&
+             isValidCrmTagAt(tags, 0) &&
+             isValidCrmTagAt(tags, 1) &&
+             isValidCrmTagAt(tags, 2) &&
+             isValidCrmTagAt(tags, 3) &&
+             isValidCrmTagAt(tags, 4) &&
+             isValidCrmTagAt(tags, 5) &&
+             isValidCrmTagAt(tags, 6) &&
+             isValidCrmTagAt(tags, 7) &&
+             isValidCrmTagAt(tags, 8) &&
+             isValidCrmTagAt(tags, 9) &&
+             isValidCrmTagAt(tags, 10) &&
+             isValidCrmTagAt(tags, 11) &&
+             isValidCrmTagAt(tags, 12) &&
+             isValidCrmTagAt(tags, 13) &&
+             isValidCrmTagAt(tags, 14) &&
+             isValidCrmTagAt(tags, 15) &&
+             isValidCrmTagAt(tags, 16) &&
+             isValidCrmTagAt(tags, 17) &&
+             isValidCrmTagAt(tags, 18) &&
+             isValidCrmTagAt(tags, 19);
+    }
+
     function isValidUrl(url) {
       return url is string &&
              url.size() >= 10 &&
@@ -525,6 +594,35 @@ service cloud.firestore {
              isValidOptionalString(data, 'phone', 0, 25) &&
              isValidOptionalString(data, 'note', 0, 500) &&
              (!('is_active' in data) || isValidFlag(data.is_active)) &&
+             isValidDateTime(data.created_at) &&
+             (!('updated_at' in data) || data.updated_at == null || isValidDateTime(data.updated_at));
+    }
+
+    // Shared validator for crm_customers (Gallus POS + Müşteri & Kampanya CRM)
+    function isValidCrmCustomer(data) {
+      return hasOnlyAllowedFields([
+               'id', 'user_id', 'first_name', 'last_name', 'full_name', 'phone',
+               'email', 'custom_title', 'tags', 'note', 'source',
+               'whatsapp_opt_in', 'email_opt_in', 'linked_credit_customer_id',
+               'is_active', 'synced_to_cloud', 'created_at', 'updated_at'
+             ]) &&
+             hasRequiredFields(['user_id', 'full_name', 'phone', 'created_at']) &&
+             isValidOptionalPositiveInt(data, 'id') &&
+             data.user_id is int && data.user_id > 0 &&
+             isValidOptionalString(data, 'first_name', 0, 80) &&
+             isValidOptionalString(data, 'last_name', 0, 80) &&
+             isNonEmptyString(data.full_name, 1, 140) &&
+             isNonEmptyString(data.phone, 7, 30) &&
+             isValidOptionalEmail(data, 'email') &&
+             isValidOptionalString(data, 'custom_title', 0, 120) &&
+             (!('tags' in data) || data.tags == null || isValidCrmTags(data.tags)) &&
+             isValidOptionalString(data, 'note', 0, 1000) &&
+             isValidOptionalString(data, 'source', 0, 40) &&
+             (!('whatsapp_opt_in' in data) || isValidFlag(data.whatsapp_opt_in)) &&
+             (!('email_opt_in' in data) || isValidFlag(data.email_opt_in)) &&
+             isValidOptionalPositiveInt(data, 'linked_credit_customer_id') &&
+             (!('is_active' in data) || isValidFlag(data.is_active)) &&
+             isValidSyncFlag(data) &&
              isValidDateTime(data.created_at) &&
              (!('updated_at' in data) || data.updated_at == null || isValidDateTime(data.updated_at));
     }
@@ -884,6 +982,35 @@ service cloud.firestore {
                        isValidUpdatedTimestamp('updated_at');
 
       allow delete: if false;
+    }
+
+    // CRM Customers: Patron & staff read/create; Patron-only update; soft-delete via is_active only.
+    match /crm_customers/{customerId} {
+      allow read: if isPatronOrStaff() && matchesTenant(resource.data);
+
+      allow create: if isPatronOrStaff() &&
+                       matchesTenant(request.resource.data) &&
+                       isValidCrmCustomer(request.resource.data) &&
+                       request.resource.data.created_at is timestamp &&
+                       isRecent(request.resource.data.created_at) &&
+                       (!('updated_at' in request.resource.data) ||
+                        (request.resource.data.updated_at is timestamp &&
+                         isRecent(request.resource.data.updated_at)));
+
+      allow update: if isPatron() &&
+                       matchesTenant(resource.data) &&
+                       matchesTenant(request.resource.data) &&
+                       isValidCrmCustomer(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['id', 'user_id', 'created_at']) &&
+                       isValidUpdatedTimestamp('updated_at');
+
+      allow delete: if false;
+    }
+
+    // Campaign Logs: Patron-only read; backend/CRM Admin SDK writes exclusively.
+    match /campaign_logs/{campaignId} {
+      allow read: if isPatron() && matchesTenant(resource.data);
+      allow create, update, delete: if false;
     }
 
     // Operational / Workflow Collections (backend Admin SDK writes exclusively)

@@ -703,10 +703,10 @@ class CloudDatabase:
                         """
                         INSERT OR REPLACE INTO sales (
                             id, user_id, total_amount, item_count, sold_at, note, channel,
-                            payment_method, customer_id, customer_name,
+                            payment_method, customer_id, crm_customer_id, customer_name, customer_phone,
                             paid_cash_amount, paid_pos_amount, credit_amount, overpayment_mode,
                             status, created_by, created_by_role, idempotency_key, receipt_no, synced_to_cloud
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                         """,
                         (
                             sid,
@@ -718,7 +718,9 @@ class CloudDatabase:
                             d.get("channel", "magaza"),
                             d.get("payment_method") or ("kart" if d.get("channel") == "internet" else "nakit"),
                             d.get("customer_id"),
+                            d.get("crm_customer_id"),
                             d.get("customer_name"),
+                            d.get("customer_phone"),
                             float(d.get("paid_cash_amount") or 0.0),
                             float(d.get("paid_pos_amount") or 0.0),
                             float(d.get("credit_amount") or 0.0),
@@ -1527,6 +1529,60 @@ class CloudDatabase:
                         quota_hit = self._record_quota_if_needed(e)
                         logger.warning(f"Cari hesapları buluttan çekme hatası: {e}")
 
+                # 3b-crm. PULL CRM CUSTOMERS (POS ve CRM masaüstü uygulaması ortak müşteri rehberi)
+                if not quota_hit:
+                    try:
+                        crm_docs = list(self.firestore_db.collection("crm_customers").stream())
+                        for doc in crm_docs:
+                            d = doc.to_dict() or {}
+                            crm_id = d.get("id")
+                            if crm_id is None and "_cust" in doc.id:
+                                try:
+                                    crm_id = int(doc.id.split("_cust")[-1])
+                                except Exception:
+                                    crm_id = None
+                            if not crm_id:
+                                continue
+                            crm_uid = self._resolve_user_id(d.get("user_id"))
+                            tags_raw = d.get("tags") if isinstance(d.get("tags"), list) else []
+                            if not tags_raw and isinstance(d.get("tags_json"), str):
+                                try:
+                                    tags_raw = json.loads(d.get("tags_json") or "[]")
+                                except Exception:
+                                    tags_raw = []
+                            conn.execute(
+                                """
+                                INSERT OR REPLACE INTO crm_customers (
+                                    id, user_id, first_name, last_name, full_name, phone, email,
+                                    custom_title, tags_json, note, source, whatsapp_opt_in, email_opt_in,
+                                    linked_credit_customer_id, is_active, synced_to_cloud, created_at, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                                """,
+                                (
+                                    int(crm_id),
+                                    crm_uid,
+                                    str(d.get("first_name") or ""),
+                                    str(d.get("last_name") or ""),
+                                    str(d.get("full_name") or "Müşteri"),
+                                    str(d.get("phone") or ""),
+                                    str(d.get("email") or ""),
+                                    str(d.get("custom_title") or ""),
+                                    json.dumps(tags_raw, ensure_ascii=False),
+                                    str(d.get("note") or ""),
+                                    str(d.get("source") or "pos"),
+                                    1 if d.get("whatsapp_opt_in", 1) else 0,
+                                    1 if d.get("email_opt_in", 1) else 0,
+                                    d.get("linked_credit_customer_id"),
+                                    1 if d.get("is_active", 1) else 0,
+                                    normalize_datetime_str(d.get("created_at")),
+                                    normalize_datetime_str(d.get("updated_at") or d.get("created_at")),
+                                ),
+                            )
+                            pulled_count += 1
+                    except Exception as e:
+                        quota_hit = self._record_quota_if_needed(e)
+                        logger.warning(f"CRM müşterilerini buluttan çekme hatası: {e}")
+
                 # 3c. PULL RECENT CASH DAYS (Son 30 gün — gün açılışı, devir ve seri takibi için yeterli)
                 if not quota_hit:
                     try:
@@ -2280,6 +2336,44 @@ class CloudDatabase:
                     except Exception as ex:
                         logger.warning(f"Yem alım {fp_id} tam senkronizasyon hatası: {ex}")
 
+                # 8b. Tüm CRM müşterilerini eşitle
+                crm_rows = conn.execute("SELECT * FROM crm_customers WHERE user_id = ? OR user_id IS NULL", (uid,)).fetchall()
+                for cr in crm_rows:
+                    cr_dict = dict(cr)
+                    cr_id = cr_dict["id"]
+                    cr_uid = cr_dict.get("user_id") or uid
+                    try:
+                        tags_list = json.loads(cr_dict.get("tags_json") or "[]")
+                    except Exception:
+                        tags_list = []
+                    doc_id = f"u{cr_uid}_cust{cr_id}"
+                    cloud_payload = {
+                        "id": int(cr_id),
+                        "user_id": int(cr_uid),
+                        "first_name": cr_dict.get("first_name") or "",
+                        "last_name": cr_dict.get("last_name") or "",
+                        "full_name": cr_dict.get("full_name") or "",
+                        "phone": cr_dict.get("phone") or "",
+                        "email": cr_dict.get("email") or "",
+                        "custom_title": cr_dict.get("custom_title") or "",
+                        "tags": tags_list if isinstance(tags_list, list) else [],
+                        "note": cr_dict.get("note") or "",
+                        "source": cr_dict.get("source") or "pos",
+                        "whatsapp_opt_in": int(cr_dict.get("whatsapp_opt_in", 1)),
+                        "email_opt_in": int(cr_dict.get("email_opt_in", 1)),
+                        "linked_credit_customer_id": cr_dict.get("linked_credit_customer_id"),
+                        "is_active": int(cr_dict.get("is_active", 1)),
+                        "synced_to_cloud": 1,
+                        "created_at": cr_dict.get("created_at") or now,
+                        "updated_at": cr_dict.get("updated_at") or now,
+                    }
+                    try:
+                        self.firestore_db.collection("crm_customers").document(doc_id).set(cloud_payload)
+                        conn.execute("UPDATE crm_customers SET synced_to_cloud = 1 WHERE id = ?", (cr_id,))
+                        pushed_count += 1
+                    except Exception as ex:
+                        logger.warning(f"CRM müşteri {cr_id} tam senkronizasyon hatası: {ex}")
+
             # 9. Çift yönlü çekme (Spark kota dostu — yalnızca güncel dönem)
             pulled_count = self.pull_all_from_firebase(user_id=uid, recent_only=True)
 
@@ -2792,6 +2886,8 @@ class CloudDatabase:
         actor: Optional[Dict[str, Any]] = None,
         payment_method: Optional[str] = None,
         customer_id: Optional[int] = None,
+        crm_customer_id: Optional[int] = None,
+        customer_phone: Optional[str] = None,
         paid_cash_amount: Optional[float] = None,
         paid_pos_amount: Optional[float] = None,
         overpayment_mode: Optional[str] = None,
@@ -2818,6 +2914,13 @@ class CloudDatabase:
         pm = pm_raw if pm_raw in ("nakit", "kart", "veresiye", "karma", "havale") else "nakit"
 
         cust_name = customer_name.strip() if customer_name and str(customer_name).strip() else None
+        cust_phone = self.normalize_crm_phone(customer_phone) if (customer_phone and str(customer_phone).strip()) else None
+        resolved_crm_id: Optional[int] = None
+        if crm_customer_id is not None:
+            try:
+                resolved_crm_id = int(crm_customer_id)
+            except (ValueError, TypeError):
+                resolved_crm_id = None
 
         for item in cart_items:
             u_price = float(item.get("unit_price", 0))
@@ -2900,6 +3003,36 @@ class CloudDatabase:
                 resolved_cust_id = int(cust_rec["id"])
                 cust_name = cust_rec["name"]
 
+        # CRM müşterisi çözümle (peşin/POS satışlarda da müşteriyi satışa bağla; cari borç yazmadan!)
+        with self.db.get_connection() as conn:
+            crm_row = None
+            if resolved_crm_id:
+                crm_row = conn.execute(
+                    "SELECT id, full_name, phone, linked_credit_customer_id FROM crm_customers WHERE id = ? AND (user_id = ? OR user_id IS NULL)",
+                    (resolved_crm_id, uid),
+                ).fetchone()
+            if not crm_row and cust_phone:
+                crm_row = conn.execute(
+                    "SELECT id, full_name, phone, linked_credit_customer_id FROM crm_customers WHERE phone = ? AND (user_id = ? OR user_id IS NULL) AND is_active = 1 LIMIT 1",
+                    (cust_phone, uid),
+                ).fetchone()
+            if not crm_row and resolved_cust_id:
+                crm_row = conn.execute(
+                    "SELECT id, full_name, phone, linked_credit_customer_id FROM crm_customers WHERE linked_credit_customer_id = ? AND (user_id = ? OR user_id IS NULL) AND is_active = 1 LIMIT 1",
+                    (resolved_cust_id, uid),
+                ).fetchone()
+            if not crm_row and cust_name:
+                crm_row = conn.execute(
+                    "SELECT id, full_name, phone, linked_credit_customer_id FROM crm_customers WHERE LOWER(full_name) = LOWER(?) AND (user_id = ? OR user_id IS NULL) AND is_active = 1 LIMIT 1",
+                    (cust_name, uid),
+                ).fetchone()
+            if crm_row:
+                resolved_crm_id = int(crm_row["id"])
+                if not cust_name:
+                    cust_name = crm_row["full_name"]
+                if not cust_phone and crm_row["phone"]:
+                    cust_phone = crm_row["phone"]
+
         credit_net_k = diff_k if (overpay_k == 0 or ov_mode == "credit") else 0
 
         clean_idem = str(idempotency_key).strip()[:120] if (idempotency_key and str(idempotency_key).strip()) else None
@@ -2934,13 +3067,14 @@ class CloudDatabase:
                 """
                 INSERT INTO sales (
                     user_id, total_amount, item_count, sold_at, note, channel, payment_method,
-                    customer_id, customer_name, paid_cash_amount, paid_pos_amount, credit_amount, overpayment_mode,
+                    customer_id, crm_customer_id, customer_name, customer_phone,
+                    paid_cash_amount, paid_pos_amount, credit_amount, overpayment_mode,
                     status, created_by, created_by_role, idempotency_key, receipt_no, synced_to_cloud
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 0)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 0)
                 """,
                 (
                     uid, total_amount, item_count, now, note, ch, pm,
-                    resolved_cust_id, cust_name,
+                    resolved_cust_id, resolved_crm_id, cust_name, cust_phone,
                     from_kurus(paid_cash_k), from_kurus(paid_pos_k), from_kurus(credit_net_k), ov_mode,
                     created_by, created_by_role, clean_idem, receipt_no,
                 ),
@@ -3109,7 +3243,9 @@ class CloudDatabase:
                     "channel": ch,
                     "payment_method": pm,
                     "customer_id": resolved_cust_id,
+                    "crm_customer_id": resolved_crm_id,
                     "customer_name": cust_name,
+                    "customer_phone": cust_phone,
                     "paid_cash_amount": from_kurus(paid_cash_k),
                     "paid_pos_amount": from_kurus(paid_pos_k),
                     "credit_amount": from_kurus(credit_net_k),
@@ -3177,7 +3313,9 @@ class CloudDatabase:
                     "channel": ch,
                     "payment_method": pm,
                     "customer_id": resolved_cust_id,
+                    "crm_customer_id": resolved_crm_id,
                     "customer_name": cust_name,
+                    "customer_phone": cust_phone,
                     "paid_cash_amount": from_kurus(paid_cash_k),
                     "paid_pos_amount": from_kurus(paid_pos_k),
                     "credit_amount": from_kurus(credit_net_k),
@@ -9073,5 +9211,309 @@ class CloudDatabase:
             "total_events": len(events),
             "hours": ordered_hours,
         }
+
+    # ════════════════════════════════════════════════════════════════════
+    # MÜŞTERİ KAYIT & KAMPANYA CRM REHBERİ (POS + MASAÜSTÜ CRM ORTAK)
+    # ════════════════════════════════════════════════════════════════════
+    @staticmethod
+    def normalize_crm_phone(raw_phone: Optional[str]) -> str:
+        s = re.sub(r"[^\d+]", "", str(raw_phone or "").strip())
+        if not s:
+            return ""
+        digits = re.sub(r"\D", "", s)
+        if len(digits) == 10 and digits.startswith("5"):
+            return f"+90{digits}"
+        if len(digits) == 11 and digits.startswith("05"):
+            return f"+90{digits[1:]}"
+        if len(digits) == 12 and digits.startswith("905"):
+            return f"+{digits}"
+        if s.startswith("+") and len(digits) >= 7:
+            return f"+{digits}"
+        return digits if len(digits) >= 7 else ""
+
+    def _serialize_crm_customer_row(self, row: Any) -> Dict[str, Any]:
+        d = dict(row)
+        try:
+            tags = json.loads(d.get("tags_json") or "[]")
+            if not isinstance(tags, list):
+                tags = []
+        except Exception:
+            tags = []
+        d["tags"] = tags
+        return d
+
+    def create_or_update_crm_customer(
+        self,
+        *,
+        first_name: str = "",
+        last_name: str = "",
+        full_name: str = "",
+        phone: str = "",
+        email: str = "",
+        custom_title: str = "",
+        tags: Optional[List[str]] = None,
+        note: str = "",
+        source: str = "pos",
+        whatsapp_opt_in: bool = True,
+        email_opt_in: bool = True,
+        customer_id: Optional[int] = None,
+        linked_credit_customer_id: Optional[int] = None,
+        user_id: Optional[int] = None,
+        actor: Optional[Dict[str, Any]] = None,
+    ) -> tuple[bool, str, Optional[Dict[str, Any]]]:
+        uid = self._resolve_user_id(user_id)
+        f_name = str(first_name or "").strip()
+        l_name = str(last_name or "").strip()
+        combined = str(full_name or "").strip() or f"{f_name} {l_name}".strip()
+        if not combined:
+            return False, "Müşteri adı ve soyadı boş olamaz!", None
+        if not f_name:
+            parts = combined.split()
+            f_name = parts[0]
+            if not l_name and len(parts) > 1:
+                l_name = " ".join(parts[1:])
+
+        clean_phone = self.normalize_crm_phone(phone)
+        if not clean_phone:
+            return False, "Lütfen geçerli bir telefon numarası giriniz (Örn: 05XX XXX XX XX)!", None
+
+        clean_email = str(email or "").strip().lower()
+        if clean_email and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", clean_email):
+            return False, "E-posta adresi formatı geçersiz!", None
+
+        clean_title = str(custom_title or "").strip()[:120]
+        clean_note = str(note or "").strip()[:1000]
+        clean_tags = [str(t).strip()[:40] for t in (tags or []) if str(t).strip()][:20]
+        tags_json = json.dumps(clean_tags, ensure_ascii=False)
+        now = get_turkey_now_str()
+
+        with self.db.get_connection() as conn:
+            target_row = None
+            if customer_id:
+                target_row = conn.execute(
+                    "SELECT * FROM crm_customers WHERE id = ? AND (user_id = ? OR user_id IS NULL)",
+                    (int(customer_id), uid),
+                ).fetchone()
+            if not target_row:
+                target_row = conn.execute(
+                    "SELECT * FROM crm_customers WHERE phone = ? AND (user_id = ? OR user_id IS NULL) LIMIT 1",
+                    (clean_phone, uid),
+                ).fetchone()
+
+            if linked_credit_customer_id is None:
+                cc_match = conn.execute(
+                    """
+                    SELECT id FROM credit_customers
+                    WHERE (user_id = ? OR user_id IS NULL) AND is_active = 1
+                      AND (LOWER(name) = LOWER(?) OR (phone IS NOT NULL AND phone != '' AND REPLACE(phone, ' ', '') LIKE ?))
+                    LIMIT 1
+                    """,
+                    (uid, combined, f"%{clean_phone[-10:]}%"),
+                ).fetchone()
+                if cc_match:
+                    linked_credit_customer_id = int(cc_match["id"])
+
+            if target_row:
+                cid = int(target_row["id"])
+                conn.execute(
+                    """
+                    UPDATE crm_customers
+                    SET first_name = ?, last_name = ?, full_name = ?, phone = ?,
+                        email = ?, custom_title = ?, tags_json = ?, note = ?,
+                        whatsapp_opt_in = ?, email_opt_in = ?,
+                        linked_credit_customer_id = COALESCE(?, linked_credit_customer_id),
+                        is_active = 1, synced_to_cloud = 0, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        f_name, l_name, combined, clean_phone,
+                        clean_email, clean_title, tags_json, clean_note,
+                        1 if whatsapp_opt_in else 0, 1 if email_opt_in else 0,
+                        linked_credit_customer_id, now, cid,
+                    ),
+                )
+                action_msg = f"'{combined}' müşteri bilgileri güncellendi."
+                audit_action = "CRM_CUSTOMER_UPDATE"
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO crm_customers (
+                        user_id, first_name, last_name, full_name, phone, email,
+                        custom_title, tags_json, note, source, whatsapp_opt_in, email_opt_in,
+                        linked_credit_customer_id, is_active, synced_to_cloud, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?)
+                    """,
+                    (
+                        uid, f_name, l_name, combined, clean_phone, clean_email,
+                        clean_title, tags_json, clean_note, str(source or "pos")[:40],
+                        1 if whatsapp_opt_in else 0, 1 if email_opt_in else 0,
+                        linked_credit_customer_id, now, now,
+                    ),
+                )
+                cid = int(cur.lastrowid)
+                action_msg = f"'{combined}' müşteri olarak kaydedildi."
+                audit_action = "CRM_CUSTOMER_CREATE"
+
+            saved_row = conn.execute("SELECT * FROM crm_customers WHERE id = ?", (cid,)).fetchone()
+            log_audit(
+                action=audit_action,
+                entity_type="crm_customer",
+                entity_id=cid,
+                new_value={"id": cid, "full_name": combined, "phone": clean_phone, "email": clean_email},
+                actor=actor,
+                user_id=uid,
+                conn=conn,
+            )
+            serialized = self._serialize_crm_customer_row(saved_row)
+
+        cloud_doc = {
+            "id": cid,
+            "user_id": uid,
+            "first_name": serialized["first_name"],
+            "last_name": serialized["last_name"],
+            "full_name": serialized["full_name"],
+            "phone": serialized["phone"],
+            "email": serialized["email"],
+            "custom_title": serialized["custom_title"],
+            "tags": serialized["tags"],
+            "note": serialized["note"],
+            "source": serialized["source"],
+            "whatsapp_opt_in": int(serialized["whatsapp_opt_in"]),
+            "email_opt_in": int(serialized["email_opt_in"]),
+            "linked_credit_customer_id": serialized.get("linked_credit_customer_id"),
+            "is_active": 1,
+            "synced_to_cloud": 1,
+            "created_at": serialized["created_at"],
+            "updated_at": serialized["updated_at"],
+        }
+        if self._sync_doc_to_cloud("crm_customers", f"u{uid}_cust{cid}", cloud_doc):
+            try:
+                with self.db.get_connection() as c_up:
+                    c_up.execute("UPDATE crm_customers SET synced_to_cloud = 1 WHERE id = ?", (cid,))
+                    serialized["synced_to_cloud"] = 1
+            except Exception:
+                pass
+
+        return True, action_msg, serialized
+
+    def get_crm_customers(self, user_id: Optional[int] = None, search: str = "", include_legacy: bool = True) -> List[Dict[str, Any]]:
+        uid = self._resolve_user_id(user_id)
+        q = str(search or "").strip().lower()
+        q_digits = re.sub(r"\D", "", q)
+
+        results: List[Dict[str, Any]] = []
+        seen_names: set[str] = set()
+        seen_phones: set[str] = set()
+        seen_credit_ids: set[int] = set()
+
+        with self.db.get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM crm_customers
+                WHERE (user_id = ? OR user_id IS NULL) AND is_active = 1
+                ORDER BY full_name COLLATE NOCASE ASC
+                """,
+                (uid,),
+            ).fetchall()
+
+            for r in rows:
+                item = self._serialize_crm_customer_row(r)
+                seen_names.add(item["full_name"].strip().lower())
+                if item.get("phone"):
+                    seen_phones.add(re.sub(r"\D", "", item["phone"])[-10:])
+                if item.get("linked_credit_customer_id"):
+                    seen_credit_ids.add(int(item["linked_credit_customer_id"]))
+                results.append(item)
+
+            if include_legacy:
+                cc_rows = conn.execute(
+                    """
+                    SELECT id, name, phone, note, created_at
+                    FROM credit_customers
+                    WHERE (user_id = ? OR user_id IS NULL) AND is_active = 1
+                    ORDER BY name COLLATE NOCASE ASC
+                    """,
+                    (uid,),
+                ).fetchall()
+                for cc in cc_rows:
+                    cc_id = int(cc["id"])
+                    cc_name = str(cc["name"] or "").strip()
+                    if not cc_name:
+                        continue
+                    cc_phone = self.normalize_crm_phone(cc["phone"]) if cc["phone"] else ""
+                    p_key = re.sub(r"\D", "", cc_phone)[-10:] if cc_phone else ""
+                    if cc_id in seen_credit_ids or cc_name.lower() in seen_names or (p_key and p_key in seen_phones):
+                        continue
+                    seen_credit_ids.add(cc_id)
+                    seen_names.add(cc_name.lower())
+                    if p_key:
+                        seen_phones.add(p_key)
+                    parts = cc_name.split()
+                    results.append({
+                        "id": None,
+                        "legacy_key": f"cc_{cc_id}",
+                        "linked_credit_customer_id": cc_id,
+                        "first_name": parts[0] if parts else cc_name,
+                        "last_name": " ".join(parts[1:]) if len(parts) > 1 else "",
+                        "full_name": cc_name,
+                        "phone": cc_phone,
+                        "email": "",
+                        "custom_title": "",
+                        "tags": ["Veresiye / Cari"],
+                        "note": str(cc["note"] or ""),
+                        "source": "veresiye",
+                        "is_active": 1,
+                        "created_at": cc["created_at"],
+                    })
+
+                fc_rows = conn.execute(
+                    """
+                    SELECT id, name, phone, created_at
+                    FROM farm_customers
+                    WHERE (user_id = ? OR user_id IS NULL)
+                    ORDER BY name COLLATE NOCASE ASC
+                    """,
+                    (uid,),
+                ).fetchall()
+                for fc in fc_rows:
+                    fc_name = str(fc["name"] or "").strip()
+                    if not fc_name:
+                        continue
+                    fc_phone = self.normalize_crm_phone(fc["phone"]) if fc["phone"] else ""
+                    p_key = re.sub(r"\D", "", fc_phone)[-10:] if fc_phone else ""
+                    if fc_name.lower() in seen_names or (p_key and p_key in seen_phones):
+                        continue
+                    seen_names.add(fc_name.lower())
+                    if p_key:
+                        seen_phones.add(p_key)
+                    parts = fc_name.split()
+                    results.append({
+                        "id": None,
+                        "legacy_key": f"fc_{fc['id']}",
+                        "linked_credit_customer_id": None,
+                        "first_name": parts[0] if parts else fc_name,
+                        "last_name": " ".join(parts[1:]) if len(parts) > 1 else "",
+                        "full_name": fc_name,
+                        "phone": fc_phone,
+                        "email": "",
+                        "custom_title": "",
+                        "tags": ["Çiftlik / Yumurta"],
+                        "note": "",
+                        "source": "ciftlik",
+                        "is_active": 1,
+                        "created_at": fc["created_at"],
+                    })
+
+        if q:
+            filtered = []
+            for c in results:
+                haystack = f"{c.get('full_name', '')} {c.get('phone', '')} {c.get('email', '')} {' '.join(c.get('tags') or [])}".lower()
+                c_digits = re.sub(r"\D", "", str(c.get("phone") or ""))
+                if q in haystack or (q_digits and len(q_digits) >= 3 and q_digits in c_digits):
+                    filtered.append(c)
+            return filtered
+
+        return results
+
 
 

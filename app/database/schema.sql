@@ -65,7 +65,9 @@ CREATE TABLE IF NOT EXISTS sales (
     channel           TEXT NOT NULL DEFAULT 'magaza',
     payment_method    TEXT NOT NULL DEFAULT 'nakit',
     customer_id       INTEGER REFERENCES credit_customers(id),
+    crm_customer_id   INTEGER,
     customer_name     TEXT,
+    customer_phone    TEXT,
     paid_cash_amount  REAL NOT NULL DEFAULT 0,
     paid_pos_amount   REAL NOT NULL DEFAULT 0,
     credit_amount     REAL NOT NULL DEFAULT 0,
@@ -330,5 +332,30 @@ BEFORE DELETE ON audit_logs
 BEGIN
     SELECT RAISE(ABORT, 'Audit logs are immutable and cannot be deleted');
 END;
+
+CREATE TABLE IF NOT EXISTS crm_customers (
+    id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id                   INTEGER REFERENCES users(id),
+    first_name                TEXT NOT NULL DEFAULT '',
+    last_name                 TEXT NOT NULL DEFAULT '',
+    full_name                 TEXT NOT NULL,
+    phone                     TEXT NOT NULL,
+    email                     TEXT NOT NULL DEFAULT '',
+    custom_title              TEXT NOT NULL DEFAULT '',
+    tags_json                 TEXT NOT NULL DEFAULT '[]',
+    note                      TEXT NOT NULL DEFAULT '',
+    source                    TEXT NOT NULL DEFAULT 'pos',
+    whatsapp_opt_in           INTEGER NOT NULL DEFAULT 1,
+    email_opt_in              INTEGER NOT NULL DEFAULT 1,
+    linked_credit_customer_id INTEGER,
+    is_active                 INTEGER NOT NULL DEFAULT 1,
+    synced_to_cloud           INTEGER NOT NULL DEFAULT 0,
+    created_at                TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    updated_at                TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_crm_customers_user_name ON crm_customers(user_id, full_name);
+CREATE INDEX IF NOT EXISTS idx_crm_customers_user_phone ON crm_customers(user_id, phone);
+
 
 

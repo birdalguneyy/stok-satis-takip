@@ -1295,7 +1295,9 @@ def record_sale():
     payment_method = data.get("payment_method")
     total_amount = data.get("total_amount")
     customer_id = data.get("customer_id")
+    crm_customer_id = data.get("crm_customer_id")
     customer_name = data.get("customer_name")
+    customer_phone = data.get("customer_phone")
     paid_cash_amount = data.get("paid_cash_amount")
     paid_pos_amount = data.get("paid_pos_amount")
     overpayment_mode = data.get("overpayment_mode")
@@ -1416,6 +1418,8 @@ def record_sale():
             actor=actor,
             payment_method=payment_method,
             customer_id=customer_id,
+            crm_customer_id=crm_customer_id,
+            customer_phone=customer_phone,
             paid_cash_amount=paid_cash_amount,
             paid_pos_amount=paid_pos_amount,
             overpayment_mode=overpayment_mode,
@@ -3197,6 +3201,53 @@ def handle_credit_customers():
     search = request.args.get("search", "")
     res = cloud_db.get_credit_customers(user_id=user_id, search=search)
     return jsonify({"ok": True, **res})
+
+
+# ════════════════════════════════════════════════════════════════════
+# POS MÜŞTERİ KAYIT & ARAMA (CRM REHBERİ) UÇ NOKTALARI
+# ════════════════════════════════════════════════════════════════════
+@app.route("/api/crm/customers", methods=["GET", "POST"])
+def handle_crm_customers():
+    user_id = get_current_user_id()
+    if user_id is None:
+        return jsonify({"ok": False, "authenticated": False, "message": "Lütfen önce giriş yapınız!"}), 401
+
+    if request.method == "POST":
+        denied = enforce_permission("crm:customer_create", "CRM_CUSTOMER_CREATE")
+        if denied:
+            return denied
+        data = request.json or {}
+        actor = get_current_actor()
+        tags = data.get("tags")
+        if isinstance(tags, str):
+            tags = [t.strip() for t in tags.split(",") if t.strip()]
+        ok, msg, customer = cloud_db.create_or_update_crm_customer(
+            first_name=str(data.get("first_name") or "").strip(),
+            last_name=str(data.get("last_name") or "").strip(),
+            full_name=str(data.get("full_name") or "").strip(),
+            phone=str(data.get("phone") or "").strip(),
+            email=str(data.get("email") or "").strip(),
+            custom_title=str(data.get("custom_title") or "").strip(),
+            tags=tags if isinstance(tags, list) else [],
+            note=str(data.get("note") or "").strip(),
+            source=str(data.get("source") or "pos").strip(),
+            whatsapp_opt_in=bool(data.get("whatsapp_opt_in", True)),
+            email_opt_in=bool(data.get("email_opt_in", True)),
+            customer_id=data.get("id"),
+            linked_credit_customer_id=data.get("linked_credit_customer_id"),
+            user_id=user_id,
+            actor=actor,
+        )
+        if ok:
+            notify_data_change(user_id)
+        return jsonify({"ok": ok, "message": msg, "customer": customer}), (200 if ok else 400)
+
+    denied = enforce_permission("crm:customer_view", "CRM_CUSTOMERS_ACCESS")
+    if denied:
+        return denied
+    search = request.args.get("search", "")
+    customers = cloud_db.get_crm_customers(user_id=user_id, search=search, include_legacy=True)
+    return jsonify({"ok": True, "customers": customers, "count": len(customers)})
 
 
 @app.route("/api/credit/customers/<int:customer_id>", methods=["GET"])

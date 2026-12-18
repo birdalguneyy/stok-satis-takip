@@ -266,6 +266,12 @@ class LocalDesktopServer {
       return true;
     }
 
+    if (pathname === '/api/crm/customers') {
+      const search = searchParams.get('search') || '';
+      this._sendJson(res, 200, this.store.getLocalCrmCustomers(search), hdrs);
+      return true;
+    }
+
     if (pathname === '/api/gate/status') {
       const cached = this.store.getCachedResponse('GET:/api/gate/status');
       if (cached && cached.data) {
@@ -393,6 +399,45 @@ class LocalDesktopServer {
       return true;
     }
 
+    if (method === 'POST' && pathname === '/api/crm/customers') {
+      const fName = String(payload.first_name || '').trim();
+      const lName = String(payload.last_name || '').trim();
+      const fullName = String(payload.full_name || `${fName} ${lName}`).trim();
+      const phone = String(payload.phone || '').trim();
+      if (!fullName || !phone) {
+        this._sendJson(res, 400, { ok: false, message: 'Müşteri adı soyadı ve telefon numarası zorunludur!' });
+        return true;
+      }
+      const qRes = this.store.enqueueGenericOperation({
+        opType: 'crm_customer_create',
+        method: 'POST',
+        endpoint: '/api/crm/customers',
+        payload,
+        headers: req.headers,
+        actor
+      });
+      const localCust = this.store.upsertLocalCrmCustomer({
+        id: null,
+        first_name: fName,
+        last_name: lName,
+        full_name: fullName,
+        phone,
+        email: String(payload.email || '').trim(),
+        custom_title: String(payload.custom_title || '').trim(),
+        tags: Array.isArray(payload.tags) ? payload.tags : [],
+        note: String(payload.note || '').trim(),
+        source: 'pos_offline'
+      });
+      this._sendJson(res, 200, {
+        ok: true,
+        offline_queued: true,
+        queue_id: qRes.queueId,
+        customer: localCust,
+        message: `📦 İnternet yok — '${fullName}' yerel rehbere kaydedildi, bağlantı gelince Firebase'e senkronize edilecek.`
+      });
+      return true;
+    }
+
     if (method === 'POST' && pathname === '/api/cash-day/midday/check-blind') {
       this._sendJson(res, 200, {
         ok: true,
@@ -460,6 +505,8 @@ class LocalDesktopServer {
         this.store.syncProductsCache(jsonData.products);
       } else if (pathname === '/api/credit/customers' && !searchParams.get('search') && Array.isArray(jsonData.customers)) {
         this.store.syncCreditCustomersCache(jsonData.customers);
+      } else if (pathname === '/api/crm/customers' && !searchParams.get('search') && Array.isArray(jsonData.customers)) {
+        this.store.syncCrmCustomersCache(jsonData.customers);
       } else if (
         pathname === '/api/categories' ||
         pathname === '/api/cash-day/status' ||
@@ -584,6 +631,9 @@ class LocalDesktopServer {
                 respBuf = Buffer.from(JSON.stringify(parsed), 'utf8');
               }
             }
+          }
+          if (upstream.ok && method === 'POST' && pathname === '/api/crm/customers' && parsed.ok && parsed.customer) {
+            this.store.upsertLocalCrmCustomer(parsed.customer);
           }
           if (upstream.ok && method === 'POST' && pathname === '/api/sales' && parsed.ok && Array.isArray(parsed.recent_sales)) {
             this._updateLocalCacheFromResponse('/api/sales/recent', new URLSearchParams('limit=5'), {

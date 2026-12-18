@@ -97,6 +97,23 @@ class SqliteOfflineStore {
       );
       CREATE INDEX IF NOT EXISTS idx_lcc_name ON local_credit_customers(name);
 
+      CREATE TABLE IF NOT EXISTS local_crm_customers (
+        cache_key TEXT PRIMARY KEY,
+        id INTEGER,
+        first_name TEXT DEFAULT '',
+        last_name TEXT DEFAULT '',
+        full_name TEXT NOT NULL,
+        phone TEXT DEFAULT '',
+        email TEXT DEFAULT '',
+        custom_title TEXT DEFAULT '',
+        note TEXT DEFAULT '',
+        is_active INTEGER NOT NULL DEFAULT 1,
+        raw_json TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_lcrm_name ON local_crm_customers(full_name);
+      CREATE INDEX IF NOT EXISTS idx_lcrm_phone ON local_crm_customers(phone);
+
       CREATE TABLE IF NOT EXISTS offline_queue (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         op_uuid TEXT NOT NULL UNIQUE,
@@ -403,6 +420,106 @@ class SqliteOfflineStore {
         total_customer_credit: Number((totalCustomerCreditK / 100).toFixed(2)),
         net_receivable: Number(((totalReceivableK - totalCustomerCreditK) / 100).toFixed(2))
       }
+    };
+  }
+
+  syncCrmCustomersCache(customers) {
+    if (!Array.isArray(customers)) return;
+    const now = new Date().toISOString();
+    this.db.run('BEGIN TRANSACTION');
+    try {
+      this.db.run("DELETE FROM local_crm_customers WHERE cache_key NOT LIKE 'offline_%'");
+      const stmt = this.db.prepare(`
+        INSERT OR REPLACE INTO local_crm_customers
+        (cache_key, id, first_name, last_name, full_name, phone, email, custom_title, note, is_active, raw_json, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const c of customers) {
+        if (!c || !c.full_name) continue;
+        const key = c.id != null ? `crm_${c.id}` : String(c.legacy_key || `name_${c.full_name}`);
+        stmt.run([
+          key,
+          c.id != null ? Number(c.id) : null,
+          String(c.first_name || ''),
+          String(c.last_name || ''),
+          String(c.full_name || ''),
+          String(c.phone || ''),
+          String(c.email || ''),
+          String(c.custom_title || ''),
+          String(c.note || ''),
+          c.is_active === 0 ? 0 : 1,
+          JSON.stringify(c),
+          now
+        ]);
+      }
+      stmt.free();
+      this.db.run('INSERT OR REPLACE INTO meta_kv (key, value, updated_at) VALUES (?, ?, ?)', ['last_crm_sync_at', now, now]);
+      this.db.run('COMMIT');
+      this._persist();
+    } catch (err) {
+      try { this.db.run('ROLLBACK'); } catch (_) {}
+      throw err;
+    }
+  }
+
+  upsertLocalCrmCustomer(c) {
+    if (!c || !c.full_name) return null;
+    const now = new Date().toISOString();
+    const key = c.id != null ? `crm_${c.id}` : `offline_${String(c.phone || c.full_name).replace(/\W+/g, '_')}`;
+    this.db.run(
+      `INSERT OR REPLACE INTO local_crm_customers
+       (cache_key, id, first_name, last_name, full_name, phone, email, custom_title, note, is_active, raw_json, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      [
+        key,
+        c.id != null ? Number(c.id) : null,
+        String(c.first_name || ''),
+        String(c.last_name || ''),
+        String(c.full_name || ''),
+        String(c.phone || ''),
+        String(c.email || ''),
+        String(c.custom_title || ''),
+        String(c.note || ''),
+        JSON.stringify(c),
+        now
+      ]
+    );
+    this._persist();
+    return c;
+  }
+
+  getLocalCrmCustomers(search = '') {
+    const s = String(search || '').trim().toLowerCase();
+    const rows = s
+      ? this._queryAll(
+          'SELECT * FROM local_crm_customers WHERE is_active = 1 AND (LOWER(full_name) LIKE ? OR LOWER(phone) LIKE ? OR LOWER(email) LIKE ?) ORDER BY full_name ASC',
+          [`%${s}%`, `%${s}%`, `%${s}%`]
+        )
+      : this._queryAll('SELECT * FROM local_crm_customers WHERE is_active = 1 ORDER BY full_name ASC');
+
+    const customers = rows.map((r) => {
+      let base = {};
+      try { base = r.raw_json ? JSON.parse(r.raw_json) : {}; } catch (_) {}
+      return {
+        ...base,
+        id: r.id,
+        first_name: r.first_name || base.first_name || '',
+        last_name: r.last_name || base.last_name || '',
+        full_name: r.full_name,
+        phone: r.phone || '',
+        email: r.email || '',
+        custom_title: r.custom_title || '',
+        note: r.note || '',
+        _offline_cached: true
+      };
+    });
+
+    return {
+      ok: true,
+      offline_cache: true,
+      last_sync_at: this.getMeta('last_crm_sync_at') || this.getMeta('last_sync_at'),
+      customers,
+      count: customers.length
     };
   }
 

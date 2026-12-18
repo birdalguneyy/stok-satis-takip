@@ -1,0 +1,51 @@
+{
+  "name": "gallus-musteri-crm",
+  "version": "1.0.0",
+  "description": "Gallus Mama Müşteri Kayıt, Satış Geçmişi Analizi ve WhatsApp / E-posta Kampanya Masaüstü Uygulaması",
+  "author": "Gallus Mama",
+  "license": "UNLICENSED",
+  "private": true,
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test tests/*.test.js",
+    "pack": "electron-builder --win --dir --x64 --publish never",
+    "dist": "electron-builder --win portable --x64 --publish never"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.2",
+    "nodemailer": "^6.10.0"
+  },
+  "devDependencies": {
+    "electron": "^35.2.0",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.gallusmama.crm",
+    "productName": "Gallus Musteri ve Kampanya",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "package.json",
+      "electron/**/*",
+      "ui/**/*",
+      "assets/**/*",
+      "!firebase_credentials.json",
+      "!.env*"
+    ],
+    "win": {
+      "icon": "assets/gallus_mama.ico",
+      "requestedExecutionLevel": "asInvoker",
+      "target": [
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "Gallus-Musteri-Kampanya-${version}.exe"
+    }
+  }
+}

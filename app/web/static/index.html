@@ -2511,12 +2511,21 @@
 
         <!-- MÜŞTERİ ADI & KATEGORİ SEÇİCİ -->
         <div class="gm-pos-meta-grid">
-          <div class="form-group" style="margin-bottom:0;">
-            <label style="font-size:0.72rem;">👤 Müşteri</label>
-            <input type="text" id="pos-customer-name" placeholder="Müşteri (Opsiyonel)..." style="width:100%; padding:8px 10px; font-size:0.82rem;">
+          <div class="form-group" style="margin-bottom:0; position:relative;">
+            <label for="pos-customer-name" style="font-size:0.72rem; display:flex; justify-content:space-between; align-items:center;">
+              <span>👤 Müşteri Ara / Seç</span>
+              <span id="pos-crm-count-hint" style="font-size:0.66rem; color:var(--text-muted); font-weight:600;"></span>
+            </label>
+            <div style="position:relative; display:flex; align-items:center;">
+              <input type="text" id="pos-customer-name" name="pos_customer_name" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="İsim veya telefon ile müşteri ara..." style="width:100%; padding:8px 30px 8px 10px; font-size:0.82rem;">
+              <button type="button" id="pos-clear-customer-btn" title="Seçili müşteriyi kaldır" aria-label="Seçili müşteriyi kaldır" style="display:none; position:absolute; right:5px; width:22px; height:22px; padding:0; border:none; border-radius:50%; background:rgba(239,68,68,0.16); color:var(--danger); font-size:0.78rem; font-weight:800; cursor:pointer; line-height:1;">&times;</button>
+            </div>
+            <input type="hidden" id="pos-crm-customer-id" value="">
+            <input type="hidden" id="pos-crm-customer-phone" value="">
+            <div id="pos-crm-search-dropdown" role="listbox" aria-label="Kayıtlı müşteriler" style="display:none; position:absolute; left:0; right:0; top:calc(100% + 4px); z-index:1200; max-height:240px; overflow-y:auto; background:var(--bg-card, #1e293b); border:1.5px solid var(--accent, #3b82f6); border-radius:10px; box-shadow:0 12px 28px rgba(0,0,0,0.45);"></div>
           </div>
           <div class="form-group" style="margin-bottom:0;">
-            <label style="font-size:0.72rem;">🏷️ Kategori / Ürün</label>
+            <label for="pos-product-picker" style="font-size:0.72rem;">🏷️ Kategori / Ürün</label>
             <select id="pos-product-picker" onchange="handleProductPickerSelect(this)" style="width:100%; padding:8px 10px; font-size:0.82rem; font-weight:600; cursor:pointer;">
               <option value="">Tüm Ürünler</option>
             </select>
@@ -2571,6 +2580,21 @@
             </button>
             <button id="pos-sale-dropdown-btn" type="button" class="btn btn-secondary" style="width: auto; padding: 12px 14px; font-weight: 800; border-radius: 12px;" onclick="startInternetSaleFromPOS()" title="İnternet Satışı (Trendyol, Hepsiburada vb.)">
               🌐
+            </button>
+          </div>
+
+          <!-- SATIŞI TAMAMLA ALTINDAKİ MÜŞTERİ EKLE & SEÇİLİ MÜŞTERİ ALANI -->
+          <div id="pos-crm-quick-bar" style="margin-top:2px; padding-top:8px; border-top:1px dashed var(--border); display:flex; flex-direction:column; gap:8px;">
+            <div id="pos-selected-crm-badge" style="display:none; align-items:center; justify-content:space-between; gap:8px; padding:8px 11px; border-radius:10px; background:rgba(34,197,94,0.12); border:1px solid rgba(34,197,94,0.35); font-size:0.8rem;">
+              <div style="min-width:0; overflow:hidden;">
+                <div id="pos-selected-crm-title" style="font-weight:800; color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;"></div>
+                <div id="pos-selected-crm-sub" style="font-size:0.72rem; color:var(--text-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;"></div>
+              </div>
+              <button type="button" id="pos-badge-clear-crm-btn" class="btn btn-secondary" style="width:auto; padding:4px 9px; font-size:0.72rem; border-radius:7px; flex-shrink:0;">Kaldır</button>
+            </div>
+            <button id="pos-open-add-customer-btn" type="button" class="btn btn-secondary" style="width:100%; padding:11px 14px; font-size:0.92rem; font-weight:800; border-radius:11px; border:1.5px solid rgba(59,130,246,0.45); background:linear-gradient(135deg, rgba(59,130,246,0.14), rgba(16,185,129,0.12)); color:var(--text); display:flex; align-items:center; justify-content:center; gap:8px;">
+              <span>👤+</span>
+              <span>Müşteri Ekle</span>
             </button>
           </div>
         </div>
@@ -3585,9 +3609,10 @@
     }
 
     function clearPOSCart() {
-      if (!posCart || posCart.length === 0) return;
+      if ((!posCart || posCart.length === 0) && !document.getElementById('pos-crm-customer-id')?.value) return;
       posCart = [];
       posCustomTotal = null;
+      if (typeof clearSelectedPosCrmCustomer === 'function') clearSelectedPosCrmCustomer();
       renderPOSCart();
       showToast('🗑️ Sepet temizlendi.');
     }
@@ -6277,6 +6302,9 @@
         return;
       }
       const saleNote = 'Mobil POS Satış';
+      const selectedCrmIdRaw = document.getElementById('pos-crm-customer-id')?.value || '';
+      const selectedCrmCustomerId = selectedCrmIdRaw ? parseInt(selectedCrmIdRaw, 10) : null;
+      const selectedCrmPhone = (document.getElementById('pos-crm-customer-phone')?.value || '').trim() || null;
 
       try {
         const salePayload = {
@@ -6286,7 +6314,9 @@
           total_amount: finalTotal,
           payment_method: paymentMethod,
           customer_id: selectedCreditCustId,
+          crm_customer_id: Number.isFinite(selectedCrmCustomerId) ? selectedCrmCustomerId : null,
           customer_name: effectiveCustomerName || null,
+          customer_phone: selectedCrmPhone,
           paid_cash_amount: paidCashAmt,
           paid_pos_amount: paidPosAmt,
           overpayment_mode: overpayMode,
@@ -6329,6 +6359,7 @@
           // Sepeti, toplamı ve ödeme tipini bir sonraki müşteri için Nakit'e sıfırla
           posCart = [];
           posCustomTotal = null;
+          if (typeof clearSelectedPosCrmCustomer === 'function') clearSelectedPosCrmCustomer();
           if (custNameInput) custNameInput.value = '';
           if (inlineCreditInput) inlineCreditInput.value = '';
           if (creditCustSel) creditCustSel.value = '';
@@ -14852,6 +14883,557 @@
       </p>
     </div>
   </div>
+
+  <!-- POS MÜŞTERİ KAYIT & ÖZELLEŞTİRME DİYALOĞU (MODERN NATIVE <dialog>) -->
+  <style>
+    dialog:modal {
+      overscroll-behavior: contain;
+    }
+    dialog::backdrop {
+      overflow: hidden;
+      overscroll-behavior: contain;
+      background: rgba(2, 6, 23, 0.72);
+      backdrop-filter: blur(4px);
+    }
+    dialog#pos-crm-customer-dialog {
+      border: 1px solid var(--border, rgba(148,163,184,0.25));
+      border-radius: 16px;
+      background: var(--bg-card, #0f172a);
+      color: var(--text, #f8fafc);
+      width: min(470px, calc(100vw - 24px));
+      max-height: min(88vh, 720px);
+      padding: 0;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    }
+    dialog#pos-crm-customer-dialog[open] {
+      display: flex;
+      flex-direction: column;
+    }
+    .pos-crm-dlg-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 16px 18px 12px;
+      border-bottom: 1px solid var(--border, rgba(148,163,184,0.2));
+    }
+    .pos-crm-dlg-head h1 {
+      margin: 0;
+      font-size: 1.08rem;
+      font-weight: 800;
+    }
+    .pos-crm-form-body {
+      padding: 16px 18px 18px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+    }
+    .pos-crm-field {
+      display: flex;
+      flex-direction: column;
+      gap: 0.28rem;
+    }
+    .pos-crm-field label {
+      font-size: 0.8rem;
+      font-weight: 700;
+      color: var(--text, #e2e8f0);
+    }
+    .pos-crm-field input,
+    .pos-crm-field textarea {
+      font: inherit;
+      font-size: max(0.95rem, 1em);
+      min-height: 48px;
+      padding: 0.65rem 0.8rem;
+      border-radius: 10px;
+      border: 1.5px solid var(--border, #475569);
+      background: var(--bg-input, rgba(15, 23, 42, 0.75));
+      color: var(--text, #f8fafc);
+      box-sizing: border-box;
+      width: 100%;
+    }
+    .pos-crm-field textarea {
+      min-height: 68px;
+      resize: vertical;
+    }
+    .pos-crm-field input:focus-visible,
+    .pos-crm-field textarea:focus-visible,
+    #pos-crm-customer-dialog button:focus-visible {
+      outline: 3px solid #3b82f6;
+      outline-offset: 2px;
+    }
+    .pos-crm-field input:user-invalid {
+      border-color: #ef4444;
+    }
+    .pos-crm-hint {
+      font-size: 0.72rem;
+      color: var(--text-muted, #94a3b8);
+    }
+    .pos-crm-err {
+      font-size: 0.75rem;
+      font-weight: 700;
+      color: #f87171;
+      min-height: 1rem;
+    }
+    .pos-crm-tags-fieldset {
+      border: 1px solid var(--border, rgba(148,163,184,0.25));
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin: 0;
+    }
+    .pos-crm-tags-fieldset legend {
+      font-size: 0.78rem;
+      font-weight: 700;
+      padding: 0 6px;
+      color: var(--text-muted, #cbd5e1);
+    }
+    .pos-crm-tag-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 4px;
+    }
+    .pos-crm-tag-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border, rgba(148,163,184,0.3));
+      background: rgba(30, 41, 59, 0.6);
+      font-size: 0.78rem;
+      cursor: pointer;
+    }
+    .pos-crm-tag-chip input[type="checkbox"] {
+      accent-color: #22c55e;
+      width: 16px;
+      height: 16px;
+      margin: 0;
+    }
+    .pos-crm-search-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      text-align: left;
+      padding: 9px 12px;
+      background: transparent;
+      border: none;
+      border-bottom: 1px solid rgba(148,163,184,0.14);
+      color: var(--text, #f8fafc);
+      cursor: pointer;
+      font: inherit;
+    }
+    .pos-crm-search-item:hover,
+    .pos-crm-search-item:focus-visible {
+      background: rgba(59, 130, 246, 0.18);
+      outline: none;
+    }
+  </style>
+
+  <dialog id="pos-crm-customer-dialog" aria-labelledby="pos-crm-dialog-title" closedby="any">
+    <div class="pos-crm-dlg-head">
+      <h1 id="pos-crm-dialog-title">👤 Yeni Müşteri Kaydı</h1>
+      <button type="button" id="pos-crm-close-x-btn" aria-label="Pencereyi kapat" style="background:none; border:none; color:var(--text-muted); font-size:1.5rem; cursor:pointer; min-width:40px; min-height:40px; line-height:1;">&times;</button>
+    </div>
+    <form id="pos-crm-customer-form" method="post" action="/api/crm/customers" aria-labelledby="pos-crm-dialog-title" class="pos-crm-form-body" novalidate>
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+        <div class="pos-crm-field">
+          <label for="pos-crm-first-name">Ad <span aria-hidden="true" style="color:#ef4444;">*</span></label>
+          <input type="text" id="pos-crm-first-name" name="first_name" autocomplete="given-name" enterkeyhint="next" maxlength="80" required autofocus>
+        </div>
+        <div class="pos-crm-field">
+          <label for="pos-crm-last-name">Soyad <span aria-hidden="true" style="color:#ef4444;">*</span></label>
+          <input type="text" id="pos-crm-last-name" name="last_name" autocomplete="family-name" enterkeyhint="next" maxlength="80" required>
+        </div>
+      </div>
+
+      <div class="pos-crm-field">
+        <label for="pos-crm-phone">Telefon Numarası <span aria-hidden="true" style="color:#ef4444;">*</span></label>
+        <input type="text" id="pos-crm-phone" name="phone" autocomplete="tel" inputmode="tel" enterkeyhint="next" maxlength="25" aria-describedby="pos-crm-phone-hint pos-crm-form-error" required placeholder="05XX XXX XX XX">
+        <span id="pos-crm-phone-hint" class="pos-crm-hint">WhatsApp mesajı ve satış ekranında hızlı arama için kullanılır.</span>
+      </div>
+
+      <div class="pos-crm-field">
+        <label for="pos-crm-email">E-posta Adresi (Opsiyonel)</label>
+        <input type="email" id="pos-crm-email" name="email" autocomplete="email" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" maxlength="160" placeholder="ornek@eposta.com">
+      </div>
+
+      <div class="pos-crm-field">
+        <label for="pos-crm-custom-title">Özel Hitap / Takma İsim (Opsiyonel)</label>
+        <input type="text" id="pos-crm-custom-title" name="custom_title" enterkeyhint="next" maxlength="120" placeholder="Örn: Ahmet Abi, Ayşe Hanım">
+      </div>
+
+      <fieldset class="pos-crm-tags-fieldset">
+        <legend>Müşteri / Ürün Grubu Etiketleri (Kampanya Özelleştirme)</legend>
+        <div class="pos-crm-tag-chips">
+          <div class="pos-crm-tag-chip">
+            <input type="checkbox" id="pos-crm-tag-kedi" name="tags" value="Kedi">
+            <label for="pos-crm-tag-kedi">🐱 Kedi</label>
+          </div>
+          <div class="pos-crm-tag-chip">
+            <input type="checkbox" id="pos-crm-tag-kopek" name="tags" value="Köpek">
+            <label for="pos-crm-tag-kopek">🐶 Köpek</label>
+          </div>
+          <div class="pos-crm-tag-chip">
+            <input type="checkbox" id="pos-crm-tag-kanatli" name="tags" value="Kanatlı / Yem">
+            <label for="pos-crm-tag-kanatli">🐔 Kanatlı / Yem</label>
+          </div>
+          <div class="pos-crm-tag-chip">
+            <input type="checkbox" id="pos-crm-tag-yumurta" name="tags" value="Yumurta">
+            <label for="pos-crm-tag-yumurta">🥚 Yumurta</label>
+          </div>
+          <div class="pos-crm-tag-chip">
+            <input type="checkbox" id="pos-crm-tag-vip" name="tags" value="VIP">
+            <label for="pos-crm-tag-vip">⭐ VIP</label>
+          </div>
+        </div>
+      </fieldset>
+
+      <div class="pos-crm-field">
+        <label for="pos-crm-note">Özel Müşteri Notu (Opsiyonel)</label>
+        <textarea id="pos-crm-note" name="note" maxlength="500" placeholder="Aldığı mama markası, özel indirim veya hatırlatma notu..."></textarea>
+      </div>
+
+      <div id="pos-crm-form-error" class="pos-crm-err" role="status" aria-live="polite"></div>
+
+      <div style="display:flex; gap:10px; justify-content:flex-end; padding-top:4px;">
+        <button type="button" id="pos-crm-cancel-btn" class="btn btn-secondary" style="width:auto; min-height:48px; padding:10px 16px;">Vazgeç</button>
+        <button type="submit" id="pos-crm-save-btn" class="btn" style="flex:1; min-height:48px; font-weight:800;">💾 Müşteriyi Kaydet ve Seç</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script>
+    (function initPosCrmModule() {
+      let _crmCustomersCache = [];
+      let _crmLoadedOnce = false;
+
+      const dialog = document.getElementById('pos-crm-customer-dialog');
+      const form = document.getElementById('pos-crm-customer-form');
+      const openBtn = document.getElementById('pos-open-add-customer-btn');
+      const closeXBtn = document.getElementById('pos-crm-close-x-btn');
+      const cancelBtn = document.getElementById('pos-crm-cancel-btn');
+      const saveBtn = document.getElementById('pos-crm-save-btn');
+      const errBox = document.getElementById('pos-crm-form-error');
+      const searchInput = document.getElementById('pos-customer-name');
+      const dropdown = document.getElementById('pos-crm-search-dropdown');
+      const clearInputBtn = document.getElementById('pos-clear-customer-btn');
+      const badge = document.getElementById('pos-selected-crm-badge');
+      const badgeTitle = document.getElementById('pos-selected-crm-title');
+      const badgeSub = document.getElementById('pos-selected-crm-sub');
+      const badgeClearBtn = document.getElementById('pos-badge-clear-crm-btn');
+      const crmIdHidden = document.getElementById('pos-crm-customer-id');
+      const crmPhoneHidden = document.getElementById('pos-crm-customer-phone');
+      const countHint = document.getElementById('pos-crm-count-hint');
+
+      function escHtml(str) {
+        const d = document.createElement('div');
+        d.textContent = String(str ?? '');
+        return d.innerHTML;
+      }
+
+      // Light-dismiss fallback where native <dialog closedby="any"> is missing
+      if (dialog && !('closedBy' in HTMLDialogElement.prototype)) {
+        const isOutside = (e, dlg) => {
+          const r = dlg.getBoundingClientRect();
+          return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        };
+        let pressedOutside = false;
+        dialog.addEventListener('pointerdown', (e) => { pressedOutside = isOutside(e, dialog); });
+        dialog.addEventListener('pointerup', (e) => { if (pressedOutside && isOutside(e, dialog)) dialog.close(); });
+      }
+
+      if (dialog) {
+        dialog.addEventListener('close', () => {
+          dialog.returnValue = '';
+        });
+      }
+
+      async function loadPosCrmCustomers(force = false) {
+        if (_crmLoadedOnce && !force && _crmCustomersCache.length > 0) {
+          return _crmCustomersCache;
+        }
+        try {
+          const fetcher = typeof fetchWithAuth === 'function' ? fetchWithAuth : fetch;
+          const res = await fetcher('/api/crm/customers');
+          if (!res.ok) return _crmCustomersCache;
+          const json = await res.json();
+          if (json && json.ok && Array.isArray(json.customers)) {
+            _crmCustomersCache = json.customers;
+            _crmLoadedOnce = true;
+            if (countHint) {
+              countHint.textContent = _crmCustomersCache.length > 0 ? `${_crmCustomersCache.length} kayıtlı` : '';
+            }
+          }
+        } catch (_) {}
+        return _crmCustomersCache;
+      }
+      window.loadPosCrmCustomers = loadPosCrmCustomers;
+
+      function selectPosCrmCustomer(cust) {
+        if (!cust) return;
+        if (searchInput) searchInput.value = cust.full_name || '';
+        if (crmIdHidden) crmIdHidden.value = cust.id != null ? String(cust.id) : '';
+        if (crmPhoneHidden) crmPhoneHidden.value = cust.phone || '';
+        if (clearInputBtn) clearInputBtn.style.display = 'inline-block';
+
+        // Cari/veresiye eşleşmesi varsa ödeme modalındaki cari seçiciyi de hazırla
+        if (cust.linked_credit_customer_id) {
+          const creditSel = document.getElementById('pos-credit-customer-select');
+          if (creditSel) creditSel.value = String(cust.linked_credit_customer_id);
+        }
+
+        if (badge && badgeTitle && badgeSub) {
+          badge.style.display = 'flex';
+          badgeTitle.textContent = `👤 ${cust.full_name}${cust.custom_title ? ' (' + cust.custom_title + ')' : ''}`;
+          const parts = [];
+          if (cust.phone) parts.push(`📞 ${cust.phone}`);
+          if (Array.isArray(cust.tags) && cust.tags.length) parts.push(`🏷️ ${cust.tags.join(', ')}`);
+          badgeSub.textContent = parts.join(' • ') || 'Satış bu müşteriye kaydedilecek';
+        }
+        hideDropdown();
+      }
+      window.selectPosCrmCustomer = selectPosCrmCustomer;
+
+      function clearSelectedPosCrmCustomer() {
+        if (crmIdHidden) crmIdHidden.value = '';
+        if (crmPhoneHidden) crmPhoneHidden.value = '';
+        if (searchInput) searchInput.value = '';
+        if (clearInputBtn) clearInputBtn.style.display = 'none';
+        if (badge) badge.style.display = 'none';
+        hideDropdown();
+      }
+      window.clearSelectedPosCrmCustomer = clearSelectedPosCrmCustomer;
+
+      function hideDropdown() {
+        if (dropdown) dropdown.style.display = 'none';
+      }
+
+      function renderSearchDropdown(queryText) {
+        if (!dropdown) return;
+        const q = String(queryText || '').trim().toLowerCase();
+        const qDigits = q.replace(/\D/g, '');
+        const matches = _crmCustomersCache.filter((c) => {
+          if (!q) return true;
+          const hay = `${c.full_name || ''} ${c.phone || ''} ${c.email || ''} ${(c.tags || []).join(' ')}`.toLowerCase();
+          const cDigits = String(c.phone || '').replace(/\D/g, '');
+          return hay.includes(q) || (qDigits.length >= 3 && cDigits.includes(qDigits));
+        }).slice(0, 12);
+
+        if (matches.length === 0) {
+          if (!q) {
+            hideDropdown();
+            return;
+          }
+          dropdown.innerHTML = '';
+          const addQuickBtn = document.createElement('button');
+          addQuickBtn.type = 'button';
+          addQuickBtn.className = 'pos-crm-search-item';
+          addQuickBtn.innerHTML = `<span style="font-size:0.8rem;">➕ <b>"${escHtml(queryText.trim())}"</b> yeni müşteri olarak ekle</span>`;
+          addQuickBtn.addEventListener('click', () => {
+            hideDropdown();
+            openPosAddCustomerDialog(queryText.trim());
+          });
+          dropdown.appendChild(addQuickBtn);
+          dropdown.style.display = 'block';
+          return;
+        }
+
+        dropdown.innerHTML = '';
+        matches.forEach((c) => {
+          const itemBtn = document.createElement('button');
+          itemBtn.type = 'button';
+          itemBtn.className = 'pos-crm-search-item';
+          const tagText = Array.isArray(c.tags) && c.tags.length ? ` • ${escHtml(c.tags.slice(0, 2).join(', '))}` : '';
+          itemBtn.innerHTML = `
+            <div style="min-width:0; overflow:hidden;">
+              <div style="font-size:0.83rem; font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">👤 ${escHtml(c.full_name)}</div>
+              <div style="font-size:0.72rem; color:var(--text-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${c.phone ? '📞 ' + escHtml(c.phone) : 'Telefon kayıtlı değil'}${tagText}</div>
+            </div>
+            <span style="font-size:0.72rem; color:#38bdf8; font-weight:700; flex-shrink:0;">Seç</span>
+          `;
+          itemBtn.addEventListener('click', () => selectPosCrmCustomer(c));
+          dropdown.appendChild(itemBtn);
+        });
+        dropdown.style.display = 'block';
+      }
+
+      function openPosAddCustomerDialog(prefillText = '') {
+        if (!dialog || !form) return;
+        form.reset();
+        if (errBox) errBox.textContent = '';
+        form.querySelectorAll('[aria-invalid]').forEach((el) => el.removeAttribute('aria-invalid'));
+
+        const pre = String(prefillText || (searchInput ? searchInput.value : '') || '').trim();
+        if (pre && !crmIdHidden?.value) {
+          const digits = pre.replace(/\D/g, '');
+          if (digits.length >= 7) {
+            document.getElementById('pos-crm-phone').value = pre;
+          } else {
+            const parts = pre.split(/\s+/);
+            document.getElementById('pos-crm-first-name').value = parts[0] || '';
+            document.getElementById('pos-crm-last-name').value = parts.slice(1).join(' ') || '';
+          }
+        }
+        dialog.showModal();
+      }
+      window.openPosAddCustomerDialog = openPosAddCustomerDialog;
+
+      if (openBtn) {
+        openBtn.addEventListener('click', () => openPosAddCustomerDialog());
+      }
+      if (closeXBtn) {
+        closeXBtn.addEventListener('click', () => dialog?.close());
+      }
+      if (cancelBtn) {
+        cancelBtn.addEventListener('click', () => dialog?.close());
+      }
+      if (clearInputBtn) {
+        clearInputBtn.addEventListener('click', clearSelectedPosCrmCustomer);
+      }
+      if (badgeClearBtn) {
+        badgeClearBtn.addEventListener('click', clearSelectedPosCrmCustomer);
+      }
+
+      if (searchInput) {
+        searchInput.addEventListener('focus', async () => {
+          await loadPosCrmCustomers(false);
+          renderSearchDropdown(searchInput.value);
+        });
+        searchInput.addEventListener('input', (e) => {
+          if (e.isComposing) return;
+          const val = searchInput.value;
+          if (clearInputBtn) clearInputBtn.style.display = val ? 'inline-block' : 'none';
+          // Kullanıcı elle farklı bir isim yazıyorsa önceki CRM ID bağını temizle
+          if (crmIdHidden && crmIdHidden.value) {
+            crmIdHidden.value = '';
+            if (crmPhoneHidden) crmPhoneHidden.value = '';
+            if (badge) badge.style.display = 'none';
+          }
+          renderSearchDropdown(val);
+        });
+      }
+
+      document.addEventListener('click', (e) => {
+        if (!dropdown || dropdown.style.display === 'none') return;
+        if (searchInput && (e.target === searchInput || dropdown.contains(e.target))) return;
+        hideDropdown();
+      });
+
+      if (form) {
+        const fFirst = document.getElementById('pos-crm-first-name');
+        const fLast = document.getElementById('pos-crm-last-name');
+        const fPhone = document.getElementById('pos-crm-phone');
+        const fEmail = document.getElementById('pos-crm-email');
+
+        [fFirst, fLast, fPhone, fEmail].forEach((inp) => {
+          if (!inp) return;
+          inp.addEventListener('input', () => {
+            inp.setCustomValidity('');
+            inp.removeAttribute('aria-invalid');
+            if (errBox) errBox.textContent = '';
+          });
+          inp.addEventListener('blur', () => {
+            if (!inp.value.trim() && !inp.required) return;
+            if (!inp.checkValidity()) {
+              inp.setAttribute('aria-invalid', 'true');
+            }
+          });
+        });
+
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          if (errBox) errBox.textContent = '';
+
+          const firstName = (fFirst?.value || '').trim();
+          const lastName = (fLast?.value || '').trim();
+          const phone = (fPhone?.value || '').trim();
+          const email = (fEmail?.value || '').trim();
+
+          if (!firstName) {
+            fFirst.setAttribute('aria-invalid', 'true');
+            errBox.textContent = 'Lütfen müşterinin adını giriniz.';
+            fFirst.focus();
+            return;
+          }
+          if (!lastName) {
+            fLast.setAttribute('aria-invalid', 'true');
+            errBox.textContent = 'Lütfen müşterinin soyadını giriniz.';
+            fLast.focus();
+            return;
+          }
+          const phoneDigits = phone.replace(/\D/g, '');
+          if (phoneDigits.length < 10) {
+            fPhone.setAttribute('aria-invalid', 'true');
+            errBox.textContent = 'Lütfen geçerli bir telefon numarası giriniz (Örn: 0555 123 45 67).';
+            fPhone.focus();
+            return;
+          }
+          if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+            fEmail.setAttribute('aria-invalid', 'true');
+            errBox.textContent = 'Lütfen geçerli bir e-posta adresi giriniz veya boş bırakınız.';
+            fEmail.focus();
+            return;
+          }
+
+          const checkedTags = Array.from(form.querySelectorAll('input[name="tags"]:checked')).map((cb) => cb.value);
+          const customTitle = (document.getElementById('pos-crm-custom-title')?.value || '').trim();
+          const note = (document.getElementById('pos-crm-note')?.value || '').trim();
+
+          if (saveBtn) {
+            saveBtn.disabled = true;
+            saveBtn.textContent = '⏳ Kaydediliyor...';
+          }
+          try {
+            const fetcher = typeof fetchWithAuth === 'function' ? fetchWithAuth : fetch;
+            const res = await fetcher('/api/crm/customers', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                first_name: firstName,
+                last_name: lastName,
+                full_name: `${firstName} ${lastName}`.trim(),
+                phone,
+                email,
+                custom_title: customTitle,
+                tags: checkedTags,
+                note,
+                source: 'pos'
+              })
+            });
+            const json = await res.json();
+            if (json && json.ok && json.customer) {
+              const saved = json.customer;
+              const existingIdx = _crmCustomersCache.findIndex((x) => (saved.id && x.id === saved.id) || (x.phone && x.phone === saved.phone));
+              if (existingIdx >= 0) _crmCustomersCache[existingIdx] = saved;
+              else _crmCustomersCache.unshift(saved);
+              _crmLoadedOnce = true;
+              if (countHint) countHint.textContent = `${_crmCustomersCache.length} kayıtlı`;
+              selectPosCrmCustomer(saved);
+              dialog.close('saved');
+              if (typeof showToast === 'function') {
+                showToast(`✅ ${json.message || 'Müşteri kaydedildi ve seçildi!'}`);
+              }
+            } else {
+              errBox.textContent = (json && json.message) || 'Müşteri kaydedilemedi!';
+            }
+          } catch (err) {
+            errBox.textContent = 'Bağlantı hatası: Müşteri kaydedilemedi.';
+          } finally {
+            if (saveBtn) {
+              saveBtn.disabled = false;
+              saveBtn.textContent = '💾 Müşteriyi Kaydet ve Seç';
+            }
+          }
+        });
+      }
+
+      // Oturum açıldıktan kısa süre sonra arka planda müşteri listesini ısıt
+      setTimeout(() => { loadPosCrmCustomers(false); }, 1800);
+    })();
+  </script>
 
   <script src="/static/js/platform-bridge.js"></script>
   <script src="/static/js/desktop-modules.js"></script>

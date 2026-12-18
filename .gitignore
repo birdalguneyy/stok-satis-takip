@@ -34,6 +34,7 @@ data/logs/
 dist/
 build/
 release/
+release-*/
 desktop-dist/
 node_modules/
 npm-debug.log*

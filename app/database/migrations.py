@@ -77,6 +77,8 @@ def _ensure_security_infrastructure(conn) -> None:
     # Mevcut sales ve expenses tablolarına payment_method, cash_days tablosuna mutabakat kolonları ekle
     _ensure_column(conn, "sales", "payment_method", "TEXT NOT NULL DEFAULT 'nakit'")
     _ensure_column(conn, "sales", "customer_id", "INTEGER")
+    _ensure_column(conn, "sales", "crm_customer_id", "INTEGER")
+    _ensure_column(conn, "sales", "customer_phone", "TEXT")
     _ensure_column(conn, "sales", "paid_cash_amount", "REAL NOT NULL DEFAULT 0")
     _ensure_column(conn, "sales", "paid_pos_amount", "REAL NOT NULL DEFAULT 0")
     _ensure_column(conn, "sales", "credit_amount", "REAL NOT NULL DEFAULT 0")
@@ -897,6 +899,34 @@ def _run_migrations_inner(db: Database, schema_sql: str) -> None:
             """)
 
         _ensure_security_infrastructure(conn)
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS crm_customers (
+                id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id                   INTEGER REFERENCES users(id),
+                first_name                TEXT NOT NULL DEFAULT '',
+                last_name                 TEXT NOT NULL DEFAULT '',
+                full_name                 TEXT NOT NULL,
+                phone                     TEXT NOT NULL,
+                email                     TEXT NOT NULL DEFAULT '',
+                custom_title              TEXT NOT NULL DEFAULT '',
+                tags_json                 TEXT NOT NULL DEFAULT '[]',
+                note                      TEXT NOT NULL DEFAULT '',
+                source                    TEXT NOT NULL DEFAULT 'pos',
+                whatsapp_opt_in           INTEGER NOT NULL DEFAULT 1,
+                email_opt_in              INTEGER NOT NULL DEFAULT 1,
+                linked_credit_customer_id INTEGER,
+                is_active                 INTEGER NOT NULL DEFAULT 1,
+                synced_to_cloud           INTEGER NOT NULL DEFAULT 0,
+                created_at                TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+                updated_at                TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_crm_customers_user_name ON crm_customers(user_id, full_name)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_crm_customers_user_phone ON crm_customers(user_id, phone)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sales_crm_customer ON sales(crm_customer_id)")
 
         for name in DEFAULT_CATEGORIES:
             conn.execute(

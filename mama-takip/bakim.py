@@ -29,59 +29,13 @@ def prune(d,now):
    db.execute('DELETE FROM media WHERE path=?',(name,))
  db.close()
 def media(root,ext):return root/('mama-'+uuid.uuid4().hex+ext)
-def record(url,root,d,stop,queue):
- while not stop.is_set():
-  target=None;dest=None
-  def finish():
-   nonlocal dest
-   if dest:
-    old=dest;dest=None
-    try:old.close()
-    finally:own(d,target)
-  try:
-   with av.open(url,options={'rtsp_transport':'tcp'},timeout=(6,6)) as src:
-    video=src.streams.video[0]
-    for packet in src.demux(video):
-     if stop.is_set():break
-     if packet.dts is None:continue
-     if packet.is_keyframe and (not dest or time.monotonic()-start>=60):
-      finish();target=media(root,'.mkv');start=time.monotonic()
-      dest=av.open(str(target),'w');stream=dest.add_stream_from_template(video)
-      offset=packet.dts
-     if dest:
-      packet.dts-=offset
-      if packet.pts is not None:packet.pts-=offset
-      packet.stream=stream;dest.mux(packet)
-  except Exception:queue.put(('status','Arşiv akışı kesildi • yeniden deneniyor'))
-  finally:
-   try:finish()
-   except Exception:queue.put(('status','Arşiv dosyası kapanamadı'))
-  stop.wait(4)
 def save(d,name,data):
  f=d/name;tmp=f.with_suffix('.tmp')
  tmp.write_text(json.dumps(data));tmp.replace(f)
-default={'times':['09:00','12:00','19:00'],'zones':[[180,320,300,110],[0,260,150,180],[500,240,210,100]]}
+default={'times':['09:00','12:00','18:50'],'zones':[[180,320,300,110],[0,260,150,180],[500,240,210,100]]}
 def options(d):
  try:return json.loads((d/'temizlik.json').read_text())
  except Exception:return default
-def settings(root,d):
- import tkinter as tk
- from tkinter import ttk,messagebox
- win=tk.Toplevel(root);win.title('Temizlik • TSİ')
- cfg=options(d);fields=[]
- for i,name in enumerate(['Açılış','Öğle','Kapanış','Zemin','Dış giriş','Masalar']):
-  ttk.Label(win,text=name).grid(row=i,column=0,padx=12,pady=6)
-  v=tk.StringVar(value=(cfg['times']+[','.join(map(str,z)) for z in cfg['zones']])[i])
-  fields.append(v);ttk.Entry(win,textvariable=v).grid(row=i,column=1,padx=12)
- def apply():
-  try:
-   times=[v.get() for v in fields[:3]]
-   assert times==sorted(set(times)) and all(re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d',t) for t in times)
-   zones=[list(map(int,v.get().split(','))) for v in fields[3:]]
-   for x,y,w,h in zones:assert min(x,y)>=0 and min(w,h)>10 and x+w<=800 and y+h<=450
-   save(d,'temizlik.json',dict(times=times,zones=zones));win.destroy()
-  except Exception:messagebox.showerror('Ayar','Saatleri sırayla SS:DD ve bölgeleri x,y,en,boy girin')
- ttk.Button(win,text='Kaydet',command=apply).grid(row=6,column=1,pady=8)
 class Evidence:
  def __init__(self,d):
   self.d=d;self.prev=None;self.last=[0]*3;self.since=0;self.sent=0

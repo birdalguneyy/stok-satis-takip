@@ -57,10 +57,25 @@ with tempfile.TemporaryDirectory() as tmp:
   def wait(self,s):self.done=True
  folder=d/'video';folder.mkdir()
  q=queue.Queue()
- b.record(str(p),folder,d,Once(),q)
+ import MamaTakip as mt
+ mt.D=d
+ assert mt.address(dict(host='127.0.0.1',user='a@b',**{'pass':'x:/#%'},stream='stream1')).endswith('a%40b:x%3A%2F%23%25@127.0.0.1:554/stream1')
+ assert list(mt.frames({'source':str(p),'Kayıt':True},folder,threading.Event(),q))
+ while not q.empty():
+  k,v=q.get()
+  assert k=='state' or v.startswith('Görüntü kesildi'),v
+ if os.getenv('GALLUS_SAMPLE'):shutil.copyfile(p,os.getenv('GALLUS_SAMPLE'))
  assert q.empty(),list(q.queue)
  archive=next(folder.glob('*.mkv'))
  def read(f):
   with b.av.open(str(f)) as src:return [a.to_ndarray(format='gray').tobytes() for a in src.decode(video=0)]
  assert read(p)==read(archive) and len(read(archive))==150
  print('retention, evidence, 150 identical frames OK')
+
+ proof=mt.review(d,time.time(),time.time())
+ assert proof.get('video'),proof.get('error')
+ import io
+ with b.av.open(io.BytesIO(mt.base64.b64decode(proof['video']))) as stream:
+  assert sum(1 for _ in stream.decode(video=0))>=230
+ assert 'error' in mt.review(d,time.time()+900,time.time()+900)
+ print('review OK')

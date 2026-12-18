@@ -31,6 +31,7 @@
       "buildResources": "assets/icons"
     },
     "asar": true,
+    "extraResources": [{ "from": "build/GallusVideo.exe", "to": "GallusVideo.exe" }],
     "asarUnpack": [
       "node_modules/sql.js/dist/sql-wasm.wasm"
     ],

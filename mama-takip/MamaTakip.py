@@ -3,10 +3,10 @@ import os, time, json, sys, threading, subprocess, queue, winsound
 from datetime import datetime,timezone,timedelta
 from pathlib import Path
 from collections import deque
-import tkinter as tk
-from tkinter import ttk,messagebox
+
+
 import cv2 as cv,numpy as np
-from PIL import Image,ImageTk
+
 import requests
 D=Path(os.environ['LOCALAPPDATA'])/'MamaTakip'
 TZ=timezone(timedelta(hours=3))
@@ -97,18 +97,11 @@ def camera(cfg,out,stop):
      tmp.write_text(stamp(t)+'  '+result,encoding='utf8');tmp.replace(f)
    threading.Thread(target=finish,args=(e,frames,result),daemon=True).start()
  evidence=bakim.Evidence(D)
- done=threading.Event()
- if cfg['Kayıt']:
-  rec=threading.Thread(target=bakim.record,args=(cfg['Akış'],path,D,done,out),daemon=True);rec.start()
- cap=None
  try:
-  while not stop.is_set():
-   check(time.time())
-   cap=cv.VideoCapture(cfg['Akış'],cv.CAP_FFMPEG,[cv.CAP_PROP_OPEN_TIMEOUT_MSEC,5000,cv.CAP_PROP_READ_TIMEOUT_MSEC,5000])
-   last=0;baseline=None;changed=0;tracks.clear()
-   while cap.isOpened() and not stop.is_set():
-    ok,img=cap.read();now=time.time()
-    if not ok:break
+  last=0;baseline=None;changed=0
+  for img in frames(cfg,path,stop,out):
+    now=time.time()
+    if now-last>2:tracks.clear();baseline=None;ring.clear()
     if now-last<.19:continue
     last=now;check(now)
     img=cv.resize(img,(800,450))
@@ -150,101 +143,129 @@ def camera(cfg,out,stop):
     cv.line(img,(door,0),(door,450),(255,200,0),2)
     for x,y,w,h in [(sx,sy,sw,sh),(bx,by,bw,bh)]:cv.rectangle(img,(x,y),(x+w,y+h),(0,180,255),2)
     if out.qsize()<4:out.put(('frame',img))
-   cap.release();out.put(('status','Kamera kesildi • yeniden bağlanıyor'));stop.wait(3)
- except Exception as ex:out.put(('status','Ayar / kayıt hatası • '+type(ex).__name__))
+ except Exception as ex:out.put(('status','Analiz durdu • '+type(ex).__name__))
  finally:
-  if cap:cap.release()
-  done.set()
-  if rec:rec.join(14)
   for e in pending:log(e[0],e[1],'İnceleme yarım kaldı')
-def ui():
+import av,base64,shutil,socket
+from urllib.parse import quote
+def address(c):
+ return 'rtsp://'+quote(c['user'],safe='')+':'+quote(c['pass'],safe='')+'@'+c['host']+':554/'+c['stream']
+def problem(ex):
+ code=getattr(ex,'errno',0)
+ if code==825242872 or '401' in str(ex) or 'unauthorized' in str(ex).lower():return '401 • Tapo DVR/NAS kamera hesabının kullanıcı adı ve parolasını kontrol edin.'
+ if '404' in str(ex):return '404 • Diğer akışı seçin.'
+ if isinstance(ex,TimeoutError):return 'Zaman aşımı • Aynı ağı ve kamera IP adresini kontrol edin.'
+ if isinstance(ex,ConnectionRefusedError):return '554 kapalı • Kamerada RTSP erişimini kontrol edin.'
+ return 'Akış açılamadı • Kamera hesabını kontrol edin, VLC’yi kapatıp diğer akışı deneyin.'
+def frames(c,path,stop,out):
+ # Demux once. The analytics consumer may drop frames, the muxer never waits for HOG.
+ q=queue.Queue(1)
+ def pump():
+  while not stop.is_set():
+   dest=None;target=None
+   def close():
+    nonlocal dest
+    if dest:
+     obj=dest;dest=None
+     try:obj.close()
+     finally:bakim.own(D,target)
+   try:
+    if 'source' not in c:
+     with socket.create_connection((c['host'],554),timeout=4):pass
+    with av.open(c.get('source') or address(c),options={'rtsp_transport':'tcp'},timeout=(6,6)) as src:
+     video=src.streams.video[0];last=0;fail=0
+     for packet in src.demux(video):
+      if stop.is_set():break
+      if packet.dts is None:continue
+      images=packet.decode()
+      now=time.monotonic()
+      if c['Kayıt'] and now>=fail:
+       try:
+        if packet.is_keyframe and (not dest or now-start>=60):
+         close()
+         if shutil.disk_usage(path).free<256*1024**2:raise OSError()
+         target=bakim.media(path,'.mkv');start=now
+         dest=av.open(str(target),'w');stream=dest.add_stream_from_template(video)
+         offset=packet.dts
+        if dest:
+         packet.dts-=offset
+         if packet.pts is not None:packet.pts-=offset
+         packet.stream=stream;dest.mux(packet)
+       except Exception:
+        fail=now+15;close()
+      if images and now-last>.18:
+       last=now
+       if q.empty():q.put(images[-1].to_ndarray(format='bgr24'))
+       out.put(('state','Canlı • '+('Kayıt açık' if dest else 'Kayıt bekliyor • disk ve klasörü kontrol edin' if c['Kayıt'] else 'Kayıt duraklatıldı')))
+     if not stop.is_set():out.put(('status','Görüntü kesildi • bağlantı yenileniyor'))
+   except Exception as ex:out.put(('status',problem(ex)))
+   finally:
+    try:close()
+    except Exception:out.put(('status','Kayıt kapanamadı • diski kontrol edin'))
+   if 'source' in c:break
+   stop.wait(10)
+ worker=threading.Thread(target=pump,daemon=True);worker.start()
+ try:
+  while not stop.is_set():
+   try:yield q.get(timeout=.4)
+   except queue.Empty:
+    if not worker.is_alive():break
+ finally:stop.set();worker.join(14)
+def review(d,roundtime,now):
+ # Only finalized recordings of this installation in the current round window.
+ db=bakim.registry(d)
+ try:rows=db.execute("SELECT path,identity,ended FROM media WHERE ended BETWEEN ? AND ? ORDER BY ended DESC",(max(roundtime-600,now-900),now)).fetchall()
+ finally:db.close()
+ for name,key,ended in rows:
+  path=Path(name)
+  if path.suffix!='.mkv' or not path.is_file() or path.is_symlink() or path.resolve()!=path or bakim.identity(path)!=key:continue
+  binary=next(Path(getattr(sys,'_MEIPASS',Path(__file__).parent)).glob('ffmpeg*.exe'),None)
+  if not binary:
+   import imageio_ffmpeg
+   binary=imageio_ffmpeg.get_ffmpeg_exe()
+  result=subprocess.run([str(binary),'-v','error','-nostdin','-sseof','-30','-i',name,'-an','-vf','fps=8,scale=720:-2','-c:v','libvpx','-deadline','realtime','-cpu-used','8','-b:v','650k','-f','webm','pipe:1'],capture_output=True,timeout=40,creationflags=0x08000000)
+  if result.returncode==0 and result.stdout:
+   return dict(video=base64.b64encode(result.stdout).decode(),end=stamp(ended),id=path.stem)
+ return dict(error='Bu tur için tamamlanmış kayıt yok. Kamerayı ve kaydı kontrol edip bir dakika sonra yeniden deneyin.')
+def service():
  D.mkdir(exist_ok=True)
- root=tk.Tk();root.title('Mama Takip   /   Mağaza izleme');root.configure(bg='#102c39')
- style=ttk.Style();style.theme_use('clam');style.configure('.',font=('Segoe UI',10));style.configure('Treeview',rowheight=26)
- title=tk.StringVar();tk.Label(root,textvariable=title,bg='#102c39',fg='#69e2c4',font=('Segoe UI',14,'bold'),pady=9).pack()
- panel=ttk.Frame(root,padding=10);panel.pack(side='left',fill='y')
- right=ttk.Frame(root,padding=6);right.pack(side='right',fill='both',expand=True)
- screen=tk.Canvas(right,width=800,height=450,bg='#14212b',highlightthickness=0);screen.pack()
- item=screen.create_image(0,0,anchor='nw')
- status=tk.StringVar(value='VLC’de çalışan RTSP adresini girin')
- tk.Label(right,textvariable=status,bg='#ffdfa2',pady=5).pack(fill='x')
- search=tk.StringVar()
- ttk.Label(right,text='Arşivde ara  •  tarih, saat, ziyaret veya durum     /     Klip için çift tıklayın').pack(anchor='w')
- ttk.Entry(right,textvariable=search).pack(fill='x')
- tree=ttk.Treeview(right,columns=('Zaman','No','Olay','Klip'),show='headings',height=6)
- for k,w in zip(tree['columns'],[180,60,470,70]):tree.heading(k,text=k);tree.column(k,width=w)
- tree.pack(fill='both',expand=True)
- log=D/'events.jsonl';rows=[];q=queue.Queue();stop=threading.Event();thread=None
- if log.exists():
-  for l in log.read_text(encoding='utf8').splitlines():
-   try:rows.append(json.loads(l))
-   except ValueError:pass
- def refresh(*_):
-  tree.delete(*tree.get_children())
-  for i in reversed(range(len(rows))):
-   r=rows[i]
-   if search.get().lower() in ' '.join(r[:3]).lower():tree.insert('','end',iid=str(i),values=r[:3]+['Aç' if r[3] else ''])
- def openclip(e):
-  if tree.focus():
-   f=Path(rows[int(tree.focus())][3])
-   if f.is_file() and f.suffix=='.mp4':os.startfile(str(f))
- tree.bind('<Double-1>',openclip);search.trace_add('write',refresh);refresh()
- fields={};config=D/'ayar.json'
- defaults={'Akış':'','Kapı x':'170','Teslim':'380,125,240,240','Raf':'640,70,150,310','HSV alt':'0,0,195','HSV üst':'179,58,255','Bekleme sn':'45','Arşiv':r'E:\MamaVideo'}
- if config.exists():defaults.update(json.loads(config.read_text(encoding='utf8')))
- for k,v in defaults.items():
-  ttk.Label(panel,text=k).pack(anchor='w');fields[k]=tk.StringVar(value=v)
-  ttk.Entry(panel,width=26,textvariable=fields[k],show='*' if k=='Akış' else '').pack(pady=3)
- for k in ['Kayıt','WhatsApp']:
-  fields[k]=tk.BooleanVar();ttk.Checkbutton(panel,text=k,variable=fields[k]).pack(anchor='w',pady=5)
- def start():
-  nonlocal thread
-  if thread and thread.is_alive():return
-  c={k:v.get() for k,v in fields.items()}
-  try:
-   assert c['Akış'].startswith(('rtsp://','rtsps://')) and 15<=int(c['Bekleme sn'])<=600 and 10<int(c['Kapı x'])<790
-   for k in ['Teslim','Raf']:
-    x,y,w,h=map(int,c[k].split(','));assert min(x,y)>=0 and w*h>0 and min(w,h)>0 and x+w<=800 and y+h<=450
-   for k in ['HSV alt','HSV üst']:assert len(list(map(int,c[k].split(','))))==3
-   Path(c['Arşiv']).mkdir(parents=True,exist_ok=True)
-  except Exception:return status.set('RTSP, bölge, arşiv veya süre ayarını kontrol edin')
-  config.write_text(json.dumps({k:c[k] for k in defaults if k!='Akış'}),encoding='utf8')
-  stop.clear();thread=threading.Thread(target=camera,args=(c,q,stop),daemon=True);thread.start();status.set('Bağlanıyor…')
- ttk.Button(panel,text='İzlemeyi başlat',command=start).pack(fill='x',pady=8)
- ttk.Button(panel,text='Durdur',command=stop.set).pack(fill='x')
- ttk.Button(panel,text='Uyarıyı kapat',command=lambda:status.set('İzleniyor')).pack(fill='x',pady=6)
- ttk.Button(panel,text='Temizlik ayarları',command=lambda:bakim.settings(root,D)).pack(fill='x')
- def cleanup():
-  try:bakim.prune(D,time.time())
-  except Exception:status.set('Arşiv temizliği başarısız')
-  root.after(300000,cleanup)
- cleanup()
- last=0
- def tick():
-  nonlocal last
-  now=time.time()
-  if now-last>2:
-   last=now;active=thread and thread.is_alive() and not stop.is_set()
-   if active:(D/'active').touch()
-   data=pos();good=0<=now-data.get('time',0)<16 and not data.get('busy') and not data.get('invalid')
-   title.set('MAMA TAKİP     /     Bugün  '+str(sum(r[0][:10]==stamp(now)[:10] and r[2]=='Giriş' for r in rows))+' giriş     •     '+('POS güncel' if good else 'POS bekleniyor')+('     •     İzleme açık' if active else '     •     Durdu'))
-  while not q.empty():
-   key,v=q.get()
-   if key=='frame':
-    screen.photo=ImageTk.PhotoImage(Image.fromarray(v[:,:,::-1]));screen.itemconfigure(item,image=screen.photo)
-    if status.get().startswith(('Bağlan','Kamera')):status.set('İzleniyor')
-   elif key=='log':
-    with log.open('a',encoding='utf8') as f:f.write(json.dumps(v)+'\n')
-    rows.append(v);refresh()
-   else:
-    status.set(v)
-    if key=='alarm':winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
-  root.after(100,tick)
- def close():
+ sys.stdin.reconfigure(encoding='utf8');sys.stdout.reconfigure(encoding='utf8')
+ c=json.loads(sys.stdin.readline());stop=threading.Event();q=queue.Queue()
+ def read():
+  for line in sys.stdin:
+   if not line.strip():break
+   try:
+    request=json.loads(line)
+    if 'review' in request:
+     def job(r):
+      try:response=review(D,r['review'],time.time())
+      except Exception:response={'error':'Kayıt okunamadı. Yeni kayıtla tekrar deneyin.'}
+      q.put(('review',dict(response,token=r['token'])))
+     threading.Thread(target=job,args=(request,),daemon=True).start()
+   except Exception:pass
   stop.set()
-  if thread and thread.is_alive():root.after(200,close)
-  else:tick();root.destroy()
- root.protocol('WM_DELETE_WINDOW',close);tick()
- if '--test' in sys.argv:root.after(500,close)
- root.mainloop()
-if __name__=='__main__':ui()
+
+ def emit(k,v):print(json.dumps([k,v]),flush=True)
+ def prune():
+  try:bakim.prune(D,time.time())
+  except Exception:emit('warning','72 saatlik temizlik başarısız')
+ prune()
+ if not c:return
+ threading.Thread(target=read,daemon=True).start()
+ c['Kayıt']=c.get('record',True);c['WhatsApp']=c.get('wa',False)
+ th=threading.Thread(target=camera,args=(c,q,stop),daemon=True);th.start()
+ last=cleanup=0
+ try:
+  while th.is_alive() or not q.empty():
+   now=time.time()
+   if now-last>3:
+    last=now;(D/'active').touch()
+    if now-cleanup>=300:cleanup=now;prune()
+   try:k,v=q.get(timeout=.3)
+   except queue.Empty:continue
+   if k=='frame':v=base64.b64encode(cv.imencode('.jpg',v,[cv.IMWRITE_JPEG_QUALITY,73])[1]).decode()
+   if k=='log':
+    with (D/'events.jsonl').open('a',encoding='utf8') as f:f.write(json.dumps(v)+'\n')
+   emit(k,v)
+ finally:stop.set();th.join(15)
+if __name__=='__main__':service()

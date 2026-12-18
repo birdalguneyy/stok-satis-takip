@@ -1,0 +1,23 @@
+<!doctype html><html lang="tr"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; img-src data:; style-src 'unsafe-inline'">
+<title>Gallus Mama POS • Kamera ve kayıt</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eef3f5;color:#18333d;font:14px Segoe UI}header{background:#0e303b;color:white;padding:15px 22px;display:flex;align-items:center;gap:18px}header b{font-size:19px}#state{color:#7eedcd}main{display:grid;grid-template-columns:315px 1fr;gap:20px;padding:18px}aside,article{background:white;padding:18px;border-radius:14px}aside{max-height:calc(100vh - 92px);overflow:auto}article{min-width:0}h2{margin:0 0 12px;font-size:17px}small{color:#52707c}label{display:block;margin:8px 0;font-size:13px}input,select,button{font:inherit;padding:8px;border:1px solid #b8cbd0;border-radius:7px;width:100%;margin-top:4px}input[type=checkbox]{width:auto}button{width:auto;background:#e6f2f3;color:#164854;cursor:pointer;border:0;font-weight:600}button:hover{background:#cae7e5}#save{width:100%;background:#06766a;color:white;margin:12px 0}summary{cursor:pointer;padding:9px 0;font-weight:600}#preview{aspect-ratio:16/9;background:#142e38;display:grid;place-items:center;border-radius:10px;color:#c1d6dc;overflow:hidden}img{width:100%}#warning,#err{color:#ab421b}#list{max-height:230px;overflow:auto}#list div{padding:7px;border-bottom:1px solid #e5eeee}#list button{margin-left:10px}.row{display:flex;align-items:center;gap:10px;justify-content:space-between;margin:10px 0}#disk{overflow-wrap:anywhere}#archive{margin-top:18px}#live{max-width:860px;margin:auto}
+</style>
+<header><b>Gallus Mama POS</b> Kamera <span id="state">Hazırlanıyor…</span></header>
+<main><aside><h2>Tapo C200</h2><small>Bir kez kaydedin. POS açıldığında izleme ve kayıt kendiliğinden başlar.</small>
+<label>Yerel IP adresi<input id="host" autocomplete="off"></label>
+<label>Kamera kullanıcısı<input id="user" autocomplete="off"></label>
+<label>Kamera parolası<input id="pass" type="password" autocomplete="new-password"></label>
+<small>Tapo uygulamasındaki DVR/NAS kamera hesabını kullanın.</small>
+<label>Görüntü<select id="stream"><option value="stream1">Ana akış · stream1</option><option value="stream2">Alt akış · stream2</option></select></label>
+<label>Kayıt klasörü<input id="Arşiv"></label><button id="folder">Klasör seç</button>
+<details><summary>Temizlik saatleri ve bölgeler</summary><section id="clean"></section></details>
+<details><summary>Kapı, raf ve poşet algılama</summary><small>800 × 450 görüntüde x,y,en,boy</small><section id="regions"></section></details>
+<label><input id="wa" type="checkbox"> WhatsApp uyarıları · API gerekli</label>
+<div id="err"></div><button id="save">Kaydet ve bağlan</button></aside>
+<article><div id="live"><div class="row"><b id="count">Bugünkü girişler</b><button id="toggle">Kaydı duraklat</button></div>
+<div id="preview"><span id="empty">Kamera bağlantısı bekleniyor</span><img hidden alt="Canlı kamera"></div>
+<div class="row"><small id="disk"></small><button id="refresh">Arşivi yenile</button></div><div id="warning"></div>
+<div id="archive"><h2>Olaylar ve kayıtlar</h2><input id="search" placeholder="Tarih, saat, ziyaret veya olay ara"><div id="list"></div></div></div></article></main>
+<script src="video-renderer.js"></script></html>

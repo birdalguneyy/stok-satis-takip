@@ -30,3 +30,37 @@ with tempfile.TemporaryDirectory() as tmp:
   send(p,stamp(t))
   assert m.call_count==2 and m.call_args.kwargs['json']['video']['caption']==stamp(t)
 print('OK - 30 s, 150 frames, POS, track, mock')
+import bakim as b
+with tempfile.TemporaryDirectory() as tmp:
+ d=Path(tmp)
+ old,new,other,replaced=[b.media(d,'.mkv') for _ in range(4)]
+ for f in [old,new,other,replaced]:f.write_bytes(b'test')
+ for f in [old,replaced]:b.own(d,f)
+ replaced.write_bytes(b'backup')
+ now=time.time()
+ with patch('time.time',return_value=now+10):b.own(d,new)
+ b.prune(d,now+72*3600+1)
+ assert not old.exists() and new.exists() and other.exists() and replaced.exists()
+ e=b.Evidence(d);a=np.zeros((450,800),np.uint8)
+ e.update(a,now);a[330:350,200:260]=255
+ for i in range(1,100):e.update(a,now+i)
+ assert json.loads((d/'evidence.json').read_text())['dirt']
+ a[:]=255;e.update(a,now+101)
+ evidence=json.loads((d/'evidence.json').read_text())
+ assert not evidence['dirt'] and all(evidence['motion'])
+ p=d/'sample.mp4'
+ encode(frames,t,p)
+ stop=MagicMock();stop.is_set.side_effect=lambda:False
+ class Once:
+  done=False
+  def is_set(self):return self.done
+  def wait(self,s):self.done=True
+ folder=d/'video';folder.mkdir()
+ q=queue.Queue()
+ b.record(str(p),folder,d,Once(),q)
+ assert q.empty(),list(q.queue)
+ archive=next(folder.glob('*.mkv'))
+ def read(f):
+  with b.av.open(str(f)) as src:return [a.to_ndarray(format='gray').tobytes() for a in src.decode(video=0)]
+ assert read(p)==read(archive) and len(read(archive))==150
+ print('retention, evidence, 150 identical frames OK')

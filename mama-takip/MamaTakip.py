@@ -1,3 +1,4 @@
+import bakim
 import os, time, json, sys, threading, subprocess, queue, winsound
 from datetime import datetime,timezone,timedelta
 from pathlib import Path
@@ -74,9 +75,9 @@ def camera(cfg,out,stop):
  low=np.array(zone('HSV alt'));high=np.array(zone('HSV üst'))
  def log(t,n,msg,file=''):out.put(('log',[stamp(t),str(n),msg,str(file)]))
  def finish(e,frames,result):
-  t,n=e[:2];file=path/(str(int(t*1000))+'-'+str(n)+'.mp4')
-  try:encode(frames,t,file)
-  except Exception:log(t,n,result+' • klip eksik');return
+  t,n=e[:2];file=bakim.media(path,'.mp4')
+  try:encode(frames,t,file);bakim.own(D,file)
+  except Exception:bakim.own(D,file);log(t,n,result+' • klip eksik');return
   log(t,n,result,file)
   if cfg['WhatsApp'] and result.startswith('Satış bulunamadı'):
    try:send(file,stamp(t)+' TSİ • '+result);log(t,n,'WhatsApp API kabul etti',file)
@@ -95,6 +96,10 @@ def camera(cfg,out,stop):
      f=D/('alert-'+str(time.time_ns())+'.txt');tmp=f.with_suffix('.tmp')
      tmp.write_text(stamp(t)+'  '+result,encoding='utf8');tmp.replace(f)
    threading.Thread(target=finish,args=(e,frames,result),daemon=True).start()
+ evidence=bakim.Evidence(D)
+ done=threading.Event()
+ if cfg['Kayıt']:
+  rec=threading.Thread(target=bakim.record,args=(cfg['Akış'],path,D,done,out),daemon=True);rec.start()
  cap=None
  try:
   while not stop.is_set():
@@ -112,14 +117,8 @@ def camera(cfg,out,stop):
     while ring and now-ring[0][0]>16:ring.popleft()
     for e in pending:
      if now<=e[0]+15.4:e[4].append((now,jpg))
-    if cfg['Kayıt']:
-     key=stamp(now)[:16].replace(':','-')
-     if key!=segment:
-      if rec:rec.release()
-      segment=key;rec=cv.VideoWriter(str(path/(key+'-'+str(time.time_ns())+'.avi')),cv.VideoWriter_fourcc(*'MJPG'),5,(800,450))
-      if not rec.isOpened():raise IOError()
-     rec.write(img)
     gray=cv.cvtColor(img,cv.COLOR_BGR2GRAY)
+    evidence.update(gray,now)
     patch=cv.GaussianBlur(gray[sy:sy+sh,sx:sx+sw],(9,9),0)
     rects,_=hog.detectMultiScale(cv.resize(gray,(560,315)),winStride=(8,8),scale=1.08)
     tracks=[a for a in tracks if now-a.last<2]
@@ -155,7 +154,8 @@ def camera(cfg,out,stop):
  except Exception as ex:out.put(('status','Ayar / kayıt hatası • '+type(ex).__name__))
  finally:
   if cap:cap.release()
-  if rec:rec.release()
+  done.set()
+  if rec:rec.join(14)
   for e in pending:log(e[0],e[1],'İnceleme yarım kaldı')
 def ui():
  D.mkdir(exist_ok=True)
@@ -213,6 +213,12 @@ def ui():
  ttk.Button(panel,text='İzlemeyi başlat',command=start).pack(fill='x',pady=8)
  ttk.Button(panel,text='Durdur',command=stop.set).pack(fill='x')
  ttk.Button(panel,text='Uyarıyı kapat',command=lambda:status.set('İzleniyor')).pack(fill='x',pady=6)
+ ttk.Button(panel,text='Temizlik ayarları',command=lambda:bakim.settings(root,D)).pack(fill='x')
+ def cleanup():
+  try:bakim.prune(D,time.time())
+  except Exception:status.set('Arşiv temizliği başarısız')
+  root.after(300000,cleanup)
+ cleanup()
  last=0
  def tick():
   nonlocal last

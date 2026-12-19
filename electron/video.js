@@ -105,7 +105,7 @@ module.exports.attach=function(main){
     fs.writeFileSync(file+'.tmp',safeStorage.encryptString(JSON.stringify(next)));fs.renameSync(file+'.tmp',file);
     fs.writeFileSync(path.join(dir,'temizlik.json'),JSON.stringify(setup));
     c=next;record=true;change();
-    fetch('http://127.0.0.1:18429/api/camera/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:true,host:c.host,username:c.user,password:c.pass,record_stream:'/'+c.stream})}).catch(()=>{});
+    fetch('http://127.0.0.1:18429/api/camera/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:true,host:c.host,username:c.user,password:c.pass,record_stream:'/'+c.stream,recording_dir:c['Arşiv'],motion_record_duration_seconds:180})}).catch(()=>{});
     return {host:c.host,stream:c.stream};
    }
    if(action==='toggle'){record=!record;change()}

@@ -85,12 +85,19 @@ def main() -> None:
                 lim = int((qs.get("limit") or ["80"])[0])
                 self._send_json(200, {"ok": True, "profiles": engine.list_customer_profiles(limit=lim)})
                 return
+            if p == "/api/camera/top-customers":
+                lim = int((qs.get("limit") or ["20"])[0])
+                self._send_json(200, {"ok": True, "top_customers": engine.list_top_customers(limit=lim)})
+                return
             if p == "/api/camera/pos-prompts":
                 inc = str((qs.get("all") or ["0"])[0]) == "1"
+                st = engine.get_daily_stats()
                 self._send_json(200, {
                     "ok": True,
                     "prompts": engine.get_pos_prompts(include_resolved=inc),
-                    "stats": engine.get_daily_stats(),
+                    "stats": st,
+                    "continuous_alarm_active": bool(st.get("continuous_alarm_active")),
+                    "continuous_alarm_reason": st.get("continuous_alarm_reason") or "",
                 })
                 return
             if p == "/api/camera/events":
@@ -155,6 +162,21 @@ def main() -> None:
                 return
             if p == "/api/camera/auto-discover":
                 self._send_json(200, engine.discover_scene_now())
+                return
+            if p == "/api/camera/alarm/stop":
+                res = engine.stop_continuous_alarm(resolved_by=str(body.get("resolved_by") or "Çalışan"))
+                self._send_json(200, res)
+                return
+            if p == "/api/camera/clean-reference":
+                self._send_json(200, engine.capture_clean_reference())
+                return
+            if p == "/api/camera/screenshot":
+                ss = engine.capture_evidence_screenshots(
+                    label=str(body.get("label") or "MANUEL SS"),
+                    customer_label=str(body.get("customer_label") or "Kasiyer Kaydi"),
+                    shelf_name=str(body.get("shelf_name") or "Magaza"),
+                )
+                self._send_json(200, {"ok": bool(ss.get("annotated_rel")), **ss})
                 return
             if p == "/api/camera/pos-prompts/resolve":
                 res = engine.resolve_pos_prompt(

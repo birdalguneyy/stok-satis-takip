@@ -78,7 +78,8 @@ class CameraAdapter {
           rtspPort: 554,
           username: String(parsed.user || '').trim(),
           password: String(parsed.pass || ''),
-          streamPath: '/' + String(parsed.stream || 'stream1').replace(/^\/+/, '')
+          streamPath: '/' + String(parsed.stream || 'stream1').replace(/^\/+/, ''),
+          recordingDir: String(parsed['Arşiv'] || '').trim()
         };
       }
     } catch (_) {}
@@ -109,6 +110,8 @@ class CameraAdapter {
           username: creds.username || '',
           password: creds.password || '',
           record_stream: creds.streamPath || '/stream1',
+          recording_dir: creds.recordingDir || undefined,
+          motion_record_duration_seconds: 180,
           camera_model: 'Tapo TC71',
           camera_name: (this.settingsStore && this.settingsStore.get('cameraName')) || 'Tapo Kamera'
         })

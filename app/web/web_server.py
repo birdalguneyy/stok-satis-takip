@@ -4637,6 +4637,48 @@ def api_tapo_customer_profiles():
     return jsonify({"ok": True, "profiles": _tapo_guardian.list_customer_profiles(limit=limit)})
 
 
+@app.route("/api/camera/top-customers", methods=["GET"])
+def api_tapo_top_customers():
+    denied = enforce_permission("report:view", "TAPO_TOP_CUSTOMERS")
+    if denied:
+        return denied
+    limit = request.args.get("limit", default=20, type=int)
+    return jsonify({"ok": True, "top_customers": _tapo_guardian.list_top_customers(limit=limit)})
+
+
+@app.route("/api/camera/alarm/stop", methods=["POST"])
+def api_tapo_alarm_stop():
+    if not session.get("user_id") and not request.headers.get("X-Device-Id"):
+        denied = enforce_permission("sale:create", "TAPO_ALARM_STOP")
+        if denied:
+            return denied
+    data = request.get_json(silent=True) or {}
+    return jsonify(_tapo_guardian.stop_continuous_alarm(resolved_by=str(data.get("resolved_by") or "Çalışan")))
+
+
+@app.route("/api/camera/clean-reference", methods=["POST"])
+def api_tapo_clean_reference():
+    denied = enforce_permission("report:view", "TAPO_CLEAN_REFERENCE")
+    if denied:
+        return denied
+    return jsonify(_tapo_guardian.capture_clean_reference())
+
+
+@app.route("/api/camera/screenshot", methods=["POST"])
+def api_tapo_manual_screenshot():
+    if not session.get("user_id") and not request.headers.get("X-Device-Id"):
+        denied = enforce_permission("sale:create", "TAPO_MANUAL_SS")
+        if denied:
+            return denied
+    data = request.get_json(silent=True) or {}
+    ss = _tapo_guardian.capture_evidence_screenshots(
+        label=str(data.get("label") or "MANUEL SS"),
+        customer_label=str(data.get("customer_label") or "Kasiyer Kaydi"),
+        shelf_name=str(data.get("shelf_name") or "Magaza"),
+    )
+    return jsonify({"ok": bool(ss.get("annotated_rel")), **ss})
+
+
 @app.route("/api/camera/pos-prompts", methods=["GET"])
 def api_tapo_pos_prompts():
     # Kasiyer POS ekranı canlı yoklama uç noktası (giriş yapmış her POS kullanıcısı erişebilir)
@@ -4645,10 +4687,13 @@ def api_tapo_pos_prompts():
         if denied:
             return denied
     inc = request.args.get("all", default="0") == "1"
+    st = _tapo_guardian.get_daily_stats()
     return jsonify({
         "ok": True,
         "prompts": _tapo_guardian.get_pos_prompts(include_resolved=inc),
-        "stats": _tapo_guardian.get_daily_stats(),
+        "stats": st,
+        "continuous_alarm_active": bool(st.get("continuous_alarm_active")),
+        "continuous_alarm_reason": st.get("continuous_alarm_reason") or "",
     })
 
 

@@ -141,14 +141,26 @@ class StaffReIDBank:
             if isinstance(raw, list):
                 loaded: List[Dict[str, Any]] = []
                 for item in raw:
-                    if not isinstance(item, dict) or not item.get("embedding"):
+                    if not isinstance(item, dict) or (not item.get("embedding") and not item.get("embeddings")):
+                        continue
+                    gallery = item.get("embeddings")
+                    if not isinstance(gallery, list) or not gallery:
+                        gallery = [item["embedding"]]
+                    clean_gallery = [
+                        [float(x) for x in g]
+                        for g in gallery[:8]
+                        if isinstance(g, list) and len(g) > 10
+                    ]
+                    if not clean_gallery:
                         continue
                     loaded.append({
                         "id": str(item.get("id") or f"staff_{uuid.uuid4().hex[:8]}"),
                         "name": str(item.get("name") or "Çalışan")[:60],
                         "role": str(item.get("role") or "personel")[:40],
-                        "embedding": [float(x) for x in item["embedding"]],
-                        "samples": int(item.get("samples") or 1),
+                        "embedding": clean_gallery[0],
+                        "embeddings": clean_gallery,
+                        "photo_rel": item.get("photo_rel") or None,
+                        "samples": int(item.get("samples") or len(clean_gallery)),
                         "created_at": item.get("created_at") or "",
                         "last_seen_at": item.get("last_seen_at") or "",
                     })
@@ -172,6 +184,8 @@ class StaffReIDBank:
                 "name": p["name"],
                 "role": p["role"],
                 "samples": p["samples"],
+                "poses_stored": len(p.get("embeddings") or [p.get("embedding")]),
+                "photo_rel": p.get("photo_rel"),
                 "created_at": p.get("created_at", ""),
                 "last_seen_at": p.get("last_seen_at", ""),
             }
@@ -187,6 +201,7 @@ class StaffReIDBank:
         role: str = "personel",
         timestamp: str = "",
         staff_id: Optional[str] = None,
+        photo_rel: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         vec = embedding if embedding is not None else extract_person_embedding(crop_bgr)
         if vec is None:
@@ -196,9 +211,10 @@ class StaffReIDBank:
         if norm < 1e-6:
             return None
         vec = vec / norm
+        vec_list = [round(float(x), 6) for x in vec]
 
         clean_name = str(name or "Çalışan").strip()[:60] or "Çalışan"
-        # Aynı isim veya ID varsa güncelle (EMA ile birleştir)
+        # Aynı isim veya ID varsa çoklu-açı hafıza galerisine ekle (max 8 farklı açı/ışık vektörü)
         for p in self._profiles:
             if (staff_id and p["id"] == staff_id) or (p["name"].lower() == clean_name.lower() and not staff_id):
                 old_v = np.array(p["embedding"], dtype=np.float32)
@@ -209,6 +225,14 @@ class StaffReIDBank:
                 if mn > 1e-6:
                     merged = merged / mn
                 p["embedding"] = [round(float(x), 6) for x in merged]
+                gallery = list(p.get("embeddings") or [p["embedding"]])
+                # Yeterince farklı bir açı/kıyafetse yeni poz olarak hafızaya ekle
+                max_sim = max(cosine_similarity(vec, np.array(g, dtype=np.float32)) for g in gallery)
+                if max_sim < 0.94 or len(gallery) < 3:
+                    gallery.append(vec_list)
+                    p["embeddings"] = gallery[-8:]
+                if photo_rel:
+                    p["photo_rel"] = photo_rel
                 p["samples"] = n + 1
                 p["last_seen_at"] = timestamp or p.get("last_seen_at", "")
                 self._save()
@@ -217,6 +241,8 @@ class StaffReIDBank:
                     "name": p["name"],
                     "role": p["role"],
                     "samples": p["samples"],
+                    "poses_stored": len(p.get("embeddings") or [p["embedding"]]),
+                    "photo_rel": p.get("photo_rel"),
                     "updated": True,
                 }
 
@@ -224,7 +250,9 @@ class StaffReIDBank:
             "id": staff_id or f"staff_{uuid.uuid4().hex[:8]}",
             "name": clean_name,
             "role": str(role or "personel")[:40],
-            "embedding": [round(float(x), 6) for x in vec],
+            "embedding": vec_list,
+            "embeddings": [vec_list],
+            "photo_rel": photo_rel,
             "samples": 1,
             "created_at": timestamp,
             "last_seen_at": timestamp,
@@ -236,6 +264,8 @@ class StaffReIDBank:
             "name": new_prof["name"],
             "role": new_prof["role"],
             "samples": 1,
+            "poses_stored": 1,
+            "photo_rel": photo_rel,
             "updated": False,
         }
 
@@ -254,18 +284,20 @@ class StaffReIDBank:
         timestamp: str = "",
         auto_adapt: bool = True,
     ) -> Tuple[Optional[Dict[str, Any]], float]:
-        """Verilen görünüm vektörünü kayıtlı çalışanlarla karşılaştırır."""
+        """Verilen görünüm vektörünü kayıtlı çalışanların tüm çoklu-açı hafıza galerisiyle karşılaştırır."""
         if embedding is None or not self._profiles:
             return None, 0.0
 
         best_prof: Optional[Dict[str, Any]] = None
         best_score = 0.0
         for p in self._profiles:
-            pv = np.array(p["embedding"], dtype=np.float32)
-            score = cosine_similarity(embedding, pv)
-            if score > best_score:
-                best_score = score
-                best_prof = p
+            gallery = p.get("embeddings") or [p["embedding"]]
+            for g in gallery:
+                pv = np.array(g, dtype=np.float32)
+                score = cosine_similarity(embedding, pv)
+                if score > best_score:
+                    best_score = score
+                    best_prof = p
 
         if best_prof is not None and best_score >= self.similarity_threshold:
             if timestamp:
@@ -451,6 +483,34 @@ class CustomerProfileBank:
         items = sorted(self._profiles, key=lambda x: str(x.get("last_seen_at") or ""), reverse=True)
         return [self._public_view(p) for p in items[: max(1, min(int(limit or 80), 300))]]
 
+    def list_top_customers(self, limit: int = 20) -> List[Dict[str, Any]]:
+        """En çok gelen müşterileri ziyaret sayısı, toplam harcama ve fiş adedine göre sıralar."""
+        ranked = sorted(
+            self._profiles,
+            key=lambda x: (
+                int(x.get("visit_count") or 0),
+                float(x.get("total_spent") or 0.0),
+                int(x.get("receipt_count") or 0),
+            ),
+            reverse=True,
+        )[: max(1, min(int(limit or 20), 100))]
+        out: List[Dict[str, Any]] = []
+        for idx, p in enumerate(ranked, start=1):
+            v = self._public_view(p)
+            vc = int(v.get("visit_count") or 0)
+            if vc >= 10:
+                tier = "🥇 VIP Müşteri"
+            elif vc >= 5:
+                tier = "🥈 Sadık Müşteri"
+            elif vc >= 2:
+                tier = "🥉 Düzenli Müşteri"
+            else:
+                tier = "👤 Yeni Müşteri"
+            v["rank"] = idx
+            v["loyalty_tier"] = tier
+            out.append(v)
+        return out
+
 
 # ----------------------------------------------------------------------
 # OTOMATİK SAHNE, KAPI, ZEMİN, MASA, RAF & ÜRÜN ALGILAYICI
@@ -471,8 +531,25 @@ class AutoSceneLayoutDetector:
         self._foot_pts: List[Tuple[float, float]] = []
         self._last_discovery_epoch: float = 0.0
         self._prev_clean_gray: Optional[np.ndarray] = None
+        self._clean_ref_bgr: Optional[np.ndarray] = None
         self._cleaning_energy: Dict[str, float] = {"floor": 0.0, "tables": 0.0, "outside": 0.0}
+        self._cleaning_coverage: Dict[str, np.ndarray] = {
+            "floor": np.zeros((4, 6), dtype=np.float32),
+            "tables": np.zeros((4, 6), dtype=np.float32),
+            "outside": np.zeros((4, 6), dtype=np.float32),
+        }
+        self._zone_cleanliness: Dict[str, float] = {"floor": 95.0, "tables": 95.0, "outside": 95.0}
+        self._debris_spots: Dict[str, int] = {"floor": 0, "tables": 0, "outside": 0}
         self._last_cleaned_at: Dict[str, Optional[str]] = {"floor": None, "tables": None, "outside": None}
+        self._cleaning_verified: Dict[str, bool] = {"floor": False, "tables": False, "outside": False}
+        self._environment_alerts: List[str] = []
+
+    def set_clean_reference(self, frame_bgr: np.ndarray) -> None:
+        """Temiz ortam referans karesini kaydeder (döküntü, dağınıklık ve leke tespiti için)."""
+        self._clean_ref_bgr = frame_bgr.copy()
+        self._zone_cleanliness = {"floor": 100.0, "tables": 100.0, "outside": 100.0}
+        self._debris_spots = {"floor": 0, "tables": 0, "outside": 0}
+        self._environment_alerts = []
 
     def record_track_boundary_point(self, cx_norm: float, cy_norm: float) -> None:
         """İnsanların ilk belirdiği veya kaybolduğu kenar noktalarından kapı konumunu öğrenir."""
@@ -736,9 +813,22 @@ class AutoSceneLayoutDetector:
                 self._product_baselines[pid] = cur_patch
         return taken
 
-    def update_cleaning_activity(self, gray_frame: np.ndarray, *, timestamp_str: str = "") -> Dict[str, Any]:
-        """Zemin, masa ve dış giriş bölgelerindeki süpürme/silme hareketlerini otomatik algılar."""
+    def update_cleaning_activity(
+        self,
+        gray_frame: np.ndarray,
+        *,
+        frame_bgr: Optional[np.ndarray] = None,
+        timestamp_str: str = "",
+    ) -> Dict[str, Any]:
+        """Gelişmiş ortam temizliği ve temizlik hareketi algılayıcı:
+        - Zemin, masa ve dış girişte süpürme/silme kapsama alanını (6x4 alt ızgara) ölçer.
+        - Temiz referansa göre zeminde/masada kalan döküntü, çöp, mama dağılması veya dağınıklığı tespit eder.
+        - Genel Ortam Temizlik Puanı (0-100) ve temizlik doğrulaması üretir.
+        """
         h, w = gray_frame.shape[:2]
+        if frame_bgr is not None and self._clean_ref_bgr is None:
+            self._clean_ref_bgr = frame_bgr.copy()
+
         if self._prev_clean_gray is None or self._prev_clean_gray.shape != gray_frame.shape:
             self._prev_clean_gray = gray_frame.copy()
             return self.get_cleaning_summary()
@@ -747,36 +837,101 @@ class AutoSceneLayoutDetector:
         self._prev_clean_gray = gray_frame.copy()
 
         zone_map = {
-            "floor": self.auto_floor_zone,
-            "tables": self.auto_table_zones[0] if self.auto_table_zones else None,
-            "outside": self.auto_outside_zone,
+            "floor": ("Zemin", self.auto_floor_zone),
+            "tables": ("Masalar", self.auto_table_zones[0] if self.auto_table_zones else None),
+            "outside": ("Dış Giriş", self.auto_outside_zone),
         }
         active_now: List[str] = []
-        for key, z in zone_map.items():
+        alerts: List[str] = []
+
+        for key, (label, z) in zone_map.items():
             if not z:
                 continue
             x1 = max(0, int(z["x"] * w))
             y1 = max(0, int(z["y"] * h))
             x2 = min(w, int((z["x"] + z["w"]) * w))
             y2 = min(h, int((z["y"] + z["h"]) * h))
-            if x2 <= x1 + 4 or y2 <= y1 + 4:
+            if x2 <= x1 + 6 or y2 <= y1 + 6:
                 continue
-            ratio = float(np.mean(diff[y1:y2, x1:x2] > 18))
-            if 0.03 <= ratio <= 0.55:
-                self._cleaning_energy[key] = min(100.0, self._cleaning_energy[key] + ratio * 45.0)
-                active_now.append(key)
-            else:
-                self._cleaning_energy[key] = max(0.0, self._cleaning_energy[key] * 0.92)
-            if self._cleaning_energy[key] >= 25.0 and timestamp_str:
-                self._last_cleaned_at[key] = timestamp_str
 
+            roi_diff = diff[y1:y2, x1:x2]
+            ratio = float(np.mean(roi_diff > 18))
+
+            # 1) Süpürme / silme hareketi ve kapsama (coverage) ızgarası
+            cov = self._cleaning_coverage[key]
+            if 0.03 <= ratio <= 0.60:
+                self._cleaning_energy[key] = min(100.0, self._cleaning_energy[key] + ratio * 55.0)
+                active_now.append(key)
+                cell_motion = cv2.resize((roi_diff > 18).astype(np.float32), (6, 4), interpolation=cv2.INTER_AREA)
+                cov[:] = np.clip(cov + (cell_motion > 0.06).astype(np.float32) * 0.45, 0.0, 1.0)
+            else:
+                self._cleaning_energy[key] = max(0.0, self._cleaning_energy[key] * 0.94)
+                cov[:] = np.clip(cov * 0.992, 0.0, 1.0)
+
+            cov_pct = float(np.mean(cov >= 0.45)) * 100.0
+            if self._cleaning_energy[key] >= 22.0 and cov_pct >= 18.0:
+                self._cleaning_verified[key] = True
+                if timestamp_str:
+                    self._last_cleaned_at[key] = timestamp_str
+
+            # 2) Ortam temizliği / döküntü / dağınıklık analizi (sakin karede referansa göre)
+            if frame_bgr is not None and self._clean_ref_bgr is not None and ratio < 0.04:
+                ref_resized = (
+                    self._clean_ref_bgr
+                    if self._clean_ref_bgr.shape[:2] == (h, w)
+                    else cv2.resize(self._clean_ref_bgr, (w, h))
+                )
+                ref_roi = cv2.GaussianBlur(ref_resized[y1:y2, x1:x2], (5, 5), 0)
+                cur_roi = cv2.GaussianBlur(frame_bgr[y1:y2, x1:x2], (5, 5), 0)
+                # Aydınlanma normalize fark (gölge/güneş değişimini eler, fiziksel döküntü/çöp/lekeyi tutar)
+                ref_f = ref_roi.astype(np.float32) - np.mean(ref_roi, axis=(0, 1), keepdims=True)
+                cur_f = cur_roi.astype(np.float32) - np.mean(cur_roi, axis=(0, 1), keepdims=True)
+                clutter_map = np.mean(np.abs(cur_f - ref_f), axis=2)
+                clutter_mask = (clutter_map > 26.0).astype(np.uint8) * 255
+                clutter_ratio = float(np.mean(clutter_mask > 0))
+                cnts, _ = cv2.findContours(clutter_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                spots = sum(1 for c in cnts if 12 <= cv2.contourArea(c) <= 1800)
+                self._debris_spots[key] = int(spots)
+
+                # Temizlik puanı (100 = tertemiz, döküntü ve lekeler puan düşürür)
+                penalty = min(85.0, clutter_ratio * 240.0 + spots * 4.5)
+                score = round(max(10.0, min(100.0, 100.0 - penalty)), 1)
+                self._zone_cleanliness[key] = round(0.75 * self._zone_cleanliness[key] + 0.25 * score, 1)
+                if self._zone_cleanliness[key] < 72.0:
+                    alerts.append(f"{label} temizlik/dağınıklık kontrolü gerekli (%{self._zone_cleanliness[key]:.0f} · {spots} nokta)")
+
+        self._environment_alerts = alerts
         return {
             **self.get_cleaning_summary(),
             "active_zones": active_now,
         }
 
     def get_cleaning_summary(self) -> Dict[str, Any]:
+        env_score = round(
+            self._zone_cleanliness["floor"] * 0.50
+            + self._zone_cleanliness["tables"] * 0.30
+            + self._zone_cleanliness["outside"] * 0.20,
+            1,
+        )
+        if env_score >= 88.0:
+            grade = "✨ Mükemmel (Tertemiz)"
+        elif env_score >= 74.0:
+            grade = "✅ Temiz / İyi"
+        elif env_score >= 58.0:
+            grade = "⚠️ Kontrol Gerekli"
+        else:
+            grade = "🧹 Kirli / Dağınık — Temizlik Gerekli"
         return {
+            "environment_cleanliness_score": env_score,
+            "environment_grade": grade,
+            "environment_alerts": list(self._environment_alerts),
+            "zone_cleanliness": dict(self._zone_cleanliness),
+            "debris_spots": dict(self._debris_spots),
+            "coverage_pct": {
+                k: round(float(np.mean(v >= 0.45)) * 100.0, 1)
+                for k, v in self._cleaning_coverage.items()
+            },
+            "cleaning_verified": dict(self._cleaning_verified),
             "floor_cleaning_score": round(self._cleaning_energy["floor"], 1),
             "tables_cleaning_score": round(self._cleaning_energy["tables"], 1),
             "outside_cleaning_score": round(self._cleaning_energy["outside"], 1),

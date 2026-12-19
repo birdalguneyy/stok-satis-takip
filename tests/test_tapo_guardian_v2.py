@@ -280,6 +280,53 @@ class TapoGuardianV2Tests(unittest.TestCase):
         escalated = self.engine.evaluate_pending_pickups(now_epoch=2050.0)
         self.assertTrue(any(ev.get("kind") == "product_stolen_alarm" and ev.get("beep_count") == 3 for ev in escalated))
         self.assertTrue(any(a.get("kind") == "product_stolen_alarm" for a in self.alerts))
+        # Continuous alarm should now be active until stopped!
+        self.assertTrue(self.engine.get_status()["continuous_alarm_active"])
+        stop_res = self.engine.stop_continuous_alarm(resolved_by="Test")
+        self.assertTrue(stop_res["was_active"])
+        self.assertFalse(self.engine.get_status()["continuous_alarm_active"])
+
+    def test_v120_evidence_ss_top_customers_3min_rec_and_cleanliness(self) -> None:
+        # 1) Default 3-minute (180s) motion recording
+        self.assertAlmostEqual(self.engine.get_status()["motion_record_duration_seconds"], 180.0)
+
+        # 2) HD Evidence SS + person crop
+        frame = np.full((360, 640, 3), 110, dtype=np.uint8)
+        frame[80:260, 200:340] = (40, 170, 220)
+        self.engine.process_bgr_frame(frame, now_epoch=3000.0)
+        ss = self.engine.capture_evidence_screenshots(
+            label="HIRSIZLIK TEST",
+            customer_label="CUST-0001",
+            shelf_name="Ana Raf",
+            person_box=(100, 40, 70, 90),
+        )
+        self.assertIsNotNone(ss["annotated_rel"])
+        self.assertIsNotNone(ss["person_crop_rel"])
+        self.assertTrue((self.engine.storage_dir / ss["annotated_rel"]).is_file())
+        self.assertTrue((self.engine.storage_dir / ss["person_crop_rel"]).is_file())
+
+        # 3) Multi-pose staff memory + thumbnail saved
+        ok1, _, p1 = self.engine.enroll_staff_from_bgr(name="Zeynep", crop_bgr=_make_person_crop((30, 180, 30), (20, 20, 20)))
+        ok2, _, p2 = self.engine.enroll_staff_from_bgr(name="Zeynep", crop_bgr=_make_person_crop((20, 150, 50), (30, 30, 40)))
+        self.assertTrue(ok1 and ok2)
+        self.assertGreaterEqual(p2["poses_stored"], 2)
+        self.assertIsNotNone(p2["photo_rel"])
+
+        # 4) Top customers ranking
+        bank = self.engine._customer_bank
+        c1 = bank.identify_or_create(extract_person_embedding(_make_person_crop((200, 20, 20), (30, 30, 30))), timestamp="2026-12-19 10:00:00")
+        c2 = bank.identify_or_create(extract_person_embedding(_make_person_crop((20, 20, 200), (200, 200, 20))), timestamp="2026-12-19 10:05:00")
+        for _ in range(5):
+            bank.increment_visit(c2["id"], timestamp="2026-12-19 11:00:00")
+        top = self.engine.list_top_customers(limit=5)
+        self.assertEqual(top[0]["id"], c2["id"])
+        self.assertEqual(top[0]["rank"], 1)
+        self.assertIn("Sadık", top[0]["loyalty_tier"])
+
+        # 5) Environment cleanliness & clean reference
+        ref_res = self.engine.capture_clean_reference()
+        self.assertTrue(ref_res["ok"])
+        self.assertGreaterEqual(ref_res["cleaning"]["environment_cleanliness_score"], 95.0)
 
 
 if __name__ == "__main__":

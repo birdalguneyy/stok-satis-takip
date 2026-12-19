@@ -187,9 +187,28 @@ class TapoGuardianEngine:
         self._last_error: Optional[str] = None
         self._latest_jpeg: Optional[bytes] = None
         self._latest_frame_bgr: Any = None
+        self._latest_full_frame_bgr: Any = None
         self._active_motion_session: Optional[Dict[str, Any]] = None
         self._last_alarm_beep_epoch: float = 0.0
         self._last_cleanup_epoch: float = 0.0
+
+        # Sürekli çalan hırsızlık sireni kontrolü (çalışan susturana kadar devamlı çalar)
+        self._continuous_alarm_active: bool = False
+        self._continuous_alarm_reason: str = ""
+        self._continuous_alarm_id: Optional[str] = None
+        self._continuous_alarm_started_at: Optional[str] = None
+        self._continuous_alarm_stop = threading.Event()
+        self._continuous_alarm_thread: Optional[threading.Thread] = None
+
+        # Seçili kayıt klasörü yapılandırılmışsa onu kullan
+        custom_dir = str(self._config.get("recording_dir") or "").strip()
+        if custom_dir:
+            try:
+                cand = Path(custom_dir)
+                cand.mkdir(parents=True, exist_ok=True)
+                self.storage_dir = cand
+            except Exception:
+                pass
 
         # Shelf ROI tracking state (zone_id -> dict)
         self._shelf_states: Dict[str, Dict[str, Any]] = {}
@@ -207,6 +226,8 @@ class TapoGuardianEngine:
             "record_stream": "/stream1",
             "analysis_stream": "/stream2",
             "record_to_pc": True,
+            "recording_dir": "",
+            "motion_record_duration_seconds": 180.0,
             "motion_detection_enabled": True,
             "shelf_guard_enabled": True,
             "customer_counting_enabled": True,
@@ -216,6 +237,7 @@ class TapoGuardianEngine:
             "auto_scene_discovery_enabled": True,
             "ask_on_no_purchase_exit": True,
             "audible_alarm_enabled": True,
+            "continuous_theft_alarm_enabled": True,
             "unpaid_exit_instant_alarm": True,
             "employee_intervention_seconds": 25.0,
             "unbilled_alert_minutes": 5.0,
@@ -324,10 +346,26 @@ class TapoGuardianEngine:
                 "auto_scene_discovery_enabled",
                 "ask_on_no_purchase_exit",
                 "audible_alarm_enabled",
+                "continuous_theft_alarm_enabled",
                 "unpaid_exit_instant_alarm",
             ):
                 if bool_key in patch:
                     next_cfg[bool_key] = bool(patch[bool_key])
+            if "motion_record_duration_seconds" in patch and patch.get("motion_record_duration_seconds") is not None:
+                try:
+                    next_cfg["motion_record_duration_seconds"] = round(max(15.0, min(900.0, float(patch["motion_record_duration_seconds"]))), 1)
+                except (ValueError, TypeError):
+                    pass
+            if "recording_dir" in patch and patch.get("recording_dir") is not None:
+                rdir = str(patch.get("recording_dir") or "").strip()
+                if rdir and ".." not in rdir:
+                    try:
+                        rp = Path(rdir)
+                        rp.mkdir(parents=True, exist_ok=True)
+                        next_cfg["recording_dir"] = str(rp.resolve())
+                        self.storage_dir = rp
+                    except Exception:
+                        pass
             if "employee_intervention_seconds" in patch and patch.get("employee_intervention_seconds") is not None:
                 try:
                     next_cfg["employee_intervention_seconds"] = round(max(5.0, min(300.0, float(patch["employee_intervention_seconds"]))), 1)
@@ -442,6 +480,11 @@ class TapoGuardianEngine:
                 "staff_profiles_count": len(self._staff_bank.list_public()),
                 "customer_profiles_count": len(self._customer_bank.list_public(limit=300)),
                 "active_pos_prompts_count": sum(1 for p in self._pos_prompts if not p.get("resolved")),
+                "continuous_alarm_active": bool(self._continuous_alarm_active),
+                "continuous_alarm_reason": self._continuous_alarm_reason,
+                "continuous_alarm_id": self._continuous_alarm_id,
+                "continuous_alarm_started_at": self._continuous_alarm_started_at,
+                "motion_record_duration_seconds": float(self._config.get("motion_record_duration_seconds") or 180.0),
                 "unbilled_alert_minutes": float(self._config.get("unbilled_alert_minutes") or 5.0),
                 "ptz_status": self._ptz_tracker.status(),
                 "auto_layout": self._scene_detector.get_layout_summary(),
@@ -492,12 +535,144 @@ class TapoGuardianEngine:
                 "auto_layout": self._scene_detector.get_layout_summary(),
                 "staff_profiles": self._staff_bank.list_public(),
                 "customer_profiles": self._customer_bank.list_public(limit=40),
+                "top_customers": self._customer_bank.list_top_customers(limit=15),
+                "continuous_alarm_active": bool(self._continuous_alarm_active),
+                "continuous_alarm_reason": self._continuous_alarm_reason,
+                "recording_dir": str(self.storage_dir.resolve()),
+                "motion_record_duration_seconds": float(self._config.get("motion_record_duration_seconds") or 180.0),
                 "hardware_accel": dict(self._hw_info),
             }
 
     def list_customer_profiles(self, limit: int = 80) -> List[Dict[str, Any]]:
         with self._lock:
             return self._customer_bank.list_public(limit=limit)
+
+    def list_top_customers(self, limit: int = 20) -> List[Dict[str, Any]]:
+        with self._lock:
+            return self._customer_bank.list_top_customers(limit=limit)
+
+    def capture_clean_reference(self) -> Dict[str, Any]:
+        """Mevcut temiz ortam görüntüsünü referans olarak kaydeder (döküntü/dağınıklık algılama için)."""
+        with self._lock:
+            if self._latest_frame_bgr is None:
+                return {"ok": False, "message": "Henüz kamera görüntüsü yok; bağlantı kurulunca kaydedilebilir."}
+            self._scene_detector.set_clean_reference(self._latest_frame_bgr)
+            return {
+                "ok": True,
+                "message": "✨ Temiz ortam referansı kaydedildi! Artık döküntü, leke ve temizlik değişimleri buna göre ölçülecek.",
+                "cleaning": self._scene_detector.get_cleaning_summary(),
+            }
+
+    # ------------------------------------------------------------------
+    # SÜREKLİ HIRSIZLIK ALARMI (ÇALIŞAN DURDURANA KADAR DEVAMLI ÇALAR)
+    # ------------------------------------------------------------------
+    def start_continuous_alarm(self, *, reason: str, alarm_id: Optional[str] = None, max_duration_sec: float = 300.0) -> Dict[str, Any]:
+        with self._lock:
+            self._continuous_alarm_active = True
+            self._continuous_alarm_reason = str(reason or "Hırsızlık / Fişsiz Çıkış Alarmı")
+            self._continuous_alarm_id = alarm_id or f"siren_{uuid.uuid4().hex[:8]}"
+            self._continuous_alarm_started_at = get_turkey_now_str()
+            self._continuous_alarm_stop.clear()
+            already_running = bool(self._continuous_alarm_thread and self._continuous_alarm_thread.is_alive())
+            audible = bool(self._config.get("audible_alarm_enabled", True))
+            if not already_running and audible:
+                def _siren_loop() -> None:
+                    end_ep = time.time() + float(max_duration_sec)
+                    while not self._continuous_alarm_stop.is_set() and time.time() < end_ep:
+                        trigger_bip_bip_alarm(repeat=3, freq_hz=2150, duration_ms=190, pause_ms=90)
+                        if self._continuous_alarm_stop.wait(2.2):
+                            break
+                    with self._lock:
+                        if time.time() >= end_ep:
+                            self._continuous_alarm_active = False
+
+                self._continuous_alarm_thread = threading.Thread(
+                    target=_siren_loop,
+                    name="TapoContinuousTheftSiren",
+                    daemon=True,
+                )
+                self._continuous_alarm_thread.start()
+            return {
+                "ok": True,
+                "active": self._continuous_alarm_active,
+                "alarm_id": self._continuous_alarm_id,
+                "reason": self._continuous_alarm_reason,
+            }
+
+    def stop_continuous_alarm(self, *, resolved_by: str = "Çalışan") -> Dict[str, Any]:
+        with self._lock:
+            was_active = self._continuous_alarm_active
+            self._continuous_alarm_active = False
+            self._continuous_alarm_stop.set()
+            self._continuous_alarm_reason = ""
+            self._continuous_alarm_id = None
+            return {
+                "ok": True,
+                "was_active": was_active,
+                "message": f"🔇 Sürekli hırsızlık alarmı {resolved_by} tarafından susturuldu." if was_active else "Aktif sürekli alarm yok.",
+            }
+
+    # ------------------------------------------------------------------
+    # YÜKSEK ÇÖZÜNÜRLÜKLÜ KANIT EKRAN GÖRÜNTÜSÜ (SS) & KİŞİ KIRPINTISI
+    # ------------------------------------------------------------------
+    def capture_evidence_screenshots(
+        self,
+        *,
+        label: str,
+        customer_label: str = "Ziyaretçi",
+        shelf_name: str = "Mağaza",
+        person_box: Optional[Tuple[int, int, int, int]] = None,
+        dt_str: Optional[str] = None,
+    ) -> Dict[str, Optional[str]]:
+        """Tam kare üzerine kırmızı kanıt şeridi/tarih/müşteri bilgisi basılmış HD SS + kişi yakın çekim kırpıntısı kaydeder."""
+        import cv2
+        now_s = dt_str or get_turkey_now_str()
+        with self._lock:
+            src = self._latest_full_frame_bgr if self._latest_full_frame_bgr is not None else self._latest_frame_bgr
+            if src is None:
+                return {"annotated_rel": None, "person_crop_rel": None}
+            frame = src.copy()
+
+        fh, fw = frame.shape[:2]
+        annotated = frame.copy()
+        # Üst kırmızı kanıt şeridi
+        bar_h = max(28, int(fh * 0.11))
+        cv2.rectangle(annotated, (0, 0), (fw, bar_h), (24, 24, 210), -1)
+        banner_txt = f"KANIT SS | {now_s} | {customer_label} | {shelf_name} | {label}"
+        cv2.putText(
+            annotated,
+            banner_txt[:95],
+            (8, int(bar_h * 0.68)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.46 if fw < 500 else 0.56,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+
+        crop_rel = None
+        if person_box is not None:
+            # person_box 320x180 analiz boyutundaysa tam kareye ölçekle
+            sx = fw / 320.0
+            sy = fh / 180.0
+            px, py, pw, ph = person_box
+            x1 = max(0, int(px * sx))
+            y1 = max(0, int(py * sy))
+            x2 = min(fw, int((px + pw) * sx))
+            y2 = min(fh, int((py + ph) * sy))
+            if x2 > x1 + 10 and y2 > y1 + 10:
+                cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 0, 255), 2)
+                crop = frame[y1:y2, x1:x2]
+                ok_c, buf_c = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+                if ok_c:
+                    crop_rel = self._save_snapshot_bytes(buf_c.tobytes(), "kanit_kisi", now_s)
+
+        ann_rel = None
+        ok_a, buf_a = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        if ok_a:
+            ann_rel = self._save_snapshot_bytes(buf_a.tobytes(), "kanit_ss", now_s)
+
+        return {"annotated_rel": ann_rel, "person_crop_rel": crop_rel}
 
     def discover_scene_now(self) -> Dict[str, Any]:
         with self._lock:
@@ -571,9 +746,11 @@ class TapoGuardianEngine:
                 return {"ok": True, "message": "✅ Müşterinin bir şey almadan çıktığı doğrulandı ve profile işlendi.", "prompt": dict(target)}
 
             if decision in ("employee_stopped_ok", "dismiss"):
-                return {"ok": True, "message": "✅ Çalışan kontrolü kaydedildi.", "prompt": dict(target)}
+                self.stop_continuous_alarm(resolved_by="Çalışan")
+                return {"ok": True, "message": "✅ Çalışan kontrolü kaydedildi ve alarm durduruldu.", "prompt": dict(target)}
 
             if decision == "will_enter_sale":
+                self.stop_continuous_alarm(resolved_by="Fiş Girişi")
                 return {"ok": True, "message": "🧾 Fiş kesimi bekleniyor; satış tamamlandığında otomatik eşleşecek.", "prompt": dict(target)}
 
         if decision == "report_theft":
@@ -604,17 +781,31 @@ class TapoGuardianEngine:
         role: str = "personel",
         staff_id: Optional[str] = None,
     ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        import cv2
         with self._lock:
+            photo_rel = None
+            try:
+                if crop_bgr is not None and getattr(crop_bgr, "size", 0) > 0:
+                    ok_e, buf_e = cv2.imencode(".jpg", crop_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+                    if ok_e:
+                        thumbs_dir = self.storage_dir / "staff_thumbs"
+                        thumbs_dir.mkdir(parents=True, exist_ok=True)
+                        fname = f"staff_{uuid.uuid4().hex[:8]}.jpg"
+                        (thumbs_dir / fname).write_bytes(buf_e.tobytes())
+                        photo_rel = f"staff_thumbs/{fname}"
+            except Exception:
+                pass
             prof = self._staff_bank.enroll(
                 name=name,
                 crop_bgr=crop_bgr,
                 role=role,
                 timestamp=get_turkey_now_str(),
                 staff_id=staff_id,
+                photo_rel=photo_rel,
             )
             if not prof:
                 return False, "Çalışan görüntüsünden yeterli özellik çıkarılamadı.", None
-            return True, f"✅ '{prof['name']}' çalışan profili öğrenildi ({prof['samples']} örnek).", prof
+            return True, f"✅ '{prof['name']}' çalışan profili hafızaya kaydedildi ({prof['samples']} örnek, {prof.get('poses_stored', 1)} açı).", prof
 
     def enroll_staff_from_track(
         self,
@@ -839,6 +1030,8 @@ class TapoGuardianEngine:
             for iv in self._pending_interventions:
                 if iv.get("status") == "waiting_employee" and abs(ts - float(iv.get("epoch") or 0.0)) <= win_sec:
                     iv["status"] = "matched_sale"
+            if self._continuous_alarm_active:
+                self.stop_continuous_alarm(resolved_by=f"Fiş {rec_no}")
 
             # 2) Fiş için doğrudan kamera-fiş kaydı da oluştur (hangi fiş hangi müşteriye ait görünsün)
             if not matched_motion:
@@ -1163,7 +1356,13 @@ class TapoGuardianEngine:
         occ_str = occurred_at or get_turkey_now_str()
         cust_lbl = customer_label or customer_profile_id or "Bilinmeyen Ziyaretçi"
         with self._lock:
-            final_snap = snapshot_rel or self._save_snapshot_bytes(snapshot_jpeg or self._latest_jpeg, "urun_calindi", occ_str)
+            ev_ss = self.capture_evidence_screenshots(
+                label="HIRSIZLIK ALARMI",
+                customer_label=cust_lbl,
+                shelf_name=shelf_name,
+                dt_str=occ_str,
+            )
+            final_snap = ev_ss.get("annotated_rel") or snapshot_rel or self._save_snapshot_bytes(snapshot_jpeg or self._latest_jpeg, "urun_calindi", occ_str)
             self._customer_bank.record_incident(customer_profile_id, "theft")
             ev = {
                 "id": f"stolen_{uuid.uuid4().hex[:10]}",
@@ -1178,11 +1377,14 @@ class TapoGuardianEngine:
                 "epoch": ts,
                 "receipt_cut": False,
                 "snapshot_rel": final_snap,
+                "evidence_annotated_rel": ev_ss.get("annotated_rel"),
+                "person_crop_rel": ev_ss.get("person_crop_rel"),
                 "clip_rel": (self._active_motion_session or {}).get("clip_rel"),
                 "beep_count": 3,
+                "continuous_alarm": bool(self._config.get("continuous_theft_alarm_enabled", True)),
                 "beep_triggered": bool(self._config.get("audible_alarm_enabled", True)),
                 "status": "product_stolen_alarm",
-                "summary": f"🚨 BİP BİP BİP! HIRSIZLIK ALARMI ({shelf_name}) — {cust_lbl}: {reason}",
+                "summary": f"🚨 SÜREKLİ BİP BİP BİP! HIRSIZLIK ALARMI ({shelf_name}) — {cust_lbl}: {reason}",
             }
             self._events.append(ev)
             self._push_pos_prompt_locked({
@@ -1190,19 +1392,23 @@ class TapoGuardianEngine:
                 "kind": "theft_alarm_banner",
                 "severity": "critical",
                 "beep_count": 3,
+                "continuous_alarm": bool(self._config.get("continuous_theft_alarm_enabled", True)),
                 "occurred_at": occ_str,
                 "epoch": ts,
                 "customer_profile_id": customer_profile_id,
                 "customer_label": cust_lbl,
                 "shelf_name": shelf_name,
                 "snapshot_rel": final_snap,
+                "person_crop_rel": ev_ss.get("person_crop_rel"),
                 "resolved": False,
-                "title": "🚨 BİP BİP BİP — HIRSIZLIK OLAYI TESPİT EDİLDİ!",
+                "title": "🚨 SÜREKLİ HIRSIZLIK ALARMI — KANIT SS ALINDI!",
                 "question": f"{cust_lbl} · {shelf_name}: {reason}",
             })
             self._save_events()
 
-        if self._config.get("audible_alarm_enabled", True):
+        if self._config.get("continuous_theft_alarm_enabled", True):
+            self.start_continuous_alarm(reason=f"{cust_lbl} · {shelf_name}: {reason}", alarm_id=ev["id"])
+        elif self._config.get("audible_alarm_enabled", True):
             self._last_alarm_beep_epoch = ts
             trigger_bip_bip_alarm(repeat=3, freq_hz=2150, duration_ms=210, pause_ms=95)
 
@@ -1228,7 +1434,13 @@ class TapoGuardianEngine:
         ts = float(now_epoch if now_epoch is not None else time.time())
         occ_str = occurred_at or get_turkey_now_str()
         with self._lock:
-            snap_rel = self._save_snapshot_bytes(snapshot_jpeg or self._latest_jpeg, "odemesiz_cikis", occ_str)
+            ev_ss = self.capture_evidence_screenshots(
+                label="FISSIZ CIKIS",
+                customer_label=f"Iz #{track_id or '?'}",
+                shelf_name=", ".join(shelf_ids or []) or "Magaza",
+                dt_str=occ_str,
+            )
+            snap_rel = ev_ss.get("annotated_rel") or self._save_snapshot_bytes(snapshot_jpeg or self._latest_jpeg, "odemesiz_cikis", occ_str)
             ev = {
                 "id": f"unpaid_{uuid.uuid4().hex[:10]}",
                 "event_uuid": str(uuid.uuid4()),
@@ -1241,18 +1453,24 @@ class TapoGuardianEngine:
                 "shelf_ids": list(shelf_ids or []),
                 "receipt_cut": False,
                 "snapshot_rel": snap_rel,
+                "evidence_annotated_rel": ev_ss.get("annotated_rel"),
+                "person_crop_rel": ev_ss.get("person_crop_rel"),
                 "clip_rel": (self._active_motion_session or {}).get("clip_rel"),
                 "status": "unpaid_exit_alarm",
+                "continuous_alarm": bool(self._config.get("continuous_theft_alarm_enabled", True)),
                 "beep_triggered": bool(self._config.get("audible_alarm_enabled", True)),
                 "summary": (
-                    f"🚨 BİP BİP ALARM — Fişsiz Çıkış! {reason}"
+                    f"🚨 SÜREKLİ BİP BİP ALARM — Fişsiz Çıkış! {reason}"
                     + (" (Poşet tespit edildi)" if carrying_bag else "")
                 ),
             }
             self._events.append(ev)
             self._save_events()
 
-        if self._config.get("audible_alarm_enabled", True) and (ts - self._last_alarm_beep_epoch) >= 3.0:
+        if self._config.get("continuous_theft_alarm_enabled", True):
+            # Çalışan fark etmese bile çıktığı anda alarm devamlı çalar!
+            self.start_continuous_alarm(reason=reason, alarm_id=ev["id"])
+        elif self._config.get("audible_alarm_enabled", True) and (ts - self._last_alarm_beep_epoch) >= 3.0:
             self._last_alarm_beep_epoch = ts
             trigger_bip_bip_alarm(repeat=2, freq_hz=1950, duration_ms=190, pause_ms=110)
 
@@ -1354,6 +1572,7 @@ class TapoGuardianEngine:
             if cur_jpeg:
                 self._latest_jpeg = cur_jpeg
             self._latest_frame_bgr = small.copy()
+            self._latest_full_frame_bgr = frame.copy()
             self._last_frame_at = now_str
 
         # 0) PTZ / Oynar başlıklı kamera kayma kontrolü ve bölge güncelleme
@@ -1396,10 +1615,10 @@ class TapoGuardianEngine:
                 "ptz_status": ptz_status,
             }
 
-        # 0.5) Otomatik Kapı, Zemin, Masa, Raf Reyonları, Ürün Yuvaları ve Temizlik Hareketi Keşfi
+        # 0.5) Otomatik Kapı, Zemin, Masa, Raf Reyonları, Ürün Yuvaları ve Gelişmiş Ortam Temizliği Keşfi
         if self._config.get("auto_scene_discovery_enabled", True):
             auto_layout = self._scene_detector.discover_layout(small, now_epoch=ts)
-            self._scene_detector.update_cleaning_activity(gray_blur, timestamp_str=now_str)
+            self._scene_detector.update_cleaning_activity(gray_blur, frame_bgr=small, timestamp_str=now_str)
         else:
             auto_layout = self._scene_detector.get_layout_summary()
 
@@ -1908,9 +2127,10 @@ class TapoGuardianEngine:
                     pre_buffer.append(rec_frame)
                     res = self.process_bgr_frame(rec_frame, now_epoch=now_ep)
 
-                    # Hareket veya raf olayı olduğunda bilgisayara yerel MP4 klip kaydet
-                    if self._config.get("record_to_pc", True) and (res["motion"] or res["pickups"]):
-                        writer_until = max(writer_until, now_ep + 12.0)
+                    # Hareket, raf olayı veya alarm algılandığında seçili konuma 3 dakika (180 sn) boyunca yerel MP4 kayıt al
+                    rec_dur = float(self._config.get("motion_record_duration_seconds") or 180.0)
+                    if self._config.get("record_to_pc", True) and (res["motion"] or res["pickups"] or res["alerts"]):
+                        writer_until = max(writer_until, now_ep + rec_dur)
                         if writer is None:
                             now_s = get_turkey_now_str()
                             hhmmss = now_s.split(" ")[1].replace(":", "")[:6] if " " in now_s else "000000"

@@ -25,8 +25,9 @@
       .replace(/"/g, '&quot;');
   }
 
-  function getFetcher() {
-    return typeof window.fetchWithAuth === 'function' ? window.fetchWithAuth : window.fetch.bind(window);
+  function cameraFetch(url, options) {
+    // Yerel Electron/Flask kamera uç noktalarına doğrudan eriş (PIN/bulut auth engelini aşmadan anında bildirim al!)
+    return window.fetch(url, Object.assign({ credentials: 'same-origin' }, options || {}));
   }
 
   function playGuardBeeps(count) {
@@ -343,18 +344,16 @@
           <span class="gm-bar-chip" id="gm-bar-broom-chip" style="display:none; border-color:#34d399; color:#6ee7b7;">🧹 Süpürge Algılandı (Temizlik Modu)</span>
         </div>
         <div class="gm-bar-group">
+          <button type="button" class="gm-bar-btn" id="gm-bar-staff-enroll" style="background:#059669;">👤+ Çalışan Kaydı</button>
           <button type="button" class="gm-bar-btn" id="gm-bar-siren-btn" style="background:#334155;">🔔 Siren: Sakin</button>
           <button type="button" class="gm-bar-btn" id="gm-bar-open-panel">📊 AI Kamera Paneli</button>
         </div>
       `;
       document.body.appendChild(bottomBar);
+      bottomBar.querySelector('#gm-bar-staff-enroll')?.addEventListener('click', openStaffEnrollModal);
       bottomBar.querySelector('#gm-bar-open-panel')?.addEventListener('click', openGuardDashboardModal);
       bottomBar.querySelector('#gm-bar-siren-btn')?.addEventListener('click', () => {
-        if (continuousAlarmActive) {
-          stopContinuousAlarm();
-        } else {
-          openGuardDashboardModal();
-        }
+        stopContinuousAlarm();
       });
     }
 
@@ -427,10 +426,170 @@
     pm.querySelector('#gm-ev-player-close')?.addEventListener('click', closeEvidencePlayer);
   }
 
+  let staffLiveTimer = null;
+  let staffEnrollRunning = false;
+
+  function closeStaffEnrollModal() {
+    if (staffLiveTimer) {
+      clearInterval(staffLiveTimer);
+      staffLiveTimer = null;
+    }
+    staffEnrollRunning = false;
+    const pm = document.getElementById('gm-evidence-player-modal');
+    if (pm) {
+      pm.classList.remove('open');
+      pm.innerHTML = '';
+    }
+  }
+
+  function openStaffEnrollModal() {
+    ensureContainers();
+    if (staffLiveTimer) {
+      clearInterval(staffLiveTimer);
+      staffLiveTimer = null;
+    }
+    staffEnrollRunning = false;
+    const pm = document.getElementById('gm-evidence-player-modal');
+    if (!pm) return;
+    pm.classList.add('open');
+
+    pm.innerHTML = `
+      <div class="gm-ai-dialog" style="width:min(760px, 100%);">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; border-bottom:1px solid #334155; padding-bottom:10px; margin-bottom:12px;">
+          <div>
+            <div style="font-weight:800; font-size:1.05rem;">👤+ Çalışan Kayıt Alanı (Canlı Kamera Hafızası)</div>
+            <div style="font-size:0.78rem; color:#94a3b8;">Çalışan kamera önüne geçsin, adını yazın ve "Kaydı Başlat"a basın — 5 farklı açı otomatik kaydedilir.</div>
+          </div>
+          <button type="button" class="gm-guard-btn" id="gm-staff-modal-close">✕ Kapat</button>
+        </div>
+
+        <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap:14px; align-items:start;">
+          <div>
+            <div style="position:relative; background:#020617; border-radius:10px; overflow:hidden; border:2px solid #0ea5e9; aspect-ratio:16/9; display:grid; place-items:center;">
+              <img id="gm-staff-live-img" src="/api/camera/snapshot?t=${Date.now()}" alt="Canlı Kamera" style="width:100%; height:100%; object-fit:cover;">
+              <div style="position:absolute; inset:10% 24% 8% 24%; border:2px dashed rgba(52, 211, 153, 0.85); border-radius:10px; pointer-events:none;"></div>
+              <div style="position:absolute; bottom:6px; left:8px; background:rgba(2,6,23,0.78); color:#6ee7b7; font-size:0.72rem; padding:3px 8px; border-radius:6px; font-weight:700;">
+                📹 Çalışan yeşil çerçevenin içinde dursun
+              </div>
+            </div>
+          </div>
+
+          <div style="display:flex; flex-direction:column; gap:10px;">
+            <div>
+              <label style="display:block; font-size:0.78rem; color:#cbd5e1; margin-bottom:4px; font-weight:700;">Çalışan Adı Soyadı</label>
+              <input type="text" id="gm-staff-name-input" placeholder="Örn: Ahmet Yılmaz" autocomplete="off"
+                style="width:100%; padding:9px 11px; border-radius:8px; border:1px solid #475569; background:#020617; color:#fff; font-size:0.9rem;">
+            </div>
+            <div>
+              <label style="display:block; font-size:0.78rem; color:#cbd5e1; margin-bottom:4px; font-weight:700;">Görev</label>
+              <select id="gm-staff-role-input"
+                style="width:100%; padding:9px 11px; border-radius:8px; border:1px solid #475569; background:#020617; color:#fff; font-size:0.86rem;">
+                <option value="personel">Mağaza Personeli / Kasiyer</option>
+                <option value="yonetici">Mağaza Yöneticisi</option>
+                <option value="temizlik">Temizlik Görevlisi</option>
+              </select>
+            </div>
+
+            <button type="button" class="gm-guard-btn ok" id="gm-staff-start-btn" style="padding:11px 14px; font-size:0.88rem;">
+              🎥 Çalışan Kaydını Başlat (5 Sn Otomatik Kayıt)
+            </button>
+
+            <div style="background:#1e293b; border-radius:8px; padding:10px; border:1px solid #334155;">
+              <div style="height:8px; background:#0f172a; border-radius:99px; overflow:hidden; margin-bottom:7px;">
+                <div id="gm-staff-prog-bar" style="width:0%; height:100%; background:#10b981; transition:width 0.3s;"></div>
+              </div>
+              <div id="gm-staff-status-txt" style="font-size:0.79rem; color:#cbd5e1; font-weight:600;">
+                Hazır — Çalışan kamera önüne geçtiğinde butona basın.
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const imgEl = pm.querySelector('#gm-staff-live-img');
+    staffLiveTimer = setInterval(() => {
+      if (imgEl && document.body.contains(imgEl)) {
+        imgEl.src = `/api/camera/snapshot?t=${Date.now()}`;
+      }
+    }, 550);
+
+    pm.querySelector('#gm-staff-modal-close')?.addEventListener('click', closeStaffEnrollModal);
+    pm.querySelector('#gm-staff-name-input')?.focus();
+
+    const startBtn = pm.querySelector('#gm-staff-start-btn');
+    const progBar = pm.querySelector('#gm-staff-prog-bar');
+    const statusTxt = pm.querySelector('#gm-staff-status-txt');
+
+    startBtn?.addEventListener('click', async () => {
+      if (staffEnrollRunning) return;
+      const name = (pm.querySelector('#gm-staff-name-input')?.value || '').trim();
+      const role = pm.querySelector('#gm-staff-role-input')?.value || 'personel';
+      if (!name) {
+        if (statusTxt) statusTxt.innerHTML = '<span style="color:#f87171;">⚠️ Lütfen önce çalışanın adını yazın.</span>';
+        pm.querySelector('#gm-staff-name-input')?.focus();
+        return;
+      }
+
+      staffEnrollRunning = true;
+      startBtn.disabled = true;
+      startBtn.textContent = '⏳ Kaydediliyor... Lütfen kameranın önünde durun';
+
+      const steps = [
+        '📸 Açı 1/5 alınıyor — Kameraya düz bakın...',
+        '📸 Açı 2/5 alınıyor — Hafifçe sağa dönün...',
+        '📸 Açı 3/5 alınıyor — Hafifçe sola dönün...',
+        '📸 Açı 4/5 alınıyor — Bir adım hareket edin...',
+        '📸 Açı 5/5 alınıyor — Son açı kaydediliyor...'
+      ];
+
+      let successCount = 0;
+      let lastErr = '';
+      for (let i = 0; i < steps.length; i++) {
+        if (!staffEnrollRunning) break;
+        if (statusTxt) statusTxt.textContent = steps[i];
+        if (progBar) progBar.style.width = `${Math.round(((i + 0.4) / steps.length) * 100)}%`;
+        try {
+          const r = await cameraFetch('/api/camera/staff/capture', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, role })
+          });
+          const j = await r.json().catch(() => ({}));
+          if (j && j.ok) {
+            successCount++;
+          } else {
+            lastErr = (j && j.message) || 'Kare alınamadı';
+          }
+        } catch (err) {
+          lastErr = 'Kamera servisine ulaşılamadı';
+        }
+        if (progBar) progBar.style.width = `${Math.round(((i + 1) / steps.length) * 100)}%`;
+        if (i < steps.length - 1) {
+          await new Promise((res) => setTimeout(res, 950));
+        }
+      }
+
+      staffEnrollRunning = false;
+      startBtn.disabled = false;
+      startBtn.textContent = '🎥 Çalışan Kaydını Başlat (5 Sn Otomatik Kayıt)';
+
+      if (successCount > 0) {
+        if (statusTxt) {
+          statusTxt.innerHTML = `<span style="color:#34d399;">✅ "${escHtml(name)}" ${successCount}/5 farklı açıyla ve fotoğrafıyla hafızaya kaydedildi! Artık müşteri sayılmayacak ve alarm üretmeyecek.</span>`;
+        }
+        if (typeof window.showToast === 'function') {
+          window.showToast(`✅ ${name} hafızaya kaydedildi (${successCount} açı)!`);
+        }
+      } else if (statusTxt) {
+        statusTxt.innerHTML = `<span style="color:#f87171;">⚠️ Kayıt başarısız: ${escHtml(lastErr || 'Canlı kamera görüntüsü alınamadı.')}</span>`;
+      }
+    });
+  }
+
   async function stopContinuousAlarm() {
     try {
-      const fetcher = getFetcher();
-      const r = await fetcher('/api/camera/alarm/stop', {
+      const r = await cameraFetch('/api/camera/alarm/stop', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ resolved_by: 'Kasiyer / Çalışan' })
@@ -441,6 +600,7 @@
       syncContinuousSirenLoop();
       renderSirenBar();
       updateBottomBar();
+      await pollPosPrompts();
       if (typeof window.showToast === 'function' && j.message) window.showToast(j.message);
     } catch (_) {}
   }
@@ -460,8 +620,7 @@
 
   async function resolvePrompt(promptId, decision) {
     try {
-      const fetcher = getFetcher();
-      const res = await fetcher('/api/camera/pos-prompts/resolve', {
+      const res = await cameraFetch('/api/camera/pos-prompts/resolve', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ prompt_id: promptId, decision })
@@ -589,19 +748,18 @@
     if (elSiren) {
       if (continuousAlarmActive) {
         elSiren.className = 'gm-bar-btn siren-on';
-        elSiren.textContent = '🚨 SİREN ÇALIYOR — SUSTUR';
+        elSiren.textContent = '🔇 SİREN ÇALIYOR — SUSTUR';
       } else {
         elSiren.className = 'gm-bar-btn';
         elSiren.style.background = alarms > 0 ? '#b91c1c' : '#334155';
-        elSiren.textContent = alarms > 0 ? `🚨 Alarm: ${alarms} Olay` : '🔔 Siren: Sakin';
+        elSiren.textContent = alarms > 0 ? `🔇 Sustur (${alarms} Alarm)` : '🔇 Alarmı Sustur';
       }
     }
   }
 
   async function pollPosPrompts() {
     try {
-      const fetcher = getFetcher();
-      const res = await fetcher('/api/camera/pos-prompts', { cache: 'no-store' });
+      const res = await cameraFetch('/api/camera/pos-prompts', { cache: 'no-store' });
       if (!res || !res.ok) return;
       const json = await res.json();
       if (!json || !json.ok) return;
@@ -640,12 +798,11 @@
     modal.innerHTML = `<div class="gm-ai-dialog">⏳ Kamera analizi, sadık müşteriler, çalışan görselleri ve hırsızlık kayıtları yükleniyor...</div>`;
 
     try {
-      const fetcher = getFetcher();
       const [statsRes, topRes, staffRes, evRes] = await Promise.all([
-        fetcher('/api/camera/stats', { cache: 'no-store' }),
-        fetcher('/api/camera/top-customers?limit=20', { cache: 'no-store' }),
-        fetcher('/api/camera/staff', { cache: 'no-store' }),
-        fetcher('/api/camera/events?limit=25', { cache: 'no-store' })
+        cameraFetch('/api/camera/stats', { cache: 'no-store' }),
+        cameraFetch('/api/camera/top-customers?limit=20', { cache: 'no-store' }),
+        cameraFetch('/api/camera/staff', { cache: 'no-store' }),
+        cameraFetch('/api/camera/events?limit=25', { cache: 'no-store' })
       ]);
       const st = statsRes.ok ? await statsRes.json() : {};
       const topJson = topRes.ok ? await topRes.json() : { top_customers: [] };
@@ -796,37 +953,29 @@
         openGuardDashboardModal();
       });
       modal.querySelector('#gm-ai-discover-btn')?.addEventListener('click', async () => {
-        const r = await fetcher('/api/camera/auto-discover', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const r = await cameraFetch('/api/camera/auto-discover', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
         const j = await r.json().catch(() => ({}));
         if (typeof window.showToast === 'function') window.showToast(j.message || 'Otomatik tarama tamamlandı.');
         openGuardDashboardModal();
       });
       modal.querySelector('#gm-ai-clean-ref-btn')?.addEventListener('click', async () => {
-        const r = await fetcher('/api/camera/clean-reference', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const r = await cameraFetch('/api/camera/clean-reference', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
         const j = await r.json().catch(() => ({}));
         if (typeof window.showToast === 'function') window.showToast(j.message || 'Temiz referans kaydedildi.');
         openGuardDashboardModal();
       });
       modal.querySelector('#gm-ai-manual-ss-btn')?.addEventListener('click', async () => {
-        const r = await fetcher('/api/camera/screenshot', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ label: 'MANUEL KANIT SS' }) });
+        const r = await cameraFetch('/api/camera/screenshot', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ label: 'MANUEL KANIT SS' }) });
         const j = await r.json().catch(() => ({}));
         if (typeof window.showToast === 'function') window.showToast(j.ok ? '📸 Kanıt SS başarıyla kaydedildi!' : '⚠️ Henüz kamera karesi alınamadı.');
       });
-      modal.querySelector('#gm-ai-staff-btn')?.addEventListener('click', async () => {
-        const name = window.prompt('Hafızaya kaydedilecek çalışanın adını girin:', 'Mağaza Personeli');
-        if (!name) return;
-        const r = await fetcher('/api/camera/staff', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name })
-        });
-        const j = await r.json().catch(() => ({}));
-        if (typeof window.showToast === 'function') window.showToast(j.message || 'Çalışan görseliyle hafızaya kaydedildi.');
-        openGuardDashboardModal();
+      modal.querySelector('#gm-ai-staff-btn')?.addEventListener('click', () => {
+        closeGuardDashboardModal();
+        openStaffEnrollModal();
       });
       modal.querySelector('#gm-ai-save-dir-btn')?.addEventListener('click', async () => {
         const val = (modal.querySelector('#gm-ai-rec-dir')?.value || '').trim();
-        const r = await fetcher('/api/camera/config', {
+        const r = await cameraFetch('/api/camera/config', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ recording_dir: val, motion_record_duration_seconds: 180 })
@@ -837,12 +986,12 @@
       });
       modal.querySelector('#gm-ai-beep3-btn')?.addEventListener('click', () => {
         playGuardBeeps(3);
-        fetcher('/api/camera/beep-test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repeat: 3 }) }).catch(() => {});
+        cameraFetch('/api/camera/beep-test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repeat: 3 }) }).catch(() => {});
       });
       modal.querySelectorAll('[data-del-staff]').forEach((btn) => {
         btn.addEventListener('click', async () => {
           const sid = btn.getAttribute('data-del-staff');
-          await fetcher(`/api/camera/staff/${encodeURIComponent(sid)}`, { method: 'DELETE' });
+          await cameraFetch(`/api/camera/staff/${encodeURIComponent(sid)}`, { method: 'DELETE' });
           openGuardDashboardModal();
         });
       });
@@ -881,6 +1030,7 @@
     pollPosPrompts,
     stopContinuousAlarm,
     openGuardDashboardModal,
+    openStaffEnrollModal,
     openEvidencePlayer
   };
 

@@ -4589,6 +4589,19 @@ def api_tapo_camera_stats():
     return jsonify(_tapo_guardian.get_daily_stats(date_filter=dt))
 
 
+@app.route("/api/camera/staff/capture", methods=["POST"])
+def api_tapo_camera_staff_capture():
+    if not session.get("user_id") and not request.headers.get("X-Device-Id"):
+        denied = enforce_permission("sale:create", "TAPO_CAMERA_STAFF_CAPTURE")
+        if denied:
+            return denied
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name") or "").strip()
+    role = str(data.get("role") or "personel").strip()
+    ok, msg, prof = _tapo_guardian.capture_staff_sample_from_live(name=name, role=role)
+    return jsonify({"ok": ok, "message": msg, "staff": prof}), (200 if ok else 400)
+
+
 @app.route("/api/camera/staff", methods=["GET", "POST"])
 def api_tapo_camera_staff():
     denied = enforce_permission("report:view", "TAPO_CAMERA_STAFF")

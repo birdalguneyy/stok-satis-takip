@@ -881,10 +881,9 @@ class LocalDesktopServer {
           pathname.startsWith('/api/camera/') &&
           pathname !== '/api/camera/drive-config' &&
           this.hardwareManager &&
-          this.hardwareManager.camera &&
-          this.hardwareManager.camera.sidecarReady
+          this.hardwareManager.camera
         ) {
-          const camOrigin = this.hardwareManager.camera.sidecarOrigin;
+          const camOrigin = this.hardwareManager.camera.sidecarOrigin || 'http://127.0.0.1:18429';
           const m = (req.method || 'GET').toUpperCase();
           const isBody = !['GET', 'HEAD'].includes(m);
           const bodyBuf = isBody ? await readRequestBody(req) : Buffer.alloc(0);
@@ -894,6 +893,9 @@ class LocalDesktopServer {
               headers: isBody ? { 'Content-Type': req.headers['content-type'] || 'application/json' } : {},
               body: isBody && bodyBuf.length ? bodyBuf : undefined
             });
+            if (this.hardwareManager.camera && !this.hardwareManager.camera.sidecarReady) {
+              this.hardwareManager.camera.sidecarReady = true;
+            }
             const ct = camRes.headers.get('content-type') || 'application/json; charset=utf-8';
             const buf = Buffer.from(await camRes.arrayBuffer());
             if (m === 'POST' && pathname === '/api/camera/config' && camRes.ok && this.settingsStore) {

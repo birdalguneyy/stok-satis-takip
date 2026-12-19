@@ -609,11 +609,70 @@ class TapoGuardianEngine:
             self._continuous_alarm_stop.set()
             self._continuous_alarm_reason = ""
             self._continuous_alarm_id = None
+            # Aktif alarm/uyarı kartlarını da kapat ki kullanıcı tek tıkla tamamen susturabilsin
+            now_s = get_turkey_now_str()
+            for p in self._pos_prompts:
+                if not p.get("resolved") and p.get("kind") in ("theft_alarm_banner", "exit_intervention_prompt", "pos_cashier_warning"):
+                    p["resolved"] = True
+                    p["resolved_at"] = now_s
+                    p["decision"] = f"alarm_stopped:{resolved_by}"
+            for iv in self._pending_interventions:
+                if iv.get("status") == "waiting_employee":
+                    iv["status"] = "stopped_by_employee"
             return {
                 "ok": True,
                 "was_active": was_active,
-                "message": f"🔇 Sürekli hırsızlık alarmı {resolved_by} tarafından susturuldu." if was_active else "Aktif sürekli alarm yok.",
+                "message": f"🔇 Alarm {resolved_by} tarafından susturuldu." if was_active else "🔇 Tüm aktif uyarılar ve alarm susturuldu.",
             }
+
+    def capture_staff_sample_from_live(self, *, name: str, role: str = "personel") -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """Kamera önündeki aktif kişiyi (veya merkez kişi kadrajını) yakalayıp çalışan hafızasına kaydeder."""
+        import cv2
+        clean_name = str(name or "").strip()[:60]
+        if not clean_name:
+            return False, "Lütfen çalışan adını giriniz.", None
+        with self._lock:
+            src = self._latest_full_frame_bgr if self._latest_full_frame_bgr is not None else self._latest_frame_bgr
+            if src is None:
+                return False, "Henüz canlı kamera görüntüsü yok; kamera bağlanınca tekrar deneyin.", None
+            frame = src.copy()
+            # Kamera önünde aktif bir kişi izi varsa tam onun kutusunu kırp!
+            best_tr = None
+            best_area = 0
+            for tr in self._person_tracker.tracks.values():
+                bx, by, bw, bh = tr.box
+                area = bw * bh
+                if area > best_area:
+                    best_area = area
+                    best_tr = tr
+
+        fh, fw = frame.shape[:2]
+        if best_tr is not None:
+            sx, sy = fw / 320.0, fh / 180.0
+            px, py, pw, ph = best_tr.box
+            x1 = max(0, int(px * sx))
+            y1 = max(0, int(py * sy))
+            x2 = min(fw, int((px + pw) * sx))
+            y2 = min(fh, int((py + ph) * sy))
+            crop = frame[y1:y2, x1:x2] if (x2 > x1 + 16 and y2 > y1 + 24) else frame
+        else:
+            # Kişi sabit duruyorsa (MOG2 arka plana almışsa) orta-merkez kişi kadrajını kırp
+            x1, x2 = int(fw * 0.22), int(fw * 0.78)
+            y1, y2 = int(fh * 0.08), int(fh * 0.94)
+            crop = frame[y1:y2, x1:x2]
+
+        ok, msg, prof = self.enroll_staff_from_bgr(name=clean_name, crop_bgr=crop, role=role)
+        if ok and best_tr is not None and prof is not None:
+            with self._lock:
+                best_tr.is_staff = True
+                best_tr.staff_id = prof["id"]
+                best_tr.staff_name = prof["name"]
+                self._events = [
+                    e for e in self._events
+                    if not (e.get("kind") == "customer_entry" and e.get("track_id") == best_tr.track_id)
+                ]
+                self._save_events()
+        return ok, msg, prof
 
     # ------------------------------------------------------------------
     # YÜKSEK ÇÖZÜNÜRLÜKLÜ KANIT EKRAN GÖRÜNTÜSÜ (SS) & KİŞİ KIRPINTISI
@@ -1361,7 +1420,28 @@ class TapoGuardianEngine:
 
         for alert_ev in triggered:
             if alert_ev.get("kind") != "product_stolen_alarm":
-                if self._config.get("audible_alarm_enabled", True) and (ts - self._last_alarm_beep_epoch) >= 4.0:
+                with self._lock:
+                    self._push_pos_prompt_locked({
+                        "id": f"pos_theft_{uuid.uuid4().hex[:8]}",
+                        "kind": "theft_alarm_banner",
+                        "severity": "critical",
+                        "beep_count": 3,
+                        "continuous_alarm": bool(self._config.get("continuous_theft_alarm_enabled", True)),
+                        "occurred_at": alert_ev.get("alert_sent_at") or get_turkey_now_str(),
+                        "epoch": ts,
+                        "shelf_name": alert_ev.get("shelf_name") or "Mağaza Rafı",
+                        "snapshot_rel": alert_ev.get("after_snapshot_rel") or alert_ev.get("exit_snapshot_rel"),
+                        "clip_rel": alert_ev.get("clip_rel"),
+                        "resolved": False,
+                        "title": "🚨 HIRSIZLIK / FİŞSİZ ÇIKIŞ ALARMI — SUSTURMAK İÇİN TIKLA!",
+                        "question": alert_ev.get("summary") or "Raftan ürün eksildi ve fiş kesilmedi!",
+                    })
+                if self._config.get("continuous_theft_alarm_enabled", True):
+                    self.start_continuous_alarm(
+                        reason=str(alert_ev.get("summary") or "Raf ürün eksilmesi / fişsiz çıkış"),
+                        alarm_id=str(alert_ev.get("id") or ""),
+                    )
+                elif self._config.get("audible_alarm_enabled", True) and (ts - self._last_alarm_beep_epoch) >= 4.0:
                     self._last_alarm_beep_epoch = ts
                     trigger_bip_bip_alarm(repeat=3, freq_hz=2100, duration_ms=200, pause_ms=95)
                 if callable(self.on_theft_alert):
@@ -1563,6 +1643,23 @@ class TapoGuardianEngine:
                 ),
             }
             self._events.append(ev)
+            self._push_pos_prompt_locked({
+                "id": f"pos_unpaid_{uuid.uuid4().hex[:8]}",
+                "kind": "exit_intervention_prompt",
+                "severity": "critical",
+                "beep_count": 2,
+                "continuous_alarm": bool(self._config.get("continuous_theft_alarm_enabled", True)),
+                "occurred_at": occ_str,
+                "epoch": ts,
+                "track_id": track_id,
+                "shelf_name": ", ".join(shelf_ids or []) or "Mağaza",
+                "snapshot_rel": snap_rel,
+                "person_crop_rel": ev_ss.get("person_crop_rel"),
+                "clip_rel": clip_ref,
+                "resolved": False,
+                "title": "🚨 BİP BİP ALARM — FİŞSİZ ÇIKIŞ (SUSTURMAK İÇİN TIKLA)",
+                "question": f"{reason} — Kontrol ettiyseniz alarmı susturun veya hırsızlık bildirin.",
+            })
             self._save_events()
 
         if self._config.get("continuous_theft_alarm_enabled", True):

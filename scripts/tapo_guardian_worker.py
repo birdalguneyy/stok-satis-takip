@@ -199,6 +199,12 @@ def main() -> None:
                 )
                 self._send_json(200, {"ok": True, "event": ev})
                 return
+            if p == "/api/camera/staff/capture":
+                name = str(body.get("name") or "").strip()
+                role = str(body.get("role") or "personel").strip()
+                ok, msg, prof = engine.capture_staff_sample_from_live(name=name, role=role)
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "staff": prof})
+                return
             if p == "/api/camera/staff":
                 import base64
                 name = str(body.get("name") or "").strip()

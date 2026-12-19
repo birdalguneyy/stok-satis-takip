@@ -361,6 +361,26 @@ class TapoGuardianV2Tests(unittest.TestCase):
         self.assertTrue((self.engine.storage_dir / al["clip_rel"]).is_file())
         self.engine.stop_continuous_alarm(resolved_by="Test")
 
+    def test_v131_unpaid_alarm_pushes_prompt_and_live_staff_capture(self) -> None:
+        # 1) Direct unpaid exit alarm MUST push a visible POS prompt AND stop_continuous_alarm MUST clear it
+        self.engine.trigger_unpaid_exit_alarm(reason="Direkt fişsiz çıkış testi", now_epoch=5000.0)
+        prompts = self.engine.get_pos_prompts()
+        self.assertGreaterEqual(len(prompts), 1)
+        self.assertTrue(self.engine.get_status()["continuous_alarm_active"])
+
+        self.engine.stop_continuous_alarm(resolved_by="Kasiyer")
+        self.assertFalse(self.engine.get_status()["continuous_alarm_active"])
+        self.assertEqual(len(self.engine.get_pos_prompts()), 0)
+
+        # 2) Live staff capture from camera frame
+        f_live = np.full((360, 640, 3), 85, dtype=np.uint8)
+        f_live[40:320, 200:420] = (40, 165, 95)
+        self.engine.process_bgr_frame(f_live, now_epoch=5010.0)
+        ok, msg, prof = self.engine.capture_staff_sample_from_live(name="Canan", role="personel")
+        self.assertTrue(ok, msg)
+        self.assertEqual(prof["name"], "Canan")
+        self.assertIsNotNone(prof.get("photo_rel"))
+
 
 if __name__ == "__main__":
     unittest.main()

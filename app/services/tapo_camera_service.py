@@ -188,6 +188,8 @@ class TapoGuardianEngine:
         self._latest_jpeg: Optional[bytes] = None
         self._latest_frame_bgr: Any = None
         self._latest_full_frame_bgr: Any = None
+        self._recent_frames_ring: collections.deque = collections.deque(maxlen=50)
+        self._broom_detected_until: float = 0.0
         self._active_motion_session: Optional[Dict[str, Any]] = None
         self._last_alarm_beep_epoch: float = 0.0
         self._last_cleanup_epoch: float = 0.0
@@ -538,6 +540,7 @@ class TapoGuardianEngine:
                 "top_customers": self._customer_bank.list_top_customers(limit=15),
                 "continuous_alarm_active": bool(self._continuous_alarm_active),
                 "continuous_alarm_reason": self._continuous_alarm_reason,
+                "broom_cleaning_active": bool(time.time() <= self._broom_detected_until),
                 "recording_dir": str(self.storage_dir.resolve()),
                 "motion_record_duration_seconds": float(self._config.get("motion_record_duration_seconds") or 180.0),
                 "hardware_accel": dict(self._hw_info),
@@ -807,6 +810,88 @@ class TapoGuardianEngine:
                 return False, "Çalışan görüntüsünden yeterli özellik çıkarılamadı.", None
             return True, f"✅ '{prof['name']}' çalışan profili hafızaya kaydedildi ({prof['samples']} örnek, {prof.get('poses_stored', 1)} açı).", prof
 
+    def _save_person_portrait(self, box: Tuple[int, int, int, int], folder_name: str, file_prefix: str) -> Optional[str]:
+        """Kişinin bounding box'ından net portre görseli kırpıp yerel klasöre kaydeder."""
+        import cv2
+        with self._lock:
+            src = self._latest_full_frame_bgr if self._latest_full_frame_bgr is not None else self._latest_frame_bgr
+            if src is None:
+                return None
+            frame = src.copy()
+        fh, fw = frame.shape[:2]
+        sx = fw / 320.0
+        sy = fh / 180.0
+        px, py, pw, ph = box
+        pad_x = int(pw * 0.12)
+        pad_y = int(ph * 0.10)
+        x1 = max(0, int((px - pad_x) * sx))
+        y1 = max(0, int((py - pad_y) * sy))
+        x2 = min(fw, int((px + pw + pad_x) * sx))
+        y2 = min(fh, int((py + ph + pad_y) * sy))
+        if x2 <= x1 + 10 or y2 <= y1 + 10:
+            return None
+        crop = frame[y1:y2, x1:x2]
+        ok, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+        if not ok:
+            return None
+        try:
+            out_dir = self.storage_dir / folder_name
+            out_dir.mkdir(parents=True, exist_ok=True)
+            fname = f"{file_prefix}.jpg"
+            (out_dir / fname).write_bytes(buf.tobytes())
+            return f"{folder_name}/{fname}"
+        except Exception:
+            return None
+
+    def _save_instant_incident_clip(self, prefix: str = "olay_klip", dt_str: Optional[str] = None) -> Optional[str]:
+        """Alarm anında son ~10 saniyelik karelerden anında oynatılabilir (kapalı) MP4 olay klibi üretir."""
+        import cv2
+        with self._lock:
+            frames = list(self._recent_frames_ring)
+        if len(frames) < 2:
+            return None
+        now_s = dt_str or get_turkey_now_str()
+        hhmmss = now_s.replace("T", " ").split(" ")[1].replace(":", "")[:6] if " " in now_s.replace("T", " ") else "000000"
+        folder = self._day_folder(now_s)
+        fname_base = f"{prefix}_{hhmmss}_{uuid.uuid4().hex[:6]}"
+        fh, fw = frames[0].shape[:2]
+        writer = None
+        chosen_name = None
+        fpath = None
+        try:
+            # Tarayıcı / Electron <video> tam uyumluluğu için önce WebM (VP80) dene, olmazsa MP4 (mp4v)
+            for ext, codec in ((".webm", "VP80"), (".mp4", "mp4v")):
+                cand_name = fname_base + ext
+                cand_path = folder / cand_name
+                fourcc = cv2.VideoWriter_fourcc(*codec)
+                w_try = cv2.VideoWriter(str(cand_path), fourcc, 5.0, (fw, fh))
+                if w_try and w_try.isOpened():
+                    writer = w_try
+                    chosen_name = cand_name
+                    fpath = cand_path
+                    break
+                if w_try:
+                    w_try.release()
+            if writer is None or fpath is None or chosen_name is None:
+                return None
+            for fr in frames:
+                if fr.shape[:2] != (fh, fw):
+                    fr = cv2.resize(fr, (fw, fh))
+                writer.write(fr)
+            writer.release()
+            writer = None
+            if fpath.is_file() and fpath.stat().st_size > 200:
+                return f"{folder.name}/{chosen_name}"
+        except Exception:
+            pass
+        finally:
+            if writer is not None:
+                try:
+                    writer.release()
+                except Exception:
+                    pass
+        return None
+
     def enroll_staff_from_track(
         self,
         *,
@@ -818,18 +903,26 @@ class TapoGuardianEngine:
             tr = self._person_tracker.get_track(int(track_id))
             if tr is None or tr.embedding is None:
                 return False, "Belirtilen kişi izi (track) aktif değil.", None
+            photo_rel = self._save_person_portrait(tr.box, "staff_thumbs", f"staff_{uuid.uuid4().hex[:8]}")
             prof = self._staff_bank.enroll(
                 name=name,
                 embedding=tr.embedding,
                 role=role,
                 timestamp=get_turkey_now_str(),
+                photo_rel=photo_rel,
             )
             if not prof:
                 return False, "Çalışan profili kaydedilemedi.", None
             tr.is_staff = True
             tr.staff_id = prof["id"]
             tr.staff_name = prof["name"]
-            return True, f"✅ Track #{track_id} '{prof['name']}' olarak öğrenildi ve müşteri sayımından çıkarıldı.", prof
+            # Bu iz daha önce yanlışlıkla müşteri girişi sayıldıysa geri al
+            self._events = [
+                e for e in self._events
+                if not (e.get("kind") == "customer_entry" and e.get("track_id") == tr.track_id)
+            ]
+            self._save_events()
+            return True, f"✅ Track #{track_id} '{prof['name']}' olarak görseliyle hafızaya kaydedildi ve müşteri sayımından çıkarıldı.", prof
 
     def enroll_staff_from_jpeg(
         self,
@@ -1362,6 +1455,8 @@ class TapoGuardianEngine:
                 shelf_name=shelf_name,
                 dt_str=occ_str,
             )
+            instant_clip = self._save_instant_incident_clip("hirsizlik_klip", occ_str)
+            clip_ref = instant_clip or (self._active_motion_session or {}).get("clip_rel")
             final_snap = ev_ss.get("annotated_rel") or snapshot_rel or self._save_snapshot_bytes(snapshot_jpeg or self._latest_jpeg, "urun_calindi", occ_str)
             self._customer_bank.record_incident(customer_profile_id, "theft")
             ev = {
@@ -1379,7 +1474,7 @@ class TapoGuardianEngine:
                 "snapshot_rel": final_snap,
                 "evidence_annotated_rel": ev_ss.get("annotated_rel"),
                 "person_crop_rel": ev_ss.get("person_crop_rel"),
-                "clip_rel": (self._active_motion_session or {}).get("clip_rel"),
+                "clip_rel": clip_ref,
                 "beep_count": 3,
                 "continuous_alarm": bool(self._config.get("continuous_theft_alarm_enabled", True)),
                 "beep_triggered": bool(self._config.get("audible_alarm_enabled", True)),
@@ -1400,8 +1495,9 @@ class TapoGuardianEngine:
                 "shelf_name": shelf_name,
                 "snapshot_rel": final_snap,
                 "person_crop_rel": ev_ss.get("person_crop_rel"),
+                "clip_rel": clip_ref,
                 "resolved": False,
-                "title": "🚨 SÜREKLİ HIRSIZLIK ALARMI — KANIT SS ALINDI!",
+                "title": "🚨 SÜREKLİ HIRSIZLIK ALARMI — TIKLA KAYDI İZLE!",
                 "question": f"{cust_lbl} · {shelf_name}: {reason}",
             })
             self._save_events()
@@ -1440,6 +1536,8 @@ class TapoGuardianEngine:
                 shelf_name=", ".join(shelf_ids or []) or "Magaza",
                 dt_str=occ_str,
             )
+            instant_clip = self._save_instant_incident_clip("fissiz_klip", occ_str)
+            clip_ref = instant_clip or (self._active_motion_session or {}).get("clip_rel")
             snap_rel = ev_ss.get("annotated_rel") or self._save_snapshot_bytes(snapshot_jpeg or self._latest_jpeg, "odemesiz_cikis", occ_str)
             ev = {
                 "id": f"unpaid_{uuid.uuid4().hex[:10]}",
@@ -1455,7 +1553,7 @@ class TapoGuardianEngine:
                 "snapshot_rel": snap_rel,
                 "evidence_annotated_rel": ev_ss.get("annotated_rel"),
                 "person_crop_rel": ev_ss.get("person_crop_rel"),
-                "clip_rel": (self._active_motion_session or {}).get("clip_rel"),
+                "clip_rel": clip_ref,
                 "status": "unpaid_exit_alarm",
                 "continuous_alarm": bool(self._config.get("continuous_theft_alarm_enabled", True)),
                 "beep_triggered": bool(self._config.get("audible_alarm_enabled", True)),
@@ -1573,6 +1671,7 @@ class TapoGuardianEngine:
                 self._latest_jpeg = cur_jpeg
             self._latest_frame_bgr = small.copy()
             self._latest_full_frame_bgr = frame.copy()
+            self._recent_frames_ring.append(cv2.resize(frame, (640, 360)))
             self._last_frame_at = now_str
 
         # 0) PTZ / Oynar başlıklı kamera kayma kontrolü ve bölge güncelleme
@@ -1685,15 +1784,29 @@ class TapoGuardianEngine:
                 door_line_x_norm=door_x,
             )
 
-            # Aktif kişilerin ayak izlerinden zemini ve müşteri profillerini besle
+            # Aktif kişilerin ayak izlerinden zemini ve müşteri profillerini (görselleriyle!) besle
+            if tracker_res.get("broom_detected"):
+                self._broom_detected_until = max(self._broom_detected_until, ts + 20.0)
+            broom_cleaning_now = ts <= self._broom_detected_until
+
             with self._lock:
+                # Sonradan çalışan veya süpürge tutan olarak tanınan izlerin yanlış müşteri girişini geri al!
+                for tr_st in tracker_res.get("newly_identified_staff", []):
+                    self._events = [
+                        e for e in self._events
+                        if not (e.get("kind") == "customer_entry" and e.get("track_id") == tr_st.track_id)
+                    ]
+
                 for tr in tracker_res["active_tracks"]:
                     bx, by, bw_t, bh_t = tr.box
                     self._scene_detector.record_footpoint((bx + bw_t / 2.0) / float(w_s), min(0.99, (by + bh_t) / float(h_s)))
-                    if not tr.is_staff and tr.customer_profile_id is None and tr.embedding is not None:
+                    if not tr.is_staff and not tr.holding_broom and tr.customer_profile_id is None and tr.embedding is not None:
                         prof = self._customer_bank.identify_or_create(tr.embedding, timestamp=now_str)
                         tr.customer_profile_id = prof["id"]
                         tr.customer_label = prof["label"]
+                        portrait = self._save_person_portrait(tr.box, "customer_thumbs", f"cust_{prof['id']}")
+                        if portrait:
+                            self._customer_bank.set_photo(prof["id"], portrait)
 
                 # Kapı önünden dükkana girmeden gelip geçenler
                 for tr in tracker_res["new_passerbys"]:
@@ -1730,8 +1843,12 @@ class TapoGuardianEngine:
                         prof = self._customer_bank.identify_or_create(tr.embedding, timestamp=now_str, snapshot_rel=snap_rel)
                         tr.customer_profile_id = prof["id"]
                         tr.customer_label = prof["label"]
+                        portrait = self._save_person_portrait(tr.box, "customer_thumbs", f"cust_{prof['id']}")
+                        if portrait:
+                            self._customer_bank.set_photo(prof["id"], portrait)
                     else:
-                        self._customer_bank.increment_visit(tr.customer_profile_id, timestamp=now_str, snapshot_rel=snap_rel)
+                        portrait = self._save_person_portrait(tr.box, "customer_thumbs", f"cust_{tr.customer_profile_id}")
+                        self._customer_bank.increment_visit(tr.customer_profile_id, timestamp=now_str, snapshot_rel=snap_rel, photo_rel=portrait)
                     self._events.append({
                         "id": f"entry_{uuid.uuid4().hex[:10]}",
                         "kind": "customer_entry",
@@ -1862,7 +1979,9 @@ class TapoGuardianEngine:
                                 "customer_profile_id": tr.customer_profile_id,
                                 "customer_label": cust_lbl,
                                 "shelf_name": ", ".join(tr.shelf_ids) or "Mağaza Rafı",
-                                "snapshot_rel": snap_rel,
+                                "snapshot_rel": al.get("snapshot_rel") or snap_rel,
+                                "person_crop_rel": al.get("person_crop_rel"),
+                                "clip_rel": al.get("clip_rel"),
                                 "resolved": False,
                                 "title": "🚨 BİP BİP — Müşteri Raf Teması Sonrası Çıktı!",
                                 "question": (
@@ -1897,11 +2016,15 @@ class TapoGuardianEngine:
                 ):
                     self._save_events()
 
-        # Çalışan olmayan aktif kişi var mı? (yalnızca çalışan içerideyse gereksiz alarm/hareket kaydını bastır)
+        # Çalışan veya süpürge/paspas ile temizlik yapan kişi aktifse gereksiz alarm/raf kaydını tamamen bastır!
+        broom_cleaning_now = ts <= self._broom_detected_until
         staff_only_active = (
-            self._config.get("staff_exclusion_enabled", True)
-            and bool(tracker_res["active_tracks"])
-            and all(tr.is_staff for tr in tracker_res["active_tracks"])
+            broom_cleaning_now
+            or (
+                self._config.get("staff_exclusion_enabled", True)
+                and bool(tracker_res["active_tracks"])
+                and all((tr.is_staff or tr.holding_broom) for tr in tracker_res["active_tracks"])
+            )
         )
 
         # 2) Potansiyel müşteri hareket oturumu takibi

@@ -15,6 +15,7 @@ from app.services.vision_pipeline import (
     StaffReIDBank,
     configure_hardware_acceleration,
     detect_bags_in_frame,
+    detect_broom_or_mop_near_person,
     extract_person_embedding,
 )
 
@@ -327,6 +328,38 @@ class TapoGuardianV2Tests(unittest.TestCase):
         ref_res = self.engine.capture_clean_reference()
         self.assertTrue(ref_res["ok"])
         self.assertGreaterEqual(ref_res["cleaning"]["environment_cleanliness_score"], 95.0)
+
+    def test_v130_broom_detection_customer_portrait_and_instant_clip(self) -> None:
+        import cv2
+        # 1) Broom handle detection (diagonal stick extending to floor)
+        frame = np.full((180, 320, 3), 50, dtype=np.uint8)
+        cv2.line(frame, (120, 45), (165, 165), (240, 240, 240), 3)
+        self.assertTrue(detect_broom_or_mop_near_person(frame, None, (95, 45, 50, 110)))
+        blank = np.full((180, 320, 3), 50, dtype=np.uint8)
+        self.assertFalse(detect_broom_or_mop_near_person(blank, None, (95, 45, 50, 110)))
+
+        # 2) Customer portrait saved & present in top customers
+        f_hd = np.full((360, 640, 3), 90, dtype=np.uint8)
+        f_hd[60:260, 180:300] = (50, 140, 210)
+        for i in range(4):
+            self.engine.process_bgr_frame(f_hd, now_epoch=4000.0 + i * 0.25)
+        prof = self.engine._customer_bank.identify_or_create(
+            extract_person_embedding(_make_person_crop((100, 150, 200), (40, 40, 40))),
+            timestamp="2026-12-19 14:15:00",
+        )
+        port = self.engine._save_person_portrait((90, 30, 60, 100), "customer_thumbs", f"cust_{prof['id']}")
+        self.assertIsNotNone(port)
+        self.engine._customer_bank.set_photo(prof["id"], port)
+        top = self.engine.list_top_customers(limit=5)
+        matched = [t for t in top if t["id"] == prof["id"]]
+        self.assertEqual(matched[0]["photo_rel"], port)
+        self.assertTrue((self.engine.storage_dir / port).is_file())
+
+        # 3) Instant playable clip generated on theft alarm
+        al = self.engine.trigger_product_stolen_alarm(reason="Klip testi", shelf_name="Ana Raf", now_epoch=4010.0)
+        self.assertIsNotNone(al.get("clip_rel"))
+        self.assertTrue((self.engine.storage_dir / al["clip_rel"]).is_file())
+        self.engine.stop_continuous_alarm(resolved_by="Test")
 
 
 if __name__ == "__main__":

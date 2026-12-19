@@ -25,17 +25,6 @@ function watch(win,origin,dialog) {
 
   fs.mkdirSync(dir,{recursive:true});
   try{require('./clean').start(win,video,dir)}catch{}
-  let checking=false;
-  const button=setInterval(async()=>{
-   if(checking||!video||win.isDestroyed())return;
-   try{
-    checking=true;
-    if(new URL(win.webContents.getURL()).origin!==origin)return;
-    const clicked=await win.webContents.executeJavaScript('('+cameraButton.toString()+')('+JSON.stringify(video.summary())+')');
-    if(clicked)video.show();
-   }catch{}finally{checking=false}
-  },550);
-  win.once('closed',()=>clearInterval(button));
   const timer=setInterval(async()=>{
     if(busy || win.isDestroyed()) return;
     try {
@@ -55,13 +44,3 @@ function watch(win,origin,dialog) {
   win.once('closed',()=>clearInterval(timer));
 }
 module.exports={watch,snapshot,sales};
-function cameraButton(status){
- let b=document.getElementById('gallus-video-button');
- if(!b){
-  b=document.createElement('button');b.type='button';b.id='gallus-video-button';
-  b.style.cssText='position:fixed;bottom:5px;left:44vw;max-width:33vw;z-index:2147483600;background:#105367;color:white;border:0;border-radius:6px;padding:6px 12px;font:12px Segoe UI;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis';
-  b.onclick=()=>b.dataset.open='1';document.body.appendChild(b);
- }
- b.textContent=b.title='Kamera · F8  |  '+status;
- const open=b.dataset.open==='1';b.dataset.open='';return open;
-}

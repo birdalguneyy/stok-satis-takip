@@ -416,7 +416,7 @@ class CustomerProfileBank:
         self._save()
         return self._public_view(new_p)
 
-    def increment_visit(self, profile_id: str, timestamp: str = "", snapshot_rel: Optional[str] = None) -> None:
+    def increment_visit(self, profile_id: str, timestamp: str = "", snapshot_rel: Optional[str] = None, photo_rel: Optional[str] = None) -> None:
         p = self._find(profile_id)
         if not p:
             return
@@ -425,6 +425,17 @@ class CustomerProfileBank:
             p["last_seen_at"] = timestamp
         if snapshot_rel:
             p["latest_snapshot_rel"] = snapshot_rel
+        if photo_rel:
+            p["photo_rel"] = photo_rel
+        self._save()
+
+    def set_photo(self, profile_id: str, photo_rel: str) -> None:
+        p = self._find(profile_id)
+        if not p or not photo_rel:
+            return
+        p["photo_rel"] = photo_rel
+        if not p.get("latest_snapshot_rel"):
+            p["latest_snapshot_rel"] = photo_rel
         self._save()
 
     def link_sale(self, profile_id: str, sale_info: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1159,6 +1170,62 @@ def _boxes_overlap_or_near(
 
 
 # ----------------------------------------------------------------------
+# SÜPÜRGE / PASPAS (TEMİZLİK ARACI) ALGILAMA — YANLIŞ ALARM ENGELLEME
+# ----------------------------------------------------------------------
+
+def detect_broom_or_mop_near_person(
+    frame_bgr: np.ndarray,
+    fg_mask: Optional[np.ndarray],
+    person_box: Tuple[int, int, int, int],
+) -> bool:
+    """Kişinin yanında/elinde uzun düz saplı süpürge veya paspas olup olmadığını Hough çizgi + kontur ile tespit eder."""
+    h, w = frame_bgr.shape[:2]
+    px, py, pw, ph = person_box
+    pad_x = max(24, int(pw * 0.65))
+    pad_y = max(14, int(ph * 0.20))
+    x1 = max(0, px - pad_x)
+    y1 = max(0, py - pad_y)
+    x2 = min(w, px + pw + pad_x)
+    y2 = min(h, py + ph + pad_y)
+    if x2 - x1 < 20 or y2 - y1 < 28:
+        return False
+
+    roi = frame_bgr[y1:y2, x1:x2]
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 55, 150)
+
+    # Eğer hareket maskesi varsa, hareketli ön plan çevresindeki sap çizgilerine odaklan
+    if fg_mask is not None and fg_mask.shape[:2] == (h, w):
+        dil = cv2.dilate(fg_mask[y1:y2, x1:x2], cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+        edges = cv2.bitwise_and(edges, dil)
+
+    lines = cv2.HoughLinesP(
+        edges,
+        rho=1,
+        theta=np.pi / 180.0,
+        threshold=24,
+        minLineLength=max(30, int(ph * 0.42)),
+        maxLineGap=8,
+    )
+    if lines is None:
+        return False
+
+    roi_h = y2 - y1
+    for ln in np.reshape(lines, (-1, 4)):
+        lx1, ly1, lx2, ly2 = [int(v) for v in ln]
+        dx = abs(lx2 - lx1)
+        dy = abs(ly2 - ly1)
+        length = math.hypot(dx, dy)
+        if length < max(30, int(ph * 0.42)):
+            continue
+        angle_deg = math.degrees(math.atan2(dy, max(1, dx)))
+        # Süpürge/paspas sapı genelde 22°-84° eğimli ve zemine (alt yarıya) doğru uzanır
+        if 22.0 <= angle_deg <= 84.0 and max(ly1, ly2) >= int(roi_h * 0.58):
+            return True
+    return False
+
+
+# ----------------------------------------------------------------------
 # ÇOKLU KİŞİ TAKİBİ, KAPI ÇİZGİSİ SAYIMI & DURUM MAKİNESİ
 # ----------------------------------------------------------------------
 
@@ -1175,6 +1242,9 @@ class TrackedPerson:
     staff_id: Optional[str] = None
     staff_name: Optional[str] = None
     staff_score: float = 0.0
+    holding_broom: bool = False
+    broom_frames: int = 0
+    reclassified_as_staff: bool = False
     carrying_bag: bool = False
     bag_frames: int = 0
     touched_shelf: bool = False
@@ -1258,6 +1328,8 @@ class PersonAndBagTracker:
                 "pre_exit_shelf_probes": [],
                 "suspicious_tracks": [],
                 "staff_seen": [],
+                "newly_identified_staff": [],
+                "broom_detected": False,
                 "bags_count": 0,
             }
 
@@ -1303,7 +1375,7 @@ class PersonAndBagTracker:
                 continue
             matched_tids.add(tid)
             matched_dis.add(di)
-            self._update_track(self.tracks[tid], detections[di], frame_bgr, bags, shelf_zones_px, now_epoch, timestamp_str)
+            self._update_track(self.tracks[tid], detections[di], frame_bgr, fg_mask, bags, shelf_zones_px, now_epoch, timestamp_str)
 
         # Eşleşmeyen algılamalar için yeni track aç
         for di in unmatched_dets:
@@ -1322,7 +1394,7 @@ class PersonAndBagTracker:
                 last_seen_epoch=now_epoch,
                 last_side=self._side_of_door(cx, w),
             )
-            self._update_track(tr, box, frame_bgr, bags, shelf_zones_px, now_epoch, timestamp_str)
+            self._update_track(tr, box, frame_bgr, fg_mask, bags, shelf_zones_px, now_epoch, timestamp_str)
             self.tracks[tid] = tr
 
         # Eşleşmeyen track'lerin missed sayacını artır ve eskiyenleri sil
@@ -1332,6 +1404,7 @@ class PersonAndBagTracker:
         pre_exit_shelf_probes: List[TrackedPerson] = []
         suspicious_tracks: List[TrackedPerson] = []
         staff_seen: List[TrackedPerson] = []
+        newly_identified_staff: List[TrackedPerson] = []
 
         for tid in list(self.tracks.keys()):
             tr = self.tracks[tid]
@@ -1339,10 +1412,15 @@ class PersonAndBagTracker:
                 tr.missed_frames += 1
                 if tr.missed_frames > self.max_missed_frames:
                     # Dükkana hiç girmeden kapı önünden geçip gittiyse 'gelen geçen' olarak say
-                    if not tr.is_staff and not tr.ever_inside and tr.outside_frames >= 2:
+                    if not tr.is_staff and not tr.holding_broom and not tr.ever_inside and tr.outside_frames >= 2:
                         new_passerbys.append(tr)
                     del self.tracks[tid]
                     continue
+
+            # Eğer daha önce müşteri girişi sayılmış bir iz sonradan çalışan veya süpürge tutan olarak tanındıysa geri al!
+            if (tr.is_staff or tr.holding_broom) and tr.counted_entry and not tr.reclassified_as_staff:
+                tr.reclassified_as_staff = True
+                newly_identified_staff.append(tr)
 
             cur_side = self._side_of_door(tr.centroid[0], w)
             if cur_side == "inside":
@@ -1354,13 +1432,13 @@ class PersonAndBagTracker:
             prev_side = tr.last_side
             if prev_side is not None and cur_side != prev_side:
                 if prev_side == "outside" and cur_side == "inside":
-                    if tr.is_staff:
+                    if tr.is_staff or tr.holding_broom:
                         staff_seen.append(tr)
                     elif not tr.counted_entry:
                         tr.counted_entry = True
                         new_entries.append(tr)
                 elif prev_side == "inside" and cur_side == "outside":
-                    if tr.is_staff:
+                    if tr.is_staff or tr.holding_broom:
                         staff_seen.append(tr)
                     elif not tr.counted_exit:
                         tr.counted_exit = True
@@ -1368,9 +1446,9 @@ class PersonAndBagTracker:
             tr.last_side = cur_side
 
             # Dükkandan çıkmadan önce rafa el uzatıp alma/bırakma ve şüpheli hareket analizi
-            if not tr.is_staff and cur_side == "inside":
+            # Çalışan veya süpürge/paspas ile temizlik yapan kişide ASLA bip-bip alarmı üretme!
+            if not tr.is_staff and not tr.holding_broom and cur_side == "inside":
                 if tr.touched_shelf and not tr.currently_reaching_shelf and not tr.pre_exit_beep_sent and not tr.has_receipt:
-                    # Eli/vücudu raftan çekildi ama henüz kasada fiş kesilmedi -> çıkmadan önce 1x BİP uyarısı
                     tr.pre_exit_beep_sent = True
                     pre_exit_shelf_probes.append(tr)
 
@@ -1378,6 +1456,7 @@ class PersonAndBagTracker:
                     tr.suspicion_alert_sent = True
                     suspicious_tracks.append(tr)
 
+        broom_active = any(tr.holding_broom for tr in self.tracks.values())
         return {
             "active_tracks": list(self.tracks.values()),
             "new_entries": new_entries,
@@ -1386,6 +1465,8 @@ class PersonAndBagTracker:
             "pre_exit_shelf_probes": pre_exit_shelf_probes,
             "suspicious_tracks": suspicious_tracks,
             "staff_seen": staff_seen,
+            "newly_identified_staff": newly_identified_staff,
+            "broom_detected": broom_active,
             "bags_count": len(bags),
         }
 
@@ -1394,6 +1475,7 @@ class PersonAndBagTracker:
         tr: TrackedPerson,
         box: Tuple[int, int, int, int],
         frame_bgr: np.ndarray,
+        fg_mask: Optional[np.ndarray],
         bags: List[Tuple[int, int, int, int]],
         shelf_zones_px: Optional[List[Tuple[str, int, int, int, int]]],
         now_epoch: float,
@@ -1419,6 +1501,14 @@ class PersonAndBagTracker:
                 tr.staff_id = match["id"]
                 tr.staff_name = match["name"]
                 tr.staff_score = score
+
+        # Süpürge / paspas (temizlik aracı) kontrolü -> temizlik yapan kişide yanlış alarmı tamamen engelle!
+        if detect_broom_or_mop_near_person(frame_bgr, fg_mask, box):
+            tr.broom_frames += 1
+            if tr.broom_frames >= 2:
+                tr.holding_broom = True
+                tr.suspicion_score = 0.0
+                tr.suspicion_reasons.clear()
 
         # Poşet taşıma kontrolü
         had_bag = tr.carrying_bag

@@ -1,8 +1,12 @@
 'use strict';
 
 /**
- * Gallus Mama POS — Gelişmiş AI Kamera Koruma, Sürekli Hırsızlık Sireni,
- * Kanıt SS, Çalışan Hafızası, 3 Dakika Hareket Kaydı, En Çok Gelen Müşteriler & Ortam Temizliği Katmanı
+ * Gallus Mama POS — Birleşik Alt Barlı AI Kamera Güvenlik Merkezi (v1.3.0)
+ * - Tam genişlikte temiz alt bar: AI Kamera · Giren Kişi Sayısı · Geçen Kişi Sayısı · Temizlik Yüzdesi · Siren
+ * - Süpürge / paspas tanıma -> temizlik sırasında yanlış alarmı engeller
+ * - Hırsızlık / fişsiz çıkış bildirimine tıklayınca o anın MP4 kaydını ve HD kanıt SS'lerini anında oynatır
+ * - Sadık / En Çok Gelen Müşteriler listesinde her müşterinin kendi görseli (portre) yer alır
+ * - Çalışan hafızası görselleriyle kaydedilir ve girip çıktığında müşteri olarak sayılmaz
  */
 (function initGallusPosCameraGuard() {
   const beepedPromptIds = new Set();
@@ -73,6 +77,7 @@
     const st = document.createElement('style');
     st.id = 'gm-pos-guard-styles';
     st.textContent = `
+      body { padding-bottom: 44px !important; }
       #gm-continuous-siren-bar {
         position: fixed;
         top: 0;
@@ -94,6 +99,63 @@
       @keyframes gmSirenPulse {
         from { background: #b91c1c; }
         to { background: #ef4444; }
+      }
+      #gm-ai-bottom-bar {
+        position: fixed;
+        bottom: 0;
+        left: 0;
+        right: 0;
+        height: 40px;
+        z-index: 2147483495;
+        background: linear-gradient(90deg, #0b192c, #0f2942 45%, #0b192c);
+        color: #e2e8f0;
+        border-top: 1px solid rgba(56, 189, 248, 0.35);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 14px;
+        gap: 10px;
+        font-family: 'Segoe UI', system-ui, sans-serif;
+        font-size: 0.8rem;
+        box-shadow: 0 -4px 18px rgba(0, 0, 0, 0.32);
+      }
+      .gm-bar-group {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        min-width: 0;
+        overflow: hidden;
+      }
+      .gm-bar-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        background: rgba(15, 23, 42, 0.72);
+        border: 1px solid rgba(148, 163, 184, 0.25);
+        border-radius: 999px;
+        padding: 4px 10px;
+        white-space: nowrap;
+        font-weight: 600;
+      }
+      .gm-bar-chip b { color: #38bdf8; font-weight: 800; }
+      .gm-bar-clean-good b { color: #34d399; }
+      .gm-bar-clean-warn b { color: #fbbf24; }
+      .gm-bar-clean-bad b { color: #f87171; }
+      .gm-bar-btn {
+        border: 0;
+        border-radius: 7px;
+        padding: 5px 11px;
+        font-size: 0.76rem;
+        font-weight: 700;
+        cursor: pointer;
+        color: #fff;
+        background: #0284c7;
+        white-space: nowrap;
+      }
+      .gm-bar-btn:hover { filter: brightness(1.12); }
+      .gm-bar-btn.siren-on {
+        background: #dc2626;
+        animation: gmSirenPulse 0.9s infinite alternate;
       }
       #gm-pos-prompt-stack {
         position: fixed;
@@ -158,10 +220,12 @@
       .gm-guard-btn.ok { background: #059669; }
       .gm-guard-btn.sale { background: #2563eb; }
       .gm-guard-btn.alarm { background: #dc2626; }
+      .gm-guard-btn.play { background: #7c3aed; }
       .gm-guard-ss-row {
         display: flex;
         gap: 6px;
         margin-bottom: 8px;
+        cursor: pointer;
       }
       .gm-guard-snap {
         flex: 1;
@@ -177,36 +241,22 @@
         border-radius: 8px;
         border: 2px solid #ef4444;
       }
-      #gm-ai-guard-pill {
-        position: fixed;
-        bottom: 5px;
-        right: 14px;
-        z-index: 2147483490;
-        background: #0f3d4c;
-        color: #ecfeff;
-        border: 1px solid rgba(125, 211, 252, 0.35);
-        border-radius: 7px;
-        padding: 6px 11px;
-        font: 600 12px 'Segoe UI', system-ui, sans-serif;
-        cursor: pointer;
-        box-shadow: 0 4px 14px rgba(0,0,0,0.25);
-      }
-      #gm-ai-guard-pill:hover { background: #155e75; }
-      #gm-ai-guard-modal {
+      #gm-ai-guard-modal, #gm-evidence-player-modal {
         position: fixed;
         inset: 0;
-        z-index: 2147483550;
-        background: rgba(2, 6, 23, 0.72);
+        z-index: 2147483560;
+        background: rgba(2, 6, 23, 0.76);
         display: none;
         align-items: center;
         justify-content: center;
         padding: 16px;
       }
-      #gm-ai-guard-modal.open { display: flex; }
+      #gm-evidence-player-modal { z-index: 2147483610; }
+      #gm-ai-guard-modal.open, #gm-evidence-player-modal.open { display: flex; }
       .gm-ai-dialog {
         background: #0f172a;
         color: #f1f5f9;
-        width: min(980px, 100%);
+        width: min(1020px, 100%);
         max-height: 90vh;
         overflow-y: auto;
         border-radius: 14px;
@@ -235,6 +285,15 @@
         margin-bottom: 12px;
         border: 1px solid #334155;
       }
+      .gm-avatar-thumb {
+        width: 44px;
+        height: 44px;
+        border-radius: 8px;
+        object-fit: cover;
+        border: 1px solid #475569;
+        cursor: pointer;
+        background: #0f172a;
+      }
     `;
     document.head.appendChild(st);
   }
@@ -246,8 +305,8 @@
       siren = document.createElement('div');
       siren.id = 'gm-continuous-siren-bar';
       siren.innerHTML = `
-        <div style="font-weight:800; font-size:0.95rem;">
-          🚨 SÜREKLİ HIRSIZLIK ALARMI ÇALIYOR: <span id="gm-siren-reason"></span>
+        <div style="font-weight:800; font-size:0.95rem; cursor:pointer;" id="gm-siren-play-link" title="O anın kaydını izlemek için tıklayın">
+          🚨 SÜREKLİ HIRSIZLIK ALARMI ÇALIYOR: <span id="gm-siren-reason"></span> <span style="text-decoration:underline; margin-left:6px;">🎬 Kaydı İzle</span>
         </div>
         <button type="button" id="gm-siren-stop-btn" style="background:#fff; color:#991b1b; border:0; border-radius:8px; padding:7px 14px; font-weight:800; cursor:pointer;">
           🔇 ALARMI SUSTUR / KONTROL EDİLDİ
@@ -255,6 +314,48 @@
       `;
       document.body.appendChild(siren);
       siren.querySelector('#gm-siren-stop-btn')?.addEventListener('click', stopContinuousAlarm);
+      siren.querySelector('#gm-siren-play-link')?.addEventListener('click', () => {
+        const latestAlarm = activePrompts.find((p) => p.clip_rel || p.snapshot_rel);
+        if (latestAlarm) {
+          openEvidencePlayer({
+            title: latestAlarm.title || 'Hırsızlık Kaydı',
+            subtitle: latestAlarm.question || continuousAlarmReason,
+            clipRel: latestAlarm.clip_rel,
+            snapshotRel: latestAlarm.snapshot_rel,
+            cropRel: latestAlarm.person_crop_rel
+          });
+        } else {
+          openGuardDashboardModal();
+        }
+      });
+    }
+
+    let bottomBar = document.getElementById('gm-ai-bottom-bar');
+    if (!bottomBar) {
+      bottomBar = document.createElement('div');
+      bottomBar.id = 'gm-ai-bottom-bar';
+      bottomBar.innerHTML = `
+        <div class="gm-bar-group">
+          <span style="font-weight:800; color:#7dd3fc; white-space:nowrap;">🛡️ AI Kamera</span>
+          <span class="gm-bar-chip">🟢 Giren Kişi Sayısı: <b id="gm-bar-entries">0</b></span>
+          <span class="gm-bar-chip">🚶 Geçen Kişi Sayısı: <b id="gm-bar-passerby">0</b></span>
+          <span class="gm-bar-chip gm-bar-clean-good" id="gm-bar-clean-chip">✨ Temizlik Yüzdesi: <b id="gm-bar-clean">%95</b></span>
+          <span class="gm-bar-chip" id="gm-bar-broom-chip" style="display:none; border-color:#34d399; color:#6ee7b7;">🧹 Süpürge Algılandı (Temizlik Modu)</span>
+        </div>
+        <div class="gm-bar-group">
+          <button type="button" class="gm-bar-btn" id="gm-bar-siren-btn" style="background:#334155;">🔔 Siren: Sakin</button>
+          <button type="button" class="gm-bar-btn" id="gm-bar-open-panel">📊 AI Kamera Paneli</button>
+        </div>
+      `;
+      document.body.appendChild(bottomBar);
+      bottomBar.querySelector('#gm-bar-open-panel')?.addEventListener('click', openGuardDashboardModal);
+      bottomBar.querySelector('#gm-bar-siren-btn')?.addEventListener('click', () => {
+        if (continuousAlarmActive) {
+          stopContinuousAlarm();
+        } else {
+          openGuardDashboardModal();
+        }
+      });
     }
 
     let stack = document.getElementById('gm-pos-prompt-stack');
@@ -262,16 +363,6 @@
       stack = document.createElement('div');
       stack.id = 'gm-pos-prompt-stack';
       document.body.appendChild(stack);
-    }
-
-    let pill = document.getElementById('gm-ai-guard-pill');
-    if (!pill) {
-      pill = document.createElement('button');
-      pill.type = 'button';
-      pill.id = 'gm-ai-guard-pill';
-      pill.textContent = '🛡️ AI Kamera & Müşteri Profilleri';
-      pill.addEventListener('click', openGuardDashboardModal);
-      document.body.appendChild(pill);
     }
 
     let modal = document.getElementById('gm-ai-guard-modal');
@@ -283,6 +374,57 @@
       });
       document.body.appendChild(modal);
     }
+
+    let playerModal = document.getElementById('gm-evidence-player-modal');
+    if (!playerModal) {
+      playerModal = document.createElement('div');
+      playerModal.id = 'gm-evidence-player-modal';
+      playerModal.addEventListener('click', (e) => {
+        if (e.target === playerModal) closeEvidencePlayer();
+      });
+      document.body.appendChild(playerModal);
+    }
+  }
+
+  function closeEvidencePlayer() {
+    const pm = document.getElementById('gm-evidence-player-modal');
+    if (pm) {
+      pm.classList.remove('open');
+      pm.innerHTML = '';
+    }
+  }
+
+  function openEvidencePlayer({ title, subtitle, clipRel, snapshotRel, cropRel }) {
+    ensureContainers();
+    const pm = document.getElementById('gm-evidence-player-modal');
+    if (!pm) return;
+    pm.classList.add('open');
+
+    const videoHtml = clipRel
+      ? `<video controls autoplay playsinline style="width:100%; max-height:420px; border-radius:10px; background:#000; border:1px solid #475569;" src="/api/camera/media/${encodeURI(clipRel)}"></video>`
+      : `<div style="padding:18px; background:#1e293b; border-radius:10px; text-align:center; color:#cbd5e1; font-size:0.84rem;">📹 Olay klibi hazırlanıyor veya yalnızca anlık kanıt görselleri mevcut.</div>`;
+
+    const imgsHtml = (snapshotRel || cropRel)
+      ? `<div style="display:flex; gap:10px; margin-top:10px; flex-wrap:wrap; align-items:flex-start;">
+          ${snapshotRel ? `<div style="flex:1; min-width:240px;"><div style="font-size:0.74rem; color:#94a3b8; margin-bottom:4px;">📸 Olay Anı HD Kanıt SS</div><img src="/api/camera/media/${encodeURI(snapshotRel)}" style="width:100%; max-height:240px; object-fit:contain; border-radius:8px; border:1px solid #475569; background:#020617;"></div>` : ''}
+          ${cropRel ? `<div style="width:180px;"><div style="font-size:0.74rem; color:#fca5a5; margin-bottom:4px;">🔍 Kişi Yakın Çekim</div><img src="/api/camera/media/${encodeURI(cropRel)}" style="width:100%; max-height:240px; object-fit:contain; border-radius:8px; border:2px solid #ef4444; background:#020617;"></div>` : ''}
+         </div>`
+      : '';
+
+    pm.innerHTML = `
+      <div class="gm-ai-dialog" style="width:min(780px, 100%);">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:10px;">
+          <div>
+            <div style="font-weight:800; font-size:1rem;">🎬 ${escHtml(title || 'Olay Kaydı & Kanıt Görüntüsü')}</div>
+            <div style="font-size:0.78rem; color:#94a3b8;">${escHtml(subtitle || '')}</div>
+          </div>
+          <button type="button" class="gm-guard-btn" id="gm-ev-player-close">✕ Kapat</button>
+        </div>
+        ${videoHtml}
+        ${imgsHtml}
+      </div>
+    `;
+    pm.querySelector('#gm-ev-player-close')?.addEventListener('click', closeEvidencePlayer);
   }
 
   async function stopContinuousAlarm() {
@@ -298,6 +440,7 @@
       continuousAlarmReason = '';
       syncContinuousSirenLoop();
       renderSirenBar();
+      updateBottomBar();
       if (typeof window.showToast === 'function' && j.message) window.showToast(j.message);
     } catch (_) {}
   }
@@ -344,10 +487,10 @@
     }
 
     const nowSec = Date.now() / 1000;
-    stack.innerHTML = visible.map((p) => {
+    stack.innerHTML = visible.map((p, idx) => {
       const sev = escHtml(p.severity || 'info');
       const snapHtml = (p.snapshot_rel || p.person_crop_rel)
-        ? `<div class="gm-guard-ss-row">
+        ? `<div class="gm-guard-ss-row" data-play-idx="${idx}" title="O anın kaydını oynatmak için tıklayın">
             ${p.snapshot_rel ? `<img class="gm-guard-snap" src="/api/camera/media/${encodeURI(p.snapshot_rel)}" alt="Kanıt SS">` : ''}
             ${p.person_crop_rel ? `<img class="gm-guard-crop" src="/api/camera/media/${encodeURI(p.person_crop_rel)}" alt="Kişi Yakın Çekim">` : ''}
            </div>`
@@ -358,21 +501,28 @@
         countdownHtml = `<div style="font-size:0.75rem; color:#fca5a5; font-weight:700; margin-bottom:7px;">⏱️ Otomatik hırsızlık bildirimine kalan: ${rem} sn</div>`;
       }
 
+      const playBtnHtml = (p.clip_rel || p.snapshot_rel)
+        ? `<button type="button" class="gm-guard-btn play" data-play-idx="${idx}">🎬 Kaydı Oynat</button>`
+        : '';
+
       let buttonsHtml = '';
       if (p.kind === 'no_purchase_exit_prompt') {
         buttonsHtml = `
+          ${playBtnHtml}
           <button type="button" class="gm-guard-btn ok" data-pid="${escHtml(p.id)}" data-dec="confirmed_no_purchase">✅ Evet, Almadan Çıktı</button>
           <button type="button" class="gm-guard-btn sale" data-pid="${escHtml(p.id)}" data-dec="will_enter_sale">🧾 Fiş Kesilecek</button>
-          <button type="button" class="gm-guard-btn alarm" data-pid="${escHtml(p.id)}" data-dec="report_theft">🚨 Ürün Aldı (Sürekli Alarm)</button>
+          <button type="button" class="gm-guard-btn alarm" data-pid="${escHtml(p.id)}" data-dec="report_theft">🚨 Ürün Aldı (Alarm)</button>
         `;
       } else if (p.kind === 'exit_intervention_prompt') {
         buttonsHtml = `
-          <button type="button" class="gm-guard-btn ok" data-pid="${escHtml(p.id)}" data-dec="employee_stopped_ok">🛑 Kontrol Edildi / Alarmı Sustur</button>
+          ${playBtnHtml}
+          <button type="button" class="gm-guard-btn ok" data-pid="${escHtml(p.id)}" data-dec="employee_stopped_ok">🛑 Kontrol Edildi / Sustur</button>
           <button type="button" class="gm-guard-btn sale" data-pid="${escHtml(p.id)}" data-dec="will_enter_sale">🧾 Fişi Kesiliyor</button>
           <button type="button" class="gm-guard-btn alarm" data-pid="${escHtml(p.id)}" data-dec="report_theft">🚨 Hırsızlık Bildir!</button>
         `;
       } else {
         buttonsHtml = `
+          ${playBtnHtml}
           <button type="button" class="gm-guard-btn ok" data-pid="${escHtml(p.id)}" data-dec="dismiss">🔇 Anlaşıldı / Sustur</button>
           ${p.kind === 'pos_cashier_warning' ? `<button type="button" class="gm-guard-btn alarm" data-pid="${escHtml(p.id)}" data-dec="report_theft">🚨 Hırsızlık Alarmı Çal</button>` : ''}
         `;
@@ -380,7 +530,7 @@
 
       return `
         <div class="gm-guard-card sev-${sev}">
-          <div class="gm-guard-title">
+          <div class="gm-guard-title" data-play-idx="${idx}" style="cursor:pointer;" title="O anın kaydını izlemek için tıklayın">
             <span>${escHtml(p.title || 'Kamera Bildirimi')}</span>
             <span style="font-size:0.72rem; opacity:0.75;">${escHtml((p.occurred_at || '').slice(-8))}</span>
           </div>
@@ -397,17 +547,55 @@
         resolvePrompt(btn.getAttribute('data-pid'), btn.getAttribute('data-dec'));
       });
     });
+    stack.querySelectorAll('[data-play-idx]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const p = visible[Number(el.getAttribute('data-play-idx'))];
+        if (!p) return;
+        openEvidencePlayer({
+          title: p.title || 'Olay Kaydı',
+          subtitle: p.question || '',
+          clipRel: p.clip_rel,
+          snapshotRel: p.snapshot_rel,
+          cropRel: p.person_crop_rel
+        });
+      });
+    });
   }
 
-  function updatePillSummary() {
-    const pill = document.getElementById('gm-ai-guard-pill');
-    if (!pill || !latestStats) return;
+  function updateBottomBar() {
+    if (!latestStats) return;
     const entries = Number(latestStats.customer_entries || 0);
     const passer = Number(latestStats.passerby_count || 0);
-    const cleanScore = latestStats.auto_layout?.cleaning?.environment_cleanliness_score;
-    const cleanTxt = cleanScore != null ? ` · ✨ %${Math.round(cleanScore)}` : '';
+    const cleanScore = Math.round(Number(latestStats.auto_layout?.cleaning?.environment_cleanliness_score ?? 95));
     const alarms = Number(latestStats.stolen_alarms || latestStats.unpaid_alarms || 0);
-    pill.textContent = `🛡️ AI Kamera: Giren ${entries} · Geçen ${passer}${cleanTxt}${alarms > 0 ? ` · 🚨 ${alarms}` : ''}`;
+    const broomOn = Boolean(latestStats.broom_cleaning_active);
+
+    const elEntries = document.getElementById('gm-bar-entries');
+    const elPasser = document.getElementById('gm-bar-passerby');
+    const elClean = document.getElementById('gm-bar-clean');
+    const elCleanChip = document.getElementById('gm-bar-clean-chip');
+    const elBroom = document.getElementById('gm-bar-broom-chip');
+    const elSiren = document.getElementById('gm-bar-siren-btn');
+
+    if (elEntries) elEntries.textContent = String(entries);
+    if (elPasser) elPasser.textContent = String(passer);
+    if (elClean) elClean.textContent = `%${cleanScore}`;
+    if (elCleanChip) {
+      elCleanChip.className = 'gm-bar-chip ' + (cleanScore >= 75 ? 'gm-bar-clean-good' : (cleanScore >= 55 ? 'gm-bar-clean-warn' : 'gm-bar-clean-bad'));
+    }
+    if (elBroom) {
+      elBroom.style.display = broomOn ? 'inline-flex' : 'none';
+    }
+    if (elSiren) {
+      if (continuousAlarmActive) {
+        elSiren.className = 'gm-bar-btn siren-on';
+        elSiren.textContent = '🚨 SİREN ÇALIYOR — SUSTUR';
+      } else {
+        elSiren.className = 'gm-bar-btn';
+        elSiren.style.background = alarms > 0 ? '#b91c1c' : '#334155';
+        elSiren.textContent = alarms > 0 ? `🚨 Alarm: ${alarms} Olay` : '🔔 Siren: Sakin';
+      }
+    }
   }
 
   async function pollPosPrompts() {
@@ -435,7 +623,7 @@
         }
       }
       renderPromptStack();
-      updatePillSummary();
+      updateBottomBar();
     } catch (_) {}
   }
 
@@ -449,18 +637,20 @@
     const modal = document.getElementById('gm-ai-guard-modal');
     if (!modal) return;
     modal.classList.add('open');
-    modal.innerHTML = `<div class="gm-ai-dialog">⏳ Kamera analizi, en çok gelen müşteriler, çalışan hafızası ve ortam temizliği yükleniyor...</div>`;
+    modal.innerHTML = `<div class="gm-ai-dialog">⏳ Kamera analizi, sadık müşteriler, çalışan görselleri ve hırsızlık kayıtları yükleniyor...</div>`;
 
     try {
       const fetcher = getFetcher();
-      const [statsRes, topRes, staffRes] = await Promise.all([
+      const [statsRes, topRes, staffRes, evRes] = await Promise.all([
         fetcher('/api/camera/stats', { cache: 'no-store' }),
-        fetcher('/api/camera/top-customers?limit=15', { cache: 'no-store' }),
-        fetcher('/api/camera/staff', { cache: 'no-store' })
+        fetcher('/api/camera/top-customers?limit=20', { cache: 'no-store' }),
+        fetcher('/api/camera/staff', { cache: 'no-store' }),
+        fetcher('/api/camera/events?limit=25', { cache: 'no-store' })
       ]);
       const st = statsRes.ok ? await statsRes.json() : {};
       const topJson = topRes.ok ? await topRes.json() : { top_customers: [] };
       const staffJson = staffRes.ok ? await staffRes.json() : { staff: [] };
+      const evJson = evRes.ok ? await evRes.json() : { events: [] };
       latestStats = st;
 
       const layout = st.auto_layout || {};
@@ -470,6 +660,9 @@
       const cov = clean.coverage_pct || {};
       const topCustomers = Array.isArray(topJson.top_customers) ? topJson.top_customers : (st.top_customers || []);
       const staffList = Array.isArray(staffJson.staff) ? staffJson.staff : (st.staff_profiles || []);
+      const alarmEvents = (Array.isArray(evJson.events) ? evJson.events : []).filter(
+        (e) => ['product_stolen_alarm', 'unpaid_exit_alarm', 'shelf_pickup'].includes(e.kind) || e.status === 'theft_alert_sent'
+      ).slice(0, 8);
       const recDir = st.recording_dir || '';
       const recMin = Math.round(Number(st.motion_record_duration_seconds || 180) / 60);
 
@@ -477,8 +670,8 @@
         <div class="gm-ai-dialog">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; border-bottom:1px solid #334155; padding-bottom:10px;">
             <div>
-              <div style="font-size:1.05rem; font-weight:800;">🛡️ AI Kamera Güvenlik Merkezi — Sürekli Alarm, Çalışan Hafızası, Top Müşteriler & Ortam Temizliği</div>
-              <div style="font-size:0.75rem; color:#94a3b8;">Hareket algılandığında ${recMin} dk kayıt · Kanıt SS · Otomatik kapı/raf/ürün/zemin/masa tespiti</div>
+              <div style="font-size:1.05rem; font-weight:800;">🛡️ AI Kamera Güvenlik Merkezi — Sadık Müşteriler, Çalışan Hafızası & Ortam Temizliği</div>
+              <div style="font-size:0.75rem; color:#94a3b8;">Hareket algılandığında ${recMin} dk kayıt · Süpürge algılama aktif · Bildirime tıkla kaydı izle</div>
             </div>
             <div style="display:flex; gap:6px;">
               ${st.continuous_alarm_active ? `<button type="button" class="gm-guard-btn alarm" id="gm-ai-stop-siren">🔇 Sürekli Alarmı Sustur</button>` : ''}
@@ -487,10 +680,10 @@
           </div>
 
           <div class="gm-ai-kpi-grid">
-            <div class="gm-ai-kpi"><b>${Number(st.passerby_count || 0)}</b><span>Kapı Önü Gelen-Geçen</span></div>
-            <div class="gm-ai-kpi"><b>${Number(st.customer_entries || 0)}</b><span>Dükkana Giren Müşteri</span></div>
+            <div class="gm-ai-kpi"><b>${Number(st.customer_entries || 0)}</b><span>Giren Kişi Sayısı</span></div>
+            <div class="gm-ai-kpi"><b>${Number(st.passerby_count || 0)}</b><span>Geçen Kişi Sayısı</span></div>
+            <div class="gm-ai-kpi"><b style="color:#34d399;">%${Number(clean.environment_cleanliness_score ?? 95).toFixed(0)}</b><span>Temizlik Yüzdesi</span></div>
             <div class="gm-ai-kpi"><b>${Number(st.matched_sales || 0)}</b><span>Fiş Eşleşen Müşteri</span></div>
-            <div class="gm-ai-kpi"><b style="color:#34d399;">%${Number(clean.environment_cleanliness_score ?? 95).toFixed(0)}</b><span>Ortam Temizlik Puanı</span></div>
             <div class="gm-ai-kpi"><b>${Number(st.detected_products_count || 0)}</b><span>Oto. Tespit Ürün</span></div>
             <div class="gm-ai-kpi"><b style="color:#f87171;">${Number(st.stolen_alarms || st.unpaid_alarms || 0)}</b><span>Hırsızlık / Fişsiz Alarm</span></div>
           </div>
@@ -499,19 +692,39 @@
             <button type="button" class="gm-guard-btn sale" id="gm-ai-discover-btn">🔍 Kapı, Zemin, Masa & Ürünleri Tara</button>
             <button type="button" class="gm-guard-btn ok" id="gm-ai-clean-ref-btn">✨ Temiz Ortam Referansı Kaydet</button>
             <button type="button" class="gm-guard-btn" id="gm-ai-manual-ss-btn">📸 Anlık Kanıt SS Al</button>
-            <button type="button" class="gm-guard-btn ok" id="gm-ai-staff-btn">🧠 Çalışanı Hafızaya Kaydet</button>
+            <button type="button" class="gm-guard-btn ok" id="gm-ai-staff-btn">🧠 Çalışanı Görseliyle Hafızaya Kaydet</button>
             <button type="button" class="gm-guard-btn alarm" id="gm-ai-beep3-btn">🚨 3x BİP Alarm Testi</button>
           </div>
 
           <div class="gm-ai-section">
-            <div style="font-weight:800; font-size:0.86rem; margin-bottom:6px;">✨ Gelişmiş Ortam Temizliği & Dağınıklık Analizi — <span style="color:#34d399;">${escHtml(clean.environment_grade || '✨ Mükemmel')}</span></div>
+            <div style="font-weight:800; font-size:0.86rem; margin-bottom:6px;">✨ Ortam Temizliği & Süpürge Algılama — <span style="color:#34d399;">${escHtml(clean.environment_grade || '✨ Mükemmel')}</span></div>
             <div style="font-size:0.78rem; line-height:1.6; color:#cbd5e1;">
-              • <b>Zemin Temizliği:</b> %${Number(zc.floor ?? 95).toFixed(0)} (Döküntü/leke noktası: ${Number(debris.floor || 0)} · Süpürme kapsamı: %${Number(cov.floor || 0).toFixed(0)})<br>
-              • <b>Masa / Tezgâh Temizliği:</b> %${Number(zc.tables ?? 95).toFixed(0)} (Dağınıklık noktası: ${Number(debris.tables || 0)} · Silme kapsamı: %${Number(cov.tables || 0).toFixed(0)})<br>
-              • <b>Dış Giriş Temizliği:</b> %${Number(zc.outside ?? 95).toFixed(0)} (Döküntü noktası: ${Number(debris.outside || 0)} · Süpürme kapsamı: %${Number(cov.outside || 0).toFixed(0)})
-              ${Array.isArray(clean.environment_alerts) && clean.environment_alerts.length ? `<div style="margin-top:5px; color:#fbbf24; font-weight:700;">⚠️ ${escHtml(clean.environment_alerts.join(' · '))}</div>` : ''}
+              • <b>Zemin:</b> %${Number(zc.floor ?? 95).toFixed(0)} (Döküntü: ${Number(debris.floor || 0)} · Süpürme kapsamı: %${Number(cov.floor || 0).toFixed(0)}) &nbsp;|&nbsp;
+                <b>Masalar:</b> %${Number(zc.tables ?? 95).toFixed(0)} (Dağınıklık: ${Number(debris.tables || 0)}) &nbsp;|&nbsp;
+                <b>Dış Giriş:</b> %${Number(zc.outside ?? 95).toFixed(0)}
+              ${st.broom_cleaning_active ? '<div style="margin-top:4px; color:#6ee7b7; font-weight:700;">🧹 Süpürge/paspas algılandı — temizlik sırasında hırsızlık alarmları otomatik sessizde.</div>' : ''}
+              ${Array.isArray(clean.environment_alerts) && clean.environment_alerts.length ? `<div style="margin-top:4px; color:#fbbf24; font-weight:700;">⚠️ ${escHtml(clean.environment_alerts.join(' · '))}</div>` : ''}
             </div>
           </div>
+
+          ${alarmEvents.length ? `
+            <div class="gm-ai-section">
+              <div style="font-weight:800; font-size:0.86rem; margin-bottom:6px;">🚨 Son Hırsızlık / Fişsiz Çıkış Kayıtları (Oynatmak için Tıklayın)</div>
+              <div style="display:flex; flex-direction:column; gap:6px;">
+                ${alarmEvents.map((ev, i) => `
+                  <div data-ev-play="${i}" style="display:flex; align-items:center; justify-content:space-between; gap:10px; background:#0f172a; border:1px solid #475569; border-radius:8px; padding:7px 10px; cursor:pointer;">
+                    <div style="display:flex; align-items:center; gap:9px; min-width:0;">
+                      ${ev.snapshot_rel ? `<img src="/api/camera/media/${encodeURI(ev.snapshot_rel)}" class="gm-avatar-thumb">` : '<span>🚨</span>'}
+                      <div style="font-size:0.76rem; overflow:hidden; text-overflow:ellipsis;">
+                        <b>${escHtml((ev.occurred_at || '').slice(-8))}</b> — ${escHtml(ev.summary || ev.kind)}
+                      </div>
+                    </div>
+                    <button type="button" class="gm-guard-btn play" style="flex-shrink:0;">🎬 Oynat</button>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          ` : ''}
 
           <div class="gm-ai-section">
             <div style="font-weight:800; font-size:0.86rem; margin-bottom:6px;">📹 Hareket Kayıt Konumu (Hareket Algılandığında 3 Dakika / 180 sn Kesintisiz Kayıt)</div>
@@ -522,12 +735,12 @@
           </div>
 
           <div class="gm-ai-section">
-            <div style="font-weight:800; font-size:0.86rem; margin-bottom:6px;">🧠 Hafızaya Kaydedilen Çalışanlar (${staffList.length}) — Müşteri Sayımından & Hırsızlık Alarmından Hariç</div>
+            <div style="font-weight:800; font-size:0.86rem; margin-bottom:6px;">🧠 Hafızaya Kaydedilen Çalışanlar (${staffList.length}) — Girip Çıkarken Müşteri Olarak Sayılmaz</div>
             ${staffList.length ? `
               <div style="display:flex; flex-wrap:wrap; gap:8px;">
                 ${staffList.map((sf) => `
                   <div style="display:flex; align-items:center; gap:8px; background:#0f172a; border:1px solid #334155; border-radius:9px; padding:6px 10px;">
-                    ${sf.photo_rel ? `<img src="/api/camera/media/${encodeURI(sf.photo_rel)}" style="width:36px; height:36px; border-radius:6px; object-fit:cover;">` : '<span style="font-size:1.2rem;">👤</span>'}
+                    ${sf.photo_rel ? `<img src="/api/camera/media/${encodeURI(sf.photo_rel)}" class="gm-avatar-thumb" data-zoom-img="${escHtml(sf.photo_rel)}" data-zoom-title="${escHtml(sf.name)}">` : '<span style="font-size:1.3rem;">👤</span>'}
                     <div style="font-size:0.76rem;">
                       <b>${escHtml(sf.name)}</b> <span style="color:#94a3b8;">(${Number(sf.poses_stored || 1)} açı · ${Number(sf.samples || 1)} örnek)</span>
                     </div>
@@ -535,16 +748,16 @@
                   </div>
                 `).join('')}
               </div>
-            ` : '<div style="font-size:0.77rem; color:#94a3b8;">Henüz çalışan kaydedilmedi. Çalışanınız kamera önündeyken "Çalışanı Hafızaya Kaydet" butonuna basın.</div>'}
+            ` : '<div style="font-size:0.77rem; color:#94a3b8;">Henüz çalışan kaydedilmedi. Çalışanınız kamera önündeyken "Çalışanı Görseliyle Hafızaya Kaydet" butonuna basın.</div>'}
           </div>
 
-          <div style="font-weight:800; font-size:0.88rem; margin-bottom:6px;">🏆 En Çok Gelen Müşteriler & Fiş Eşleşmeleri (${topCustomers.length})</div>
-          <div style="max-height:240px; overflow-y:auto; border:1px solid #334155; border-radius:10px;">
+          <div style="font-weight:800; font-size:0.88rem; margin-bottom:6px;">🏆 Sadık & En Çok Gelen Müşteriler — Görselleri ve Fiş Eşleşmeleri (${topCustomers.length})</div>
+          <div style="max-height:260px; overflow-y:auto; border:1px solid #334155; border-radius:10px;">
             <table style="width:100%; border-collapse:collapse; font-size:0.77rem;">
               <thead>
                 <tr style="background:#1e293b; text-align:left;">
-                  <th style="padding:7px 9px;">Sıra</th>
-                  <th style="padding:7px 9px;">Müşteri Profili</th>
+                  <th style="padding:7px 9px;">Görsel</th>
+                  <th style="padding:7px 9px;">Sıra & Müşteri</th>
                   <th style="padding:7px 9px;">Geliş Sayısı</th>
                   <th style="padding:7px 9px;">Toplam Harcama</th>
                   <th style="padding:7px 9px;">Son Eşleşen Fişler</th>
@@ -552,12 +765,17 @@
               </thead>
               <tbody>
                 ${topCustomers.length ? topCustomers.map((pr) => {
+                  const imgRel = pr.photo_rel || pr.latest_snapshot_rel || '';
                   const recs = (pr.linked_receipts || []).slice(-3).map((r) => `${r.receipt_no || '#' + r.sale_id} (${Number(r.total_amount || 0).toFixed(0)}₺)`).join(', ') || '—';
                   return `
                     <tr style="border-top:1px solid #1e293b;">
-                      <td style="padding:7px 9px; font-weight:800;">#${Number(pr.rank || 1)}</td>
+                      <td style="padding:6px 9px; width:56px;">
+                        ${imgRel
+                          ? `<img src="/api/camera/media/${encodeURI(imgRel)}" class="gm-avatar-thumb" data-zoom-img="${escHtml(imgRel)}" data-zoom-title="${escHtml(pr.label || pr.id)}" title="Büyütmek için tıklayın">`
+                          : `<div class="gm-avatar-thumb" style="display:grid; place-items:center; color:#64748b;">👤</div>`}
+                      </td>
                       <td style="padding:7px 9px;">
-                        <b>${escHtml(pr.label || pr.id)}</b>
+                        <b>#${Number(pr.rank || 1)} · ${escHtml(pr.label || pr.id)}</b>
                         <div style="font-size:0.7rem; color:#38bdf8;">${escHtml(pr.loyalty_tier || '')}</div>
                       </td>
                       <td style="padding:7px 9px; font-weight:800; color:#fbbf24;">${Number(pr.visit_count || 1)} ziyaret</td>
@@ -565,7 +783,7 @@
                       <td style="padding:7px 9px;">${escHtml(recs)}</td>
                     </tr>
                   `;
-                }).join('') : '<tr><td colspan="5" style="padding:14px; text-align:center; color:#94a3b8;">Henüz müşteri ziyareti kaydedilmedi; müşteriler geldikçe otomatik sıralanacaktır.</td></tr>'}
+                }).join('') : '<tr><td colspan="5" style="padding:14px; text-align:center; color:#94a3b8;">Henüz müşteri ziyareti kaydedilmedi; müşteriler geldikçe görselleriyle birlikte otomatik sıralanacaktır.</td></tr>'}
               </tbody>
             </table>
           </div>
@@ -603,7 +821,7 @@
           body: JSON.stringify({ name })
         });
         const j = await r.json().catch(() => ({}));
-        if (typeof window.showToast === 'function') window.showToast(j.message || 'Çalışan hafızaya kaydedildi.');
+        if (typeof window.showToast === 'function') window.showToast(j.message || 'Çalışan görseliyle hafızaya kaydedildi.');
         openGuardDashboardModal();
       });
       modal.querySelector('#gm-ai-save-dir-btn')?.addEventListener('click', async () => {
@@ -628,6 +846,30 @@
           openGuardDashboardModal();
         });
       });
+      modal.querySelectorAll('[data-ev-play]').forEach((row) => {
+        row.addEventListener('click', () => {
+          const ev = alarmEvents[Number(row.getAttribute('data-ev-play'))];
+          if (!ev) return;
+          openEvidencePlayer({
+            title: `Olay Kaydı (${(ev.occurred_at || '').slice(-8)})`,
+            subtitle: ev.summary || '',
+            clipRel: ev.clip_rel,
+            snapshotRel: ev.snapshot_rel || ev.evidence_annotated_rel,
+            cropRel: ev.person_crop_rel
+          });
+        });
+      });
+      modal.querySelectorAll('[data-zoom-img]').forEach((img) => {
+        img.addEventListener('click', () => {
+          openEvidencePlayer({
+            title: img.getAttribute('data-zoom-title') || 'Profil Görseli',
+            subtitle: 'Kayıtlı kamera portresi',
+            clipRel: null,
+            snapshotRel: img.getAttribute('data-zoom-img'),
+            cropRel: null
+          });
+        });
+      });
     } catch (err) {
       modal.innerHTML = `<div class="gm-ai-dialog">⚠️ Kamera servisine ulaşılamadı. <button type="button" class="gm-guard-btn" id="gm-ai-close-err">Kapat</button></div>`;
       modal.querySelector('#gm-ai-close-err')?.addEventListener('click', closeGuardDashboardModal);
@@ -638,18 +880,19 @@
     playGuardBeeps,
     pollPosPrompts,
     stopContinuousAlarm,
-    openGuardDashboardModal
+    openGuardDashboardModal,
+    openEvidencePlayer
   };
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {
       ensureContainers();
-      setTimeout(pollPosPrompts, 1600);
+      setTimeout(pollPosPrompts, 1400);
       setInterval(pollPosPrompts, 2200);
     });
   } else {
     ensureContainers();
-    setTimeout(pollPosPrompts, 1600);
+    setTimeout(pollPosPrompts, 1400);
     setInterval(pollPosPrompts, 2200);
   }
 })();

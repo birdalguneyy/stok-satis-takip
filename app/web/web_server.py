@@ -4466,6 +4466,7 @@ def _handle_tapo_theft_alert(alert_ev: Dict[str, Any]) -> None:
                 return
 
             is_unpaid_exit = kind == "unpaid_exit_alarm"
+            is_stolen = kind == "product_stolen_alarm"
             if not is_unpaid_exit:
                 ops_svc.record_ai_product_movement(
                     {
@@ -4474,19 +4475,25 @@ def _handle_tapo_theft_alert(alert_ev: Dict[str, Any]) -> None:
                         "camera_id": alert_ev.get("camera_model") or "tapo-tc71",
                         "shelf_zone_id": alert_ev.get("shelf_name") or alert_ev.get("shelf_id") or "raf-mama-ana",
                         "movement_type": "product_taken_from_shelf",
-                        "confidence_score": float(alert_ev.get("confidence_score") or 0.85),
+                        "confidence_score": float(alert_ev.get("confidence_score") or 0.90),
                         "pre_event_video_ref": alert_ev.get("before_snapshot_rel"),
-                        "post_event_video_ref": alert_ev.get("clip_rel") or alert_ev.get("after_snapshot_rel"),
+                        "post_event_video_ref": alert_ev.get("clip_rel") or alert_ev.get("snapshot_rel") or alert_ev.get("after_snapshot_rel"),
                         "sale_match_status": "unmatched",
                     }
                 )
-            ops_svc.dispatch_event_notification(
-                event_type="unpaid_exit_alarm" if is_unpaid_exit else "shelf_theft_alert",
-                title=(
+            ev_type = "product_stolen_alarm" if is_stolen else ("unpaid_exit_alarm" if is_unpaid_exit else "shelf_theft_alert")
+            ev_title = (
+                f"🚨 BİP BİP BİP! Ürün Çalındı / Hırsızlık Alarmı ({alert_ev.get('camera_model') or 'Tapo TC71'})"
+                if is_stolen
+                else (
                     f"🚨 BİP BİP! Fişsiz / Ödemesiz Çıkış ({alert_ev.get('camera_model') or 'Tapo TC71'})"
                     if is_unpaid_exit
                     else f"🚨 Hırsızlık / Fişsiz Çıkış Uyarısı ({alert_ev.get('camera_model') or 'Tapo TC71'})"
-                ),
+                )
+            )
+            ops_svc.dispatch_event_notification(
+                event_type=ev_type,
+                title=ev_title,
                 body=alert_ev.get("summary") or "Raftan ürün eksilmesi algılandı, müşteri çıkışından sonraki 5 dk içinde fiş kesilmedi!",
                 url="/?open=camera-security",
                 tag=f"tapo-theft-{alert_ev.get('id', 'alert')}",
@@ -4619,6 +4626,53 @@ def api_tapo_camera_staff_delete(staff_id: str):
         return denied
     deleted = _tapo_guardian.delete_staff(staff_id)
     return jsonify({"ok": deleted}), (200 if deleted else 404)
+
+
+@app.route("/api/camera/customer-profiles", methods=["GET"])
+def api_tapo_customer_profiles():
+    denied = enforce_permission("report:view", "TAPO_CUSTOMER_PROFILES")
+    if denied:
+        return denied
+    limit = request.args.get("limit", default=80, type=int)
+    return jsonify({"ok": True, "profiles": _tapo_guardian.list_customer_profiles(limit=limit)})
+
+
+@app.route("/api/camera/pos-prompts", methods=["GET"])
+def api_tapo_pos_prompts():
+    # Kasiyer POS ekranı canlı yoklama uç noktası (giriş yapmış her POS kullanıcısı erişebilir)
+    if not session.get("user_id") and not request.headers.get("X-Device-Id"):
+        denied = enforce_permission("sale:create", "TAPO_POS_PROMPTS")
+        if denied:
+            return denied
+    inc = request.args.get("all", default="0") == "1"
+    return jsonify({
+        "ok": True,
+        "prompts": _tapo_guardian.get_pos_prompts(include_resolved=inc),
+        "stats": _tapo_guardian.get_daily_stats(),
+    })
+
+
+@app.route("/api/camera/pos-prompts/resolve", methods=["POST"])
+def api_tapo_pos_prompts_resolve():
+    if not session.get("user_id") and not request.headers.get("X-Device-Id"):
+        denied = enforce_permission("sale:create", "TAPO_POS_PROMPTS_RESOLVE")
+        if denied:
+            return denied
+    data = request.get_json(silent=True) or {}
+    res = _tapo_guardian.resolve_pos_prompt(
+        prompt_id=str(data.get("prompt_id") or ""),
+        decision=str(data.get("decision") or "dismiss"),
+        note=str(data.get("note") or ""),
+    )
+    return jsonify(res), (200 if res.get("ok") else 404)
+
+
+@app.route("/api/camera/auto-discover", methods=["POST"])
+def api_tapo_auto_discover():
+    denied = enforce_permission("report:view", "TAPO_AUTO_DISCOVER")
+    if denied:
+        return denied
+    return jsonify(_tapo_guardian.discover_scene_now())
 
 
 @app.route("/api/camera/recalibrate", methods=["POST"])

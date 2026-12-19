@@ -928,6 +928,11 @@ class LocalDesktopServer {
           }
         }
 
+        if (pathname === '/api/camera/pos-prompts' && (!this.hardwareManager || !this.hardwareManager.camera || !this.hardwareManager.camera.sidecarReady)) {
+          sendJson(res, 200, { ok: true, prompts: [], stats: {} });
+          return;
+        }
+
         if (pathname.startsWith('/api/') || pathname.startsWith('/uploads/')) {
           await this._handleApiProxy(req, res, parsedUrl);
           return;

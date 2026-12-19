@@ -65,37 +65,86 @@ class CameraAdapter {
     return null;
   }
 
-  async _pushVaultCredsToSidecar() {
-    if (!this.sidecarReady || !this.settingsStore) return;
-    const raw = this.settingsStore.getSecret('tapo_camera_credentials');
-    if (!raw) return;
+  _readLegacyF8DpapiCreds() {
     try {
-      const creds = JSON.parse(raw);
+      const { safeStorage } = require('electron');
+      if (!safeStorage || !safeStorage.isEncryptionAvailable()) return null;
+      const legacyFile = path.join(process.env.LOCALAPPDATA || '', 'MamaTakip', 'gallus-camera.dpapi');
+      if (!fs.existsSync(legacyFile)) return null;
+      const parsed = JSON.parse(safeStorage.decryptString(fs.readFileSync(legacyFile)));
+      if (parsed && parsed.host && parsed.pass) {
+        return {
+          host: String(parsed.host).trim(),
+          rtspPort: 554,
+          username: String(parsed.user || '').trim(),
+          password: String(parsed.pass || ''),
+          streamPath: '/' + String(parsed.stream || 'stream1').replace(/^\/+/, '')
+        };
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  async _pushVaultCredsToSidecar() {
+    if (!this.sidecarReady) return;
+    let creds = null;
+    if (this.settingsStore) {
+      const raw = this.settingsStore.getSecret('tapo_camera_credentials');
+      if (raw) {
+        try { creds = JSON.parse(raw); } catch (_) {}
+      }
+    }
+    if (!creds || !creds.host) {
+      creds = this._readLegacyF8DpapiCreds();
+    }
+    if (!creds || !creds.host) return;
+    try {
       await fetch(`${this.sidecarOrigin}/api/camera/config`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          enabled: true,
           host: creds.host,
           rtsp_port: creds.rtspPort || 554,
           username: creds.username || '',
           password: creds.password || '',
+          record_stream: creds.streamPath || '/stream1',
           camera_model: 'Tapo TC71',
-          camera_name: this.settingsStore.get('cameraName') || 'Tapo TC71'
+          camera_name: (this.settingsStore && this.settingsStore.get('cameraName')) || 'Tapo Kamera'
         })
       });
+      this.connected = true;
     } catch (_) {}
+  }
+
+  _resolveSidecarLaunch(recDir) {
+    const args = ['--port', String(this.sidecarPort), '--storage-dir', recDir];
+    const packagedExe = process.resourcesPath
+      ? path.join(process.resourcesPath, 'TapoGuardianWorker.exe')
+      : '';
+    if (packagedExe && fs.existsSync(packagedExe)) {
+      return { cmd: packagedExe, args };
+    }
+    const localBuiltExe = path.resolve(__dirname, '..', '..', 'build', 'TapoGuardianWorker.exe');
+    if (fs.existsSync(localBuiltExe)) {
+      return { cmd: localBuiltExe, args };
+    }
+    const workerScript = path.resolve(__dirname, '..', '..', 'scripts', 'tapo_guardian_worker.py');
+    const pyExe = this._findPythonExecutable();
+    if (pyExe && fs.existsSync(workerScript)) {
+      return { cmd: pyExe, args: [workerScript, ...args] };
+    }
+    return null;
   }
 
   startSidecar(storageDir) {
     if (this.sidecarProc) return;
-    const workerScript = path.resolve(__dirname, '..', '..', 'scripts', 'tapo_guardian_worker.py');
-    if (!fs.existsSync(workerScript)) return;
-    const pyExe = this._findPythonExecutable();
-    if (!pyExe) return;
-
     const recDir = storageDir || path.join(this.settingsStore ? this.settingsStore.userDataDir : process.cwd(), 'camera_recordings');
+    const launchSpec = this._resolveSidecarLaunch(recDir);
+    if (!launchSpec) return;
+
     try {
-      const proc = spawn(pyExe, [workerScript, '--port', String(this.sidecarPort), '--storage-dir', recDir], {
+      const proc = spawn(launchSpec.cmd, launchSpec.args, {
         stdio: ['ignore', 'pipe', 'ignore'],
         windowsHide: true
       });
@@ -140,13 +189,16 @@ class CameraAdapter {
     const kind = String((ev && ev.kind) || '');
     const isSystemOpened = kind === 'system_started';
     const isUnpaidExit = kind === 'unpaid_exit_alarm';
+    const isStolen = kind === 'product_stolen_alarm';
 
-    if (isUnpaidExit) {
+    if (isStolen || isUnpaidExit) {
       try {
         const { shell } = require('electron');
         if (shell && typeof shell.beep === 'function') {
-          shell.beep();
-          setTimeout(() => { try { shell.beep(); } catch (_) {} }, 260);
+          const beeps = isStolen ? 3 : 2;
+          for (let i = 0; i < beeps; i++) {
+            setTimeout(() => { try { shell.beep(); } catch (_) {} }, i * 250);
+          }
         }
       } catch (_) {}
     }
@@ -154,12 +206,14 @@ class CameraAdapter {
     if (this.store && typeof this.store.enqueueNotification === 'function') {
       const eventType = isSystemOpened
         ? 'system_started'
-        : (isUnpaidExit ? 'unpaid_exit_alarm' : 'shelf_theft_alert');
+        : (isStolen ? 'product_stolen_alarm' : (isUnpaidExit ? 'unpaid_exit_alarm' : 'shelf_theft_alert'));
       const title = isSystemOpened
         ? '🟢 Sistem / Uygulama Açıldı'
-        : (isUnpaidExit
-            ? `🚨 BİP BİP! Fişsiz / Ödemesiz Çıkış (${ev.camera_model || 'Tapo TC71'})`
-            : `🚨 Hırsızlık / Fişsiz Çıkış Uyarısı (${ev.camera_model || 'Tapo TC71'})`);
+        : (isStolen
+            ? `🚨 BİP BİP BİP! Ürün Çalındı / Hırsızlık Alarmı (${ev.camera_model || 'Tapo TC71'})`
+            : (isUnpaidExit
+                ? `🚨 BİP BİP! Fişsiz / Ödemesiz Çıkış (${ev.camera_model || 'Tapo TC71'})`
+                : `🚨 Hırsızlık / Fişsiz Çıkış Uyarısı (${ev.camera_model || 'Tapo TC71'})`));
       this.store.enqueueNotification({
         eventUuid: `tapo-${kind || 'theft'}-${ev.event_uuid || ev.id || Date.now()}`,
         eventType,

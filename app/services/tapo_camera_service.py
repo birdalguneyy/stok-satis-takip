@@ -29,6 +29,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.config import DATA_DIR, TURKEY_TZ, get_turkey_now, get_turkey_now_str
 from app.services.vision_pipeline import (
+    AutoSceneLayoutDetector,
+    CustomerProfileBank,
     PTZZoneTracker,
     PersonAndBagTracker,
     StaffReIDBank,
@@ -147,6 +149,7 @@ class TapoGuardianEngine:
         self.config_path = self.storage_dir / "tapo_tc71_config.json"
         self.events_path = self.storage_dir / "tapo_tc71_events.json"
         self.staff_profiles_path = self.storage_dir / "staff_profiles.json"
+        self.customer_profiles_path = self.storage_dir / "customer_profiles.json"
         self.on_theft_alert = on_theft_alert
 
         self._lock = threading.RLock()
@@ -158,11 +161,18 @@ class TapoGuardianEngine:
             if e.get("kind") == "shelf_pickup" and e.get("status") in ("waiting_customer_exit", "waiting_receipt")
         ]
         self._recent_sales: List[Dict[str, Any]] = []
+        self._pos_prompts: List[Dict[str, Any]] = []
+        self._pending_interventions: List[Dict[str, Any]] = []
 
         self._staff_bank = StaffReIDBank(
             self.staff_profiles_path,
             similarity_threshold=float(self._config.get("staff_match_threshold") or 0.80),
         )
+        self._customer_bank = CustomerProfileBank(
+            self.customer_profiles_path,
+            similarity_threshold=0.78,
+        )
+        self._scene_detector = AutoSceneLayoutDetector()
         self._ptz_tracker = PTZZoneTracker()
         self._person_tracker = PersonAndBagTracker(
             staff_bank=self._staff_bank,
@@ -203,8 +213,11 @@ class TapoGuardianEngine:
             "bag_tracking_enabled": True,
             "ptz_auto_update_enabled": True,
             "staff_exclusion_enabled": True,
+            "auto_scene_discovery_enabled": True,
+            "ask_on_no_purchase_exit": True,
             "audible_alarm_enabled": True,
             "unpaid_exit_instant_alarm": True,
+            "employee_intervention_seconds": 25.0,
             "unbilled_alert_minutes": 5.0,
             "sale_match_window_seconds": 300.0,
             "staff_match_threshold": 0.80,
@@ -308,11 +321,18 @@ class TapoGuardianEngine:
                 "bag_tracking_enabled",
                 "ptz_auto_update_enabled",
                 "staff_exclusion_enabled",
+                "auto_scene_discovery_enabled",
+                "ask_on_no_purchase_exit",
                 "audible_alarm_enabled",
                 "unpaid_exit_instant_alarm",
             ):
                 if bool_key in patch:
                     next_cfg[bool_key] = bool(patch[bool_key])
+            if "employee_intervention_seconds" in patch and patch.get("employee_intervention_seconds") is not None:
+                try:
+                    next_cfg["employee_intervention_seconds"] = round(max(5.0, min(300.0, float(patch["employee_intervention_seconds"]))), 1)
+                except (ValueError, TypeError):
+                    pass
             if "unbilled_alert_minutes" in patch and patch.get("unbilled_alert_minutes") is not None:
                 try:
                     next_cfg["unbilled_alert_minutes"] = round(max(0.5, min(60.0, float(patch["unbilled_alert_minutes"]))), 2)
@@ -403,7 +423,7 @@ class TapoGuardianEngine:
             )
             alerts_cnt = sum(
                 1 for e in self._events
-                if e.get("status") in ("theft_alert_sent", "unpaid_exit_alarm")
+                if e.get("status") in ("theft_alert_sent", "unpaid_exit_alarm", "product_stolen_alarm")
             )
             daily = self._compute_daily_stats_locked()
             return {
@@ -420,8 +440,11 @@ class TapoGuardianEngine:
                 "pending_shelf_pickups": pending_cnt,
                 "theft_alerts_count": alerts_cnt,
                 "staff_profiles_count": len(self._staff_bank.list_public()),
+                "customer_profiles_count": len(self._customer_bank.list_public(limit=300)),
+                "active_pos_prompts_count": sum(1 for p in self._pos_prompts if not p.get("resolved")),
                 "unbilled_alert_minutes": float(self._config.get("unbilled_alert_minutes") or 5.0),
                 "ptz_status": self._ptz_tracker.status(),
+                "auto_layout": self._scene_detector.get_layout_summary(),
                 "hardware_accel": dict(self._hw_info),
                 "daily_stats": daily,
                 "config": self.get_public_config(),
@@ -432,21 +455,32 @@ class TapoGuardianEngine:
         day_evs = [e for e in self._events if str(e.get("occurred_at") or "")[:10] == day_s]
         entries = sum(1 for e in day_evs if e.get("kind") == "customer_entry")
         exits = sum(1 for e in day_evs if e.get("kind") == "customer_exit")
+        passerbys = sum(1 for e in day_evs if e.get("kind") == "passerby_detected")
         staff_seen = sum(1 for e in day_evs if e.get("kind") == "staff_seen")
         bag_exits = sum(1 for e in day_evs if e.get("kind") in ("customer_exit", "unpaid_exit_alarm") and e.get("carrying_bag"))
         matched_sales = sum(1 for e in day_evs if e.get("receipt_cut"))
-        unpaid_alarms = sum(1 for e in day_evs if e.get("kind") == "unpaid_exit_alarm" or e.get("status") in ("theft_alert_sent", "unpaid_exit_alarm"))
+        unpaid_alarms = sum(
+            1 for e in day_evs
+            if e.get("kind") in ("unpaid_exit_alarm", "product_stolen_alarm")
+            or e.get("status") in ("theft_alert_sent", "unpaid_exit_alarm", "product_stolen_alarm")
+        )
+        stolen_alarms = sum(1 for e in day_evs if e.get("kind") == "product_stolen_alarm" or e.get("status") == "product_stolen_alarm")
+        no_purchase_exits = sum(1 for e in day_evs if e.get("kind") == "customer_exit" and not e.get("receipt_cut"))
         shelf_pickups = sum(1 for e in day_evs if e.get("kind") == "shelf_pickup")
         return {
             "date": day_s,
+            "passerby_count": passerbys,
             "customer_entries": entries,
             "customer_exits": exits,
+            "no_purchase_exits": no_purchase_exits,
             "current_inside_estimate": max(0, entries - exits),
             "staff_detections": staff_seen,
             "bag_exits": bag_exits,
             "matched_sales": matched_sales,
             "shelf_pickups": shelf_pickups,
             "unpaid_alarms": unpaid_alarms,
+            "stolen_alarms": stolen_alarms,
+            "detected_products_count": len(self._scene_detector.detected_products),
         }
 
     def get_daily_stats(self, date_filter: Optional[str] = None) -> Dict[str, Any]:
@@ -455,9 +489,105 @@ class TapoGuardianEngine:
                 "ok": True,
                 **self._compute_daily_stats_locked(date_filter),
                 "ptz_status": self._ptz_tracker.status(),
+                "auto_layout": self._scene_detector.get_layout_summary(),
                 "staff_profiles": self._staff_bank.list_public(),
+                "customer_profiles": self._customer_bank.list_public(limit=40),
                 "hardware_accel": dict(self._hw_info),
             }
+
+    def list_customer_profiles(self, limit: int = 80) -> List[Dict[str, Any]]:
+        with self._lock:
+            return self._customer_bank.list_public(limit=limit)
+
+    def discover_scene_now(self) -> Dict[str, Any]:
+        with self._lock:
+            if self._latest_frame_bgr is None:
+                return {"ok": False, "message": "Henüz kamera görüntüsü alınmadı; kamera bağlandığında otomatik keşfedilecek."}
+            layout = self._scene_detector.discover_layout(self._latest_frame_bgr, now_epoch=time.time(), force=True)
+            if layout.get("door_zone"):
+                self._person_tracker.door_line_x_norm = float(layout["door_zone"].get("door_line_x", 0.66))
+                self._person_tracker.outside_side = str(layout["door_zone"].get("outside_side", "right"))
+            return {"ok": True, "message": "✅ Kapı, zemin, masa, raf reyonları ve ürünler otomatik tespit edildi.", "layout": layout}
+
+    # ------------------------------------------------------------------
+    # POS EKRANI CANLI SORU & UYARI KUYRUĞU ("Bir şey almadan çıktı, doğru mu?", Kasiyer Uyarıları)
+    # ------------------------------------------------------------------
+    def _push_pos_prompt_locked(self, prompt: Dict[str, Any]) -> Dict[str, Any]:
+        self._pos_prompts.append(prompt)
+        self._pos_prompts = self._pos_prompts[-80:]
+        return prompt
+
+    def get_pos_prompts(self, *, include_resolved: bool = False, now_epoch: Optional[float] = None) -> List[Dict[str, Any]]:
+        self.evaluate_pending_pickups(now_epoch=now_epoch)
+        with self._lock:
+            items = [
+                dict(p) for p in self._pos_prompts
+                if include_resolved or not p.get("resolved")
+            ]
+            items.sort(key=lambda x: float(x.get("epoch") or 0.0), reverse=True)
+            return items[:25]
+
+    def resolve_pos_prompt(
+        self,
+        *,
+        prompt_id: str,
+        decision: str,
+        note: str = "",
+        now_epoch: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Kasiyerin POS ekranındaki soruya veya müdahale uyarısına verdiği yanıtı işler.
+        decision:
+          - 'confirmed_no_purchase': Evet, müşteri bir şey almadan çıktı (normal)
+          - 'employee_stopped_ok': Çalışan kontrol etti / durdurdu, sorun yok
+          - 'will_enter_sale': Şimdi satış fişi girilecek
+          - 'report_theft': Ürün aldı / durdurulamadı -> Hırsızlık (BİP BİP BİP) alarmı üret!
+          - 'dismiss': Bilgi mesajını kapat
+        """
+        ts = float(now_epoch if now_epoch is not None else time.time())
+        target: Optional[Dict[str, Any]] = None
+        with self._lock:
+            for p in self._pos_prompts:
+                if p.get("id") == prompt_id:
+                    target = p
+                    break
+            if target is None:
+                return {"ok": False, "message": "POS bildirimi bulunamadı."}
+
+            target["resolved"] = True
+            target["resolved_at"] = get_turkey_now_str()
+            target["decision"] = decision
+            target["note"] = str(note or "")[:160]
+
+            # İlgili bekleyen çalışan müdahalesi varsa iptal et / kapat
+            int_id = target.get("intervention_id")
+            if int_id:
+                for iv in self._pending_interventions:
+                    if iv.get("id") == int_id and iv.get("status") == "waiting_employee":
+                        iv["status"] = "stopped_by_employee" if decision != "report_theft" else "escalated_theft"
+
+            prof_id = target.get("customer_profile_id")
+            if decision == "confirmed_no_purchase":
+                self._customer_bank.record_incident(prof_id, "no_purchase_exit")
+                return {"ok": True, "message": "✅ Müşterinin bir şey almadan çıktığı doğrulandı ve profile işlendi.", "prompt": dict(target)}
+
+            if decision in ("employee_stopped_ok", "dismiss"):
+                return {"ok": True, "message": "✅ Çalışan kontrolü kaydedildi.", "prompt": dict(target)}
+
+            if decision == "will_enter_sale":
+                return {"ok": True, "message": "🧾 Fiş kesimi bekleniyor; satış tamamlandığında otomatik eşleşecek.", "prompt": dict(target)}
+
+        if decision == "report_theft":
+            al = self.trigger_product_stolen_alarm(
+                reason=f"Kasiyer / çalışan hırsızlık bildirdi ({target.get('customer_label') or 'Müşteri'})",
+                shelf_name=str(target.get("shelf_name") or "Mağaza Rafı"),
+                customer_profile_id=target.get("customer_profile_id"),
+                customer_label=target.get("customer_label"),
+                snapshot_rel=target.get("snapshot_rel"),
+                now_epoch=ts,
+            )
+            return {"ok": True, "message": "🚨 Hırsızlık olayı kaydedildi ve BİP BİP BİP alarmı tetiklendi!", "alarm": al, "prompt": dict(target)}
+
+        return {"ok": True, "prompt": dict(target)}
 
     # ------------------------------------------------------------------
     # ÇALIŞAN ÖĞRENME / YÖNETİMİ
@@ -688,6 +818,28 @@ class TapoGuardianEngine:
             # Aktif müşteri izlerini ödendi olarak işaretle (kapıdan çıkarken bip bip çalmasın)
             paid_tracks = self._person_tracker.mark_active_customers_paid()
 
+            # Müşteri profilini kesilen fişle eşleştir
+            linked_profile = None
+            target_prof_id = (best_ev or {}).get("customer_profile_id")
+            if not target_prof_id:
+                for tr in self._person_tracker.tracks.values():
+                    if not tr.is_staff and tr.customer_profile_id:
+                        target_prof_id = tr.customer_profile_id
+                        break
+            if target_prof_id:
+                sale_with_clip = {**sale_info, "clip_rel": (best_ev or self._active_motion_session or {}).get("clip_rel")}
+                linked_profile = self._customer_bank.link_sale(target_prof_id, sale_with_clip)
+
+            # Açık olan 'bir şey almadan çıktı / müdahale' POS uyarılarını otomatik kapat (fiş kesildi!)
+            for pr in self._pos_prompts:
+                if not pr.get("resolved") and abs(ts - float(pr.get("epoch") or 0.0)) <= win_sec:
+                    pr["resolved"] = True
+                    pr["resolved_at"] = sold_str
+                    pr["decision"] = f"auto_matched_sale:{rec_no}"
+            for iv in self._pending_interventions:
+                if iv.get("status") == "waiting_employee" and abs(ts - float(iv.get("epoch") or 0.0)) <= win_sec:
+                    iv["status"] = "matched_sale"
+
             # 2) Fiş için doğrudan kamera-fiş kaydı da oluştur (hangi fiş hangi müşteriye ait görünsün)
             if not matched_motion:
                 self._events.append({
@@ -750,6 +902,7 @@ class TapoGuardianEngine:
             "matched_motion": matched_motion,
             "paid_tracks": paid_tracks,
             "match_confidence": match_conf,
+            "linked_customer_profile": linked_profile,
             "snapshot_rel": snap_rel,
         }
 
@@ -879,13 +1032,25 @@ class TapoGuardianEngine:
                     if ts >= deadline:
                         pk["status"] = "theft_alert_sent"
                         pk["alert_sent_at"] = get_turkey_now_str()
+                        pk["beep_count"] = 3
                         mins_lbl = int(round(wait_min))
                         pk["summary"] = (
-                            f"🚨 HIRSIZLIK / FİŞSİZ ÇIKIŞ UYARISI! '{pk.get('shelf_name')}' rafından "
-                            f"({pk.get('occurred_at', '')[-8:]}) ürün eksildi, müşteri çıkışından sonraki "
+                            f"🚨 BİP BİP BİP — HIRSIZLIK UYARISI! '{pk.get('shelf_name')}' rafından "
+                            f"({pk.get('occurred_at', '')[-8:]}) ürün alındı/eksildi, müşteri çıkışından sonraki "
                             f"{mins_lbl} dakika içinde hiçbir satış fişi kesilmedi!"
                         )
                         triggered.append(dict(pk))
+
+            # Çalışan müdahale süresi dolan (ve çalışanın durdurmadığı) raf temaslı çıkışları hırsızlık olayına yükselt!
+            escalated_interventions: List[Dict[str, Any]] = []
+            for iv in list(self._pending_interventions):
+                if iv.get("status") == "waiting_employee" and ts >= float(iv.get("deadline_epoch") or 0.0):
+                    iv["status"] = "escalated_theft"
+                    escalated_interventions.append(dict(iv))
+            self._pending_interventions = [
+                iv for iv in self._pending_interventions
+                if iv.get("status") == "waiting_employee"
+            ]
 
             self._pending_pickups = [
                 p for p in self._pending_pickups
@@ -894,17 +1059,159 @@ class TapoGuardianEngine:
             if triggered:
                 self._save_events()
 
+        for iv in escalated_interventions:
+            al = self.trigger_product_stolen_alarm(
+                reason=(
+                    f"Müşteri ({iv.get('customer_label') or 'Ziyaretçi'}) raf teması sonrası çıktı, "
+                    "çalışan müdahale süresi içinde durdurmadı!"
+                ),
+                shelf_name=str(iv.get("shelf_name") or "Mağaza Rafı"),
+                customer_profile_id=iv.get("customer_profile_id"),
+                customer_label=iv.get("customer_label"),
+                snapshot_rel=iv.get("snapshot_rel"),
+                now_epoch=ts,
+            )
+            triggered.append(al)
+
         for alert_ev in triggered:
-            if self._config.get("audible_alarm_enabled", True) and (ts - self._last_alarm_beep_epoch) >= 4.0:
-                self._last_alarm_beep_epoch = ts
-                trigger_bip_bip_alarm(repeat=2)
-            if callable(self.on_theft_alert):
-                try:
-                    self.on_theft_alert(alert_ev)
-                except Exception as exc:
-                    logger.warning("Hırsızlık uyarısı callback hatası: %s", exc)
+            if alert_ev.get("kind") != "product_stolen_alarm":
+                if self._config.get("audible_alarm_enabled", True) and (ts - self._last_alarm_beep_epoch) >= 4.0:
+                    self._last_alarm_beep_epoch = ts
+                    trigger_bip_bip_alarm(repeat=3, freq_hz=2100, duration_ms=200, pause_ms=95)
+                if callable(self.on_theft_alert):
+                    try:
+                        self.on_theft_alert(alert_ev)
+                    except Exception as exc:
+                        logger.warning("Hırsızlık uyarısı callback hatası: %s", exc)
 
         return triggered
+
+    def trigger_pre_exit_shelf_beep(
+        self,
+        *,
+        reason: str,
+        customer_profile_id: Optional[str] = None,
+        customer_label: Optional[str] = None,
+        shelf_ids: Optional[List[str]] = None,
+        track_id: Optional[int] = None,
+        is_suspicious: bool = False,
+        snapshot_jpeg: Optional[bytes] = None,
+        occurred_at: Optional[str] = None,
+        now_epoch: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Dükkandan çıkmadan ÖNCE rafa el gittiğinde / usulsüzlük görüldüğünde tek 'BİP' çalar ve POS ekranına yazı çıkarır."""
+        ts = float(now_epoch if now_epoch is not None else time.time())
+        occ_str = occurred_at or get_turkey_now_str()
+        cust_lbl = customer_label or customer_profile_id or f"İz #{track_id or '?'}"
+        with self._lock:
+            snap_rel = self._save_snapshot_bytes(snapshot_jpeg or self._latest_jpeg, "raf_temas", occ_str)
+            if is_suspicious:
+                self._customer_bank.record_incident(customer_profile_id, "suspicious")
+            prompt = self._push_pos_prompt_locked({
+                "id": f"pos_warn_{uuid.uuid4().hex[:10]}",
+                "kind": "pos_cashier_warning",
+                "severity": "warning" if not is_suspicious else "danger",
+                "beep_count": 1,
+                "occurred_at": occ_str,
+                "epoch": ts,
+                "track_id": track_id,
+                "customer_profile_id": customer_profile_id,
+                "customer_label": cust_lbl,
+                "shelf_ids": list(shelf_ids or []),
+                "snapshot_rel": snap_rel,
+                "resolved": False,
+                "title": "⚠️ Kasiyer Dikkat — Şüpheli Hareket" if is_suspicious else "🔔 Raf Teması Algılandı (1x BİP)",
+                "question": f"{cust_lbl}: {reason}. Müşteri dükkandan çıkmadan takip edin.",
+            })
+            self._events.append({
+                "id": prompt["id"],
+                "kind": "shelf_hand_probe" if not is_suspicious else "suspicious_behavior",
+                "camera_model": self._config.get("camera_model") or "Tapo TC71",
+                "occurred_at": occ_str,
+                "epoch": ts,
+                "track_id": track_id,
+                "customer_profile_id": customer_profile_id,
+                "customer_label": cust_lbl,
+                "shelf_ids": list(shelf_ids or []),
+                "snapshot_rel": snap_rel,
+                "beep_count": 1,
+                "status": "cashier_notified",
+                "summary": f"🔔 [1x BİP] {cust_lbl} — {reason}",
+            })
+            self._save_events()
+
+        if self._config.get("audible_alarm_enabled", True) and (ts - self._last_alarm_beep_epoch) >= 2.0:
+            self._last_alarm_beep_epoch = ts
+            trigger_bip_bip_alarm(repeat=1, freq_hz=1450, duration_ms=150, pause_ms=80)
+        return prompt
+
+    def trigger_product_stolen_alarm(
+        self,
+        *,
+        reason: str = "Raftan alınan ürün ödemesiz çıkarıldı / çalındı",
+        shelf_name: str = "Mağaza Rafı",
+        product_slot_id: Optional[str] = None,
+        customer_profile_id: Optional[str] = None,
+        customer_label: Optional[str] = None,
+        snapshot_jpeg: Optional[bytes] = None,
+        snapshot_rel: Optional[str] = None,
+        occurred_at: Optional[str] = None,
+        now_epoch: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Ürün çalındığında 'BİP BİP BİP' (3 kez) yüksek öncelikli alarm çalar, POS ekranına ve Patron'a hırsızlık bildirir."""
+        ts = float(now_epoch if now_epoch is not None else time.time())
+        occ_str = occurred_at or get_turkey_now_str()
+        cust_lbl = customer_label or customer_profile_id or "Bilinmeyen Ziyaretçi"
+        with self._lock:
+            final_snap = snapshot_rel or self._save_snapshot_bytes(snapshot_jpeg or self._latest_jpeg, "urun_calindi", occ_str)
+            self._customer_bank.record_incident(customer_profile_id, "theft")
+            ev = {
+                "id": f"stolen_{uuid.uuid4().hex[:10]}",
+                "event_uuid": str(uuid.uuid4()),
+                "kind": "product_stolen_alarm",
+                "camera_model": self._config.get("camera_model") or "Tapo TC71",
+                "shelf_name": shelf_name,
+                "product_slot_id": product_slot_id,
+                "customer_profile_id": customer_profile_id,
+                "customer_label": cust_lbl,
+                "occurred_at": occ_str,
+                "epoch": ts,
+                "receipt_cut": False,
+                "snapshot_rel": final_snap,
+                "clip_rel": (self._active_motion_session or {}).get("clip_rel"),
+                "beep_count": 3,
+                "beep_triggered": bool(self._config.get("audible_alarm_enabled", True)),
+                "status": "product_stolen_alarm",
+                "summary": f"🚨 BİP BİP BİP! HIRSIZLIK ALARMI ({shelf_name}) — {cust_lbl}: {reason}",
+            }
+            self._events.append(ev)
+            self._push_pos_prompt_locked({
+                "id": f"pos_stolen_{uuid.uuid4().hex[:8]}",
+                "kind": "theft_alarm_banner",
+                "severity": "critical",
+                "beep_count": 3,
+                "occurred_at": occ_str,
+                "epoch": ts,
+                "customer_profile_id": customer_profile_id,
+                "customer_label": cust_lbl,
+                "shelf_name": shelf_name,
+                "snapshot_rel": final_snap,
+                "resolved": False,
+                "title": "🚨 BİP BİP BİP — HIRSIZLIK OLAYI TESPİT EDİLDİ!",
+                "question": f"{cust_lbl} · {shelf_name}: {reason}",
+            })
+            self._save_events()
+
+        if self._config.get("audible_alarm_enabled", True):
+            self._last_alarm_beep_epoch = ts
+            trigger_bip_bip_alarm(repeat=3, freq_hz=2150, duration_ms=210, pause_ms=95)
+
+        if callable(self.on_theft_alert):
+            try:
+                self.on_theft_alert(ev)
+            except Exception as exc:
+                logger.warning("Ürün çalınma alarmı callback hatası: %s", exc)
+        return ev
 
     def trigger_unpaid_exit_alarm(
         self,
@@ -1089,14 +1396,28 @@ class TapoGuardianEngine:
                 "ptz_status": ptz_status,
             }
 
-        # Güncel (homografi ile güncellenmiş) raf & kapı bölgeleri
-        raw_shelves = self._config.get("shelf_zones") or DEFAULT_SHELF_ZONES
+        # 0.5) Otomatik Kapı, Zemin, Masa, Raf Reyonları, Ürün Yuvaları ve Temizlik Hareketi Keşfi
+        if self._config.get("auto_scene_discovery_enabled", True):
+            auto_layout = self._scene_detector.discover_layout(small, now_epoch=ts)
+            self._scene_detector.update_cleaning_activity(gray_blur, timestamp_str=now_str)
+        else:
+            auto_layout = self._scene_detector.get_layout_summary()
+
+        # Güncel (otomatik keşfedilen veya ayarlanan + PTZ homografi ile güncellenmiş) raf & kapı bölgeleri
+        cfg_shelves = self._config.get("shelf_zones") or DEFAULT_SHELF_ZONES
+        if self._config.get("auto_scene_discovery_enabled", True) and auto_layout.get("shelf_zones"):
+            raw_shelves = auto_layout["shelf_zones"]
+        else:
+            raw_shelves = cfg_shelves
         shelf_zones = (
             [self._ptz_tracker.transform_zone(z, w_s, h_s) for z in raw_shelves]
             if self._config.get("ptz_auto_update_enabled", True)
             else raw_shelves
         )
-        raw_exit = self._config.get("exit_zone") or DEFAULT_EXIT_ZONE
+        if self._config.get("auto_scene_discovery_enabled", True) and auto_layout.get("door_zone"):
+            raw_exit = auto_layout["door_zone"]
+        else:
+            raw_exit = self._config.get("exit_zone") or DEFAULT_EXIT_ZONE
         exit_zone = (
             self._ptz_tracker.transform_zone(raw_exit, w_s, h_s)
             if self._config.get("ptz_auto_update_enabled", True)
@@ -1116,13 +1437,24 @@ class TapoGuardianEngine:
         global_motion_ratio = float(np.mean(frame_diff > motion_thresh))
         has_motion = global_motion_ratio >= 0.012
 
-        # 1) Kişi, Çalışan Re-ID, Poşet ve Kapı Geçiş Yönü Takibi
-        tracker_res = {"active_tracks": [], "new_entries": [], "new_exits": [], "staff_seen": [], "bags_count": 0}
+        # 1) Kişi, Çalışan Re-ID, Müşteri Profili, Gelen-Geçen vs Giriş, Poşet ve 3 Kademeli Alarm Takibi
+        tracker_res = {
+            "active_tracks": [],
+            "new_entries": [],
+            "new_exits": [],
+            "new_passerbys": [],
+            "pre_exit_shelf_probes": [],
+            "suspicious_tracks": [],
+            "staff_seen": [],
+            "bags_count": 0,
+        }
         instant_alarms: List[Dict[str, Any]] = []
         if self._config.get("customer_counting_enabled", True) or self._config.get("bag_tracking_enabled", True):
             bag_low = tuple(self._config.get("bag_hsv_low") or [0, 0, 195])
             bag_high = tuple(self._config.get("bag_hsv_high") or [179, 58, 255])
-            door_x = float(exit_zone.get("x", self._config.get("door_line_x") or 0.66))
+            door_x = float(exit_zone.get("door_line_x", exit_zone.get("x", self._config.get("door_line_x") or 0.66)))
+            if exit_zone.get("outside_side") in ("left", "right"):
+                self._person_tracker.outside_side = str(exit_zone["outside_side"])
             tracker_res = self._person_tracker.update(
                 small,
                 now_epoch=ts,
@@ -1134,7 +1466,30 @@ class TapoGuardianEngine:
                 door_line_x_norm=door_x,
             )
 
+            # Aktif kişilerin ayak izlerinden zemini ve müşteri profillerini besle
             with self._lock:
+                for tr in tracker_res["active_tracks"]:
+                    bx, by, bw_t, bh_t = tr.box
+                    self._scene_detector.record_footpoint((bx + bw_t / 2.0) / float(w_s), min(0.99, (by + bh_t) / float(h_s)))
+                    if not tr.is_staff and tr.customer_profile_id is None and tr.embedding is not None:
+                        prof = self._customer_bank.identify_or_create(tr.embedding, timestamp=now_str)
+                        tr.customer_profile_id = prof["id"]
+                        tr.customer_label = prof["label"]
+
+                # Kapı önünden dükkana girmeden gelip geçenler
+                for tr in tracker_res["new_passerbys"]:
+                    self._scene_detector.record_track_boundary_point(tr.centroid[0] / float(w_s), tr.centroid[1] / float(h_s))
+                    self._events.append({
+                        "id": f"pass_{uuid.uuid4().hex[:10]}",
+                        "kind": "passerby_detected",
+                        "camera_model": self._config.get("camera_model") or "Tapo TC71",
+                        "occurred_at": now_str,
+                        "epoch": ts,
+                        "track_id": tr.track_id,
+                        "status": "passed_outside",
+                        "summary": f"🚶‍♂️ Kapı Önünden Geçen Kişi (Dükkana girmedi · İz #{tr.track_id})",
+                    })
+
                 for tr in tracker_res["staff_seen"]:
                     self._events.append({
                         "id": f"staff_{uuid.uuid4().hex[:10]}",
@@ -1148,8 +1503,16 @@ class TapoGuardianEngine:
                         "status": "staff_excluded",
                         "summary": f"👤 Çalışan algılandı ({tr.staff_name}) — Müşteri sayımına eklenmedi.",
                     })
+
                 for tr in tracker_res["new_entries"]:
+                    self._scene_detector.record_track_boundary_point(tr.centroid[0] / float(w_s), tr.centroid[1] / float(h_s))
                     snap_rel = self._save_snapshot_bytes(cur_jpeg, "musteri_giris", now_str)
+                    if tr.customer_profile_id is None:
+                        prof = self._customer_bank.identify_or_create(tr.embedding, timestamp=now_str, snapshot_rel=snap_rel)
+                        tr.customer_profile_id = prof["id"]
+                        tr.customer_label = prof["label"]
+                    else:
+                        self._customer_bank.increment_visit(tr.customer_profile_id, timestamp=now_str, snapshot_rel=snap_rel)
                     self._events.append({
                         "id": f"entry_{uuid.uuid4().hex[:10]}",
                         "kind": "customer_entry",
@@ -1157,19 +1520,55 @@ class TapoGuardianEngine:
                         "occurred_at": now_str,
                         "epoch": ts,
                         "track_id": tr.track_id,
+                        "customer_profile_id": tr.customer_profile_id,
+                        "customer_label": tr.customer_label,
                         "carrying_bag": tr.carrying_bag,
                         "receipt_cut": False,
                         "snapshot_rel": snap_rel,
                         "clip_rel": (self._active_motion_session or {}).get("clip_rel"),
                         "status": "customer_entered",
-                        "summary": f"🟢 Müşteri Girişi (İz #{tr.track_id})",
+                        "summary": f"🟢 Müşteri Dükkana Girdi ({tr.customer_label or f'İz #{tr.track_id}'})",
                     })
-                for tr in tracker_res["new_exits"]:
+
+            # Dükkandan çıkmadan ÖNCE rafa el uzatma -> 1x BİP + Kasiyer POS uyarısı
+            for tr in tracker_res["pre_exit_shelf_probes"]:
+                self.trigger_pre_exit_shelf_beep(
+                    reason="Rafa el uzattı ve henüz ödeme/fiş yapmadı",
+                    customer_profile_id=tr.customer_profile_id,
+                    customer_label=tr.customer_label,
+                    shelf_ids=tr.shelf_ids,
+                    track_id=tr.track_id,
+                    is_suspicious=False,
+                    snapshot_jpeg=cur_jpeg,
+                    occurred_at=now_str,
+                    now_epoch=ts,
+                )
+
+            # İçeride şüpheli/usulsüz hareket -> 1x BİP + Kasiyer POS kırmızı uyarı yazısı
+            for tr in tracker_res["suspicious_tracks"]:
+                reasons_txt = ", ".join(tr.suspicion_reasons) or "Şüpheli raf ve poşet hareketi"
+                self.trigger_pre_exit_shelf_beep(
+                    reason=f"Usulsüz/şüpheli hareket ({reasons_txt})",
+                    customer_profile_id=tr.customer_profile_id,
+                    customer_label=tr.customer_label,
+                    shelf_ids=tr.shelf_ids,
+                    track_id=tr.track_id,
+                    is_suspicious=True,
+                    snapshot_jpeg=cur_jpeg,
+                    occurred_at=now_str,
+                    now_epoch=ts,
+                )
+
+            # Dükkandan Çıkış: 1) Bir şey almadan çıktıysa POS'ta sor, 2) Raf teması varsa 2x BİP BİP + çalışan müdahale sayacı, 3) Ürün eksildiyse 3x BİP BİP BİP!
+            for tr in tracker_res["new_exits"]:
+                with self._lock:
+                    self._scene_detector.record_track_boundary_point(tr.centroid[0] / float(w_s), tr.centroid[1] / float(h_s))
                     snap_rel = self._save_snapshot_bytes(cur_jpeg, "musteri_cikis", now_str)
                     has_paid = bool(tr.has_receipt) or any(
                         float(s.get("epoch") or 0.0) >= tr.first_seen_epoch - 5.0
                         for s in self._recent_sales
                     )
+                    cust_lbl = tr.customer_label or tr.customer_profile_id or f"İz #{tr.track_id}"
                     self._events.append({
                         "id": f"exit_{uuid.uuid4().hex[:10]}",
                         "kind": "customer_exit",
@@ -1177,6 +1576,8 @@ class TapoGuardianEngine:
                         "occurred_at": now_str,
                         "epoch": ts,
                         "track_id": tr.track_id,
+                        "customer_profile_id": tr.customer_profile_id,
+                        "customer_label": cust_lbl,
                         "carrying_bag": tr.carrying_bag,
                         "touched_shelf": tr.touched_shelf,
                         "shelf_ids": list(tr.shelf_ids),
@@ -1185,18 +1586,30 @@ class TapoGuardianEngine:
                         "clip_rel": (self._active_motion_session or {}).get("clip_rel"),
                         "status": "customer_exited_paid" if has_paid else "customer_exited_unpaid",
                         "summary": (
-                            f"🚪 Müşteri Çıkışı (İz #{tr.track_id}) — "
-                            + ("✅ Fiş kesildi" if has_paid else "⚠️ Fiş eşleşmedi")
+                            f"🚪 Müşteri Çıkışı ({cust_lbl}) — "
+                            + ("✅ Fiş kesildi" if has_paid else "⚠️ Fiş kesilmedi")
                             + (" · Poşetli" if tr.carrying_bag else "")
                         ),
                     })
-                    if (
-                        not has_paid
-                        and self._config.get("unpaid_exit_instant_alarm", True)
-                        and (tr.carrying_bag or tr.touched_shelf or self._pending_pickups)
-                    ):
+
+                if not has_paid:
+                    has_product_missing = bool(self._pending_pickups)
+                    if has_product_missing and self._config.get("unpaid_exit_instant_alarm", True):
+                        # Raftan ürün eksildiği tespit edilmiş ve fişsiz çıkılmış -> 3x BİP BİP BİP!
+                        al = self.trigger_product_stolen_alarm(
+                            reason=f"{cust_lbl} raftan alınan ürünle fişsiz çıkış yaptı!",
+                            shelf_name=str(self._pending_pickups[-1].get("shelf_name") or "Mağaza Rafı"),
+                            customer_profile_id=tr.customer_profile_id,
+                            customer_label=cust_lbl,
+                            snapshot_rel=snap_rel,
+                            occurred_at=now_str,
+                            now_epoch=ts,
+                        )
+                        instant_alarms.append(al)
+                    elif (tr.touched_shelf or tr.carrying_bag) and self._config.get("unpaid_exit_instant_alarm", True):
+                        # Rafa el gitmişti, çıktıktan sonra 2x BİP BİP çal + çalışan durdurmazsa hırsızlık olarak bildir!
                         al = self.trigger_unpaid_exit_alarm(
-                            reason=f"Müşteri İz #{tr.track_id} fişsiz çıkış yaptı",
+                            reason=f"{cust_lbl} raf teması sonrası bir şey almadan/fişsiz çıktı",
                             carrying_bag=tr.carrying_bag,
                             shelf_ids=tr.shelf_ids,
                             track_id=tr.track_id,
@@ -1205,7 +1618,64 @@ class TapoGuardianEngine:
                             now_epoch=ts,
                         )
                         instant_alarms.append(al)
-                if tracker_res["staff_seen"] or tracker_res["new_entries"] or tracker_res["new_exits"]:
+                        wait_emp = float(self._config.get("employee_intervention_seconds") or 25.0)
+                        iv_id = f"iv_{uuid.uuid4().hex[:8]}"
+                        with self._lock:
+                            self._pending_interventions.append({
+                                "id": iv_id,
+                                "epoch": ts,
+                                "deadline_epoch": ts + wait_emp,
+                                "customer_profile_id": tr.customer_profile_id,
+                                "customer_label": cust_lbl,
+                                "shelf_name": ", ".join(tr.shelf_ids) or "Mağaza Rafı",
+                                "snapshot_rel": snap_rel,
+                                "status": "waiting_employee",
+                            })
+                            self._push_pos_prompt_locked({
+                                "id": f"pos_iv_{uuid.uuid4().hex[:8]}",
+                                "kind": "exit_intervention_prompt",
+                                "severity": "danger",
+                                "beep_count": 2,
+                                "intervention_id": iv_id,
+                                "deadline_epoch": ts + wait_emp,
+                                "occurred_at": occ_str if "occ_str" in locals() else now_str,
+                                "epoch": ts,
+                                "customer_profile_id": tr.customer_profile_id,
+                                "customer_label": cust_lbl,
+                                "shelf_name": ", ".join(tr.shelf_ids) or "Mağaza Rafı",
+                                "snapshot_rel": snap_rel,
+                                "resolved": False,
+                                "title": "🚨 BİP BİP — Müşteri Raf Teması Sonrası Çıktı!",
+                                "question": (
+                                    f"Müşteri ({cust_lbl}) bir şey almadan çıktı, doğru mu? "
+                                    f"({int(wait_emp)} sn içinde onaylanmazsa hırsızlık olayı olarak bildirilecek!)"
+                                ),
+                            })
+                    elif self._config.get("ask_on_no_purchase_exit", True):
+                        # Normal fişsiz çıkış -> POS ekranına "Müşteri bir şey almadan çıktı, doğru mu?" diye sor
+                        with self._lock:
+                            self._push_pos_prompt_locked({
+                                "id": f"pos_ask_{uuid.uuid4().hex[:8]}",
+                                "kind": "no_purchase_exit_prompt",
+                                "severity": "info",
+                                "beep_count": 0,
+                                "occurred_at": now_str,
+                                "epoch": ts,
+                                "customer_profile_id": tr.customer_profile_id,
+                                "customer_label": cust_lbl,
+                                "snapshot_rel": snap_rel,
+                                "resolved": False,
+                                "title": "🤔 Müşteri Çıkış Doğrulaması",
+                                "question": f"Müşteri ({cust_lbl}) bir şey almadan çıktı, doğru mu?",
+                            })
+
+            with self._lock:
+                if (
+                    tracker_res["staff_seen"]
+                    or tracker_res["new_entries"]
+                    or tracker_res["new_exits"]
+                    or tracker_res["new_passerbys"]
+                ):
                     self._save_events()
 
         # Çalışan olmayan aktif kişi var mı? (yalnızca çalışan içerideyse gereksiz alarm/hareket kaydını bastır)
@@ -1295,6 +1765,25 @@ class TapoGuardianEngine:
                         st["baseline"] = cv2.addWeighted(st["baseline"], 0.92, roi_cur, 0.08, 0)
                         if cur_jpeg:
                             st["baseline_jpeg"] = cur_jpeg
+
+        # 3.5) Otomatik Tespit Edilen Ürün Yuvalarında Tekil Ürün Eksilmesi (Raftan Ürün Alındı!) Kontrolü
+        if self._config.get("shelf_guard_enabled", True) and self._config.get("auto_scene_discovery_enabled", True) and not staff_only_active:
+            active_boxes = [tr.box for tr in tracker_res["active_tracks"]]
+            taken_prods = self._scene_detector.check_stolen_or_taken_products(
+                small,
+                active_person_boxes=active_boxes,
+                depletion_threshold=max(16.0, float(self._config.get("shelf_depletion_threshold") or 14.0) + 4.0),
+            )
+            for tp in taken_prods[:2]:
+                if not any((ts - float(p.get("epoch") or 0.0)) < 8.0 for p in self._pending_pickups):
+                    pk_ev = self.register_shelf_depletion(
+                        shelf_id=str(tp.get("shelf_id") or "oto-raf-1"),
+                        shelf_name=f"{tp.get('shelf_name', 'Raf')} ({tp.get('id')})",
+                        depletion_score=float(tp.get("depletion_score") or 22.0),
+                        after_jpeg=cur_jpeg,
+                        now_epoch=ts,
+                    )
+                    new_pickups.append(pk_ev)
 
         # 4) Çıkış Kapısı Bölgesi (Exit ROI) Kontrolü
         exits_triggered = 0

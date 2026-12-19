@@ -56,6 +56,7 @@ NOTIFICATION_EVENT_CATALOG: Dict[str, Dict[str, Any]] = {
     "unmatched_product_movement": {"label": "Satışla eşleşmeyen ürün hareketi algılandı", "default": True},
     "shelf_theft_alert": {"label": "Tapo TC71 raf ürün eksilmesi ve 5 dk fişsiz çıkış hırsızlık uyarısı", "default": True},
     "unpaid_exit_alarm": {"label": "Ödemesiz / fişsiz kapı çıkışı bip-bip alarmı", "default": True},
+    "product_stolen_alarm": {"label": "Raftan ürün çalınması bip-bip-bip hırsızlık alarmı", "default": True},
     "system_started": {"label": "Sistem / uygulama açıldı bildirimi", "default": True},
 }
 

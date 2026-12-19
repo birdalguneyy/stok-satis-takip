@@ -81,6 +81,18 @@ def main() -> None:
             if p == "/api/camera/staff":
                 self._send_json(200, {"ok": True, "staff": engine.list_staff()})
                 return
+            if p == "/api/camera/customer-profiles":
+                lim = int((qs.get("limit") or ["80"])[0])
+                self._send_json(200, {"ok": True, "profiles": engine.list_customer_profiles(limit=lim)})
+                return
+            if p == "/api/camera/pos-prompts":
+                inc = str((qs.get("all") or ["0"])[0]) == "1"
+                self._send_json(200, {
+                    "ok": True,
+                    "prompts": engine.get_pos_prompts(include_resolved=inc),
+                    "stats": engine.get_daily_stats(),
+                })
+                return
             if p == "/api/camera/events":
                 lim = int((qs.get("limit") or ["60"])[0])
                 dt = (qs.get("date") or [""])[0] or None
@@ -141,10 +153,22 @@ def main() -> None:
             if p == "/api/camera/recalibrate":
                 self._send_json(200, engine.recalibrate_ptz())
                 return
+            if p == "/api/camera/auto-discover":
+                self._send_json(200, engine.discover_scene_now())
+                return
+            if p == "/api/camera/pos-prompts/resolve":
+                res = engine.resolve_pos_prompt(
+                    prompt_id=str(body.get("prompt_id") or ""),
+                    decision=str(body.get("decision") or "dismiss"),
+                    note=str(body.get("note") or ""),
+                )
+                self._send_json(200 if res.get("ok") else 404, res)
+                return
             if p == "/api/camera/beep-test":
                 from app.services.tapo_camera_service import trigger_bip_bip_alarm
-                ok = trigger_bip_bip_alarm(repeat=2)
-                self._send_json(200, {"ok": ok, "message": "Bip-bip alarm testi tetiklendi."})
+                cnt = max(1, min(3, int(body.get("repeat") or 2)))
+                ok = trigger_bip_bip_alarm(repeat=cnt)
+                self._send_json(200, {"ok": ok, "repeat": cnt, "message": f"{cnt}x Bip alarm testi tetiklendi."})
                 return
             if p == "/api/camera/system-opened":
                 ev = engine.record_system_opened(
@@ -199,6 +223,13 @@ def main() -> None:
                     ev = engine.trigger_unpaid_exit_alarm(
                         reason=str(body.get("reason") or "Test fişsiz çıkış"),
                         carrying_bag=bool(body.get("carrying_bag", True)),
+                    )
+                    self._send_json(200, {"ok": True, "event": ev})
+                    return
+                if act == "stolen":
+                    ev = engine.trigger_product_stolen_alarm(
+                        reason=str(body.get("reason") or "Raftan alınan ürün ödemesiz çıkarıldı"),
+                        shelf_name=str(body.get("shelf_name") or "Ana Mama & Ürün Rafı"),
                     )
                     self._send_json(200, {"ok": True, "event": ev})
                     return

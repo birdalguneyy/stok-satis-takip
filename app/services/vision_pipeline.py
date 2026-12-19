@@ -289,6 +289,514 @@ class StaffReIDBank:
 
 
 # ----------------------------------------------------------------------
+# MÜŞTERİ PROFİLİ BANKASI & FİŞ EŞLEŞTİRME (CUSTOMER PROFILING)
+# ----------------------------------------------------------------------
+
+class CustomerProfileBank:
+    """Müşterilerin görsel profillerini oluşturur, ziyaretlerini ve kesilen satış fişlerini eşleştirir."""
+
+    def __init__(self, profiles_path: Path, similarity_threshold: float = 0.78) -> None:
+        self.profiles_path = Path(profiles_path)
+        self.similarity_threshold = float(similarity_threshold)
+        self._profiles: List[Dict[str, Any]] = []
+        self._seq = 1
+        self._load()
+
+    def _load(self) -> None:
+        if not self.profiles_path.exists():
+            return
+        try:
+            raw = json.loads(self.profiles_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                self._profiles = [x for x in raw if isinstance(x, dict) and x.get("id")][-400:]
+                max_num = 0
+                for p in self._profiles:
+                    pid = str(p.get("id") or "")
+                    if pid.startswith("CUST-") and pid[5:].isdigit():
+                        max_num = max(max_num, int(pid[5:]))
+                self._seq = max_num + 1
+        except Exception as exc:
+            logger.warning("Müşteri profilleri okunamadı: %s", exc)
+
+    def _save(self) -> None:
+        try:
+            self.profiles_path.parent.mkdir(parents=True, exist_ok=True)
+            self._profiles = self._profiles[-400:]
+            tmp = self.profiles_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._profiles, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.profiles_path)
+        except Exception as exc:
+            logger.debug("Müşteri profilleri yazma uyarısı: %s", exc)
+
+    def identify_or_create(
+        self,
+        embedding: Optional[np.ndarray],
+        *,
+        timestamp: str = "",
+        snapshot_rel: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        best_prof: Optional[Dict[str, Any]] = None
+        best_score = 0.0
+        if embedding is not None:
+            for p in self._profiles:
+                emb_list = p.get("embedding")
+                if not emb_list:
+                    continue
+                pv = np.array(emb_list, dtype=np.float32)
+                sc = cosine_similarity(embedding, pv)
+                if sc > best_score:
+                    best_score = sc
+                    best_prof = p
+
+        if best_prof is not None and best_score >= self.similarity_threshold:
+            if embedding is not None:
+                old_v = np.array(best_prof["embedding"], dtype=np.float32)
+                merged = 0.88 * old_v + 0.12 * embedding.astype(np.float32)
+                mn = float(np.linalg.norm(merged))
+                if mn > 1e-6:
+                    best_prof["embedding"] = [round(float(x), 5) for x in (merged / mn)]
+            best_prof["last_seen_at"] = timestamp or best_prof.get("last_seen_at", "")
+            if snapshot_rel:
+                best_prof["latest_snapshot_rel"] = snapshot_rel
+            self._save()
+            return self._public_view(best_prof)
+
+        pid = f"CUST-{self._seq:04d}"
+        num = self._seq
+        self._seq += 1
+        new_p: Dict[str, Any] = {
+            "id": pid,
+            "label": f"Müşteri #{num}",
+            "crm_customer_name": None,
+            "embedding": [round(float(x), 5) for x in embedding] if embedding is not None else [],
+            "visit_count": 1,
+            "first_seen_at": timestamp,
+            "last_seen_at": timestamp,
+            "total_spent": 0.0,
+            "receipt_count": 0,
+            "linked_receipts": [],
+            "no_purchase_exits": 0,
+            "suspicious_incidents": 0,
+            "theft_alerts": 0,
+            "latest_snapshot_rel": snapshot_rel,
+        }
+        self._profiles.append(new_p)
+        self._save()
+        return self._public_view(new_p)
+
+    def increment_visit(self, profile_id: str, timestamp: str = "", snapshot_rel: Optional[str] = None) -> None:
+        p = self._find(profile_id)
+        if not p:
+            return
+        p["visit_count"] = int(p.get("visit_count") or 0) + 1
+        if timestamp:
+            p["last_seen_at"] = timestamp
+        if snapshot_rel:
+            p["latest_snapshot_rel"] = snapshot_rel
+        self._save()
+
+    def link_sale(self, profile_id: str, sale_info: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        p = self._find(profile_id)
+        if not p:
+            return None
+        amt = round(float(sale_info.get("total_amount") or 0.0), 2)
+        cname = str(sale_info.get("customer_name") or "").strip()
+        if cname and cname != "Mağaza Müşterisi":
+            p["crm_customer_name"] = cname
+            p["label"] = f"{cname} ({p['id']})"
+        p["total_spent"] = round(float(p.get("total_spent") or 0.0) + amt, 2)
+        p["receipt_count"] = int(p.get("receipt_count") or 0) + 1
+        rec_entry = {
+            "sale_id": sale_info.get("sale_id"),
+            "receipt_no": sale_info.get("receipt_no"),
+            "total_amount": amt,
+            "payment_method": sale_info.get("payment_method"),
+            "items_summary": sale_info.get("items_summary"),
+            "sold_at": sale_info.get("sold_at"),
+            "snapshot_rel": sale_info.get("snapshot_rel"),
+            "clip_rel": sale_info.get("clip_rel"),
+        }
+        receipts = list(p.get("linked_receipts") or [])
+        receipts.append(rec_entry)
+        p["linked_receipts"] = receipts[-30:]
+        self._save()
+        return self._public_view(p)
+
+    def record_incident(self, profile_id: Optional[str], kind: str) -> None:
+        if not profile_id:
+            return
+        p = self._find(profile_id)
+        if not p:
+            return
+        if kind == "no_purchase_exit":
+            p["no_purchase_exits"] = int(p.get("no_purchase_exits") or 0) + 1
+        elif kind == "suspicious":
+            p["suspicious_incidents"] = int(p.get("suspicious_incidents") or 0) + 1
+        elif kind == "theft":
+            p["theft_alerts"] = int(p.get("theft_alerts") or 0) + 1
+        self._save()
+
+    def _find(self, profile_id: str) -> Optional[Dict[str, Any]]:
+        for p in self._profiles:
+            if p.get("id") == profile_id:
+                return p
+        return None
+
+    def _public_view(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        out = dict(p)
+        out.pop("embedding", None)
+        return out
+
+    def list_public(self, limit: int = 80) -> List[Dict[str, Any]]:
+        items = sorted(self._profiles, key=lambda x: str(x.get("last_seen_at") or ""), reverse=True)
+        return [self._public_view(p) for p in items[: max(1, min(int(limit or 80), 300))]]
+
+
+# ----------------------------------------------------------------------
+# OTOMATİK SAHNE, KAPI, ZEMİN, MASA, RAF & ÜRÜN ALGILAYICI
+# ----------------------------------------------------------------------
+
+class AutoSceneLayoutDetector:
+    """Kameradan kapı, zemin, masa/tezgah, raf reyonları, raftaki ürünleri ve temizlik aktivitesini otomatik keşfeder."""
+
+    def __init__(self) -> None:
+        self.auto_door_zone: Optional[Dict[str, Any]] = None
+        self.auto_outside_zone: Optional[Dict[str, Any]] = None
+        self.auto_floor_zone: Optional[Dict[str, Any]] = None
+        self.auto_table_zones: List[Dict[str, Any]] = []
+        self.auto_shelf_zones: List[Dict[str, Any]] = []
+        self.detected_products: List[Dict[str, Any]] = []
+        self._product_baselines: Dict[str, np.ndarray] = {}
+        self._spawn_xs: List[float] = []
+        self._foot_pts: List[Tuple[float, float]] = []
+        self._last_discovery_epoch: float = 0.0
+        self._prev_clean_gray: Optional[np.ndarray] = None
+        self._cleaning_energy: Dict[str, float] = {"floor": 0.0, "tables": 0.0, "outside": 0.0}
+        self._last_cleaned_at: Dict[str, Optional[str]] = {"floor": None, "tables": None, "outside": None}
+
+    def record_track_boundary_point(self, cx_norm: float, cy_norm: float) -> None:
+        """İnsanların ilk belirdiği veya kaybolduğu kenar noktalarından kapı konumunu öğrenir."""
+        if 0.02 <= cx_norm <= 0.98:
+            self._spawn_xs.append(float(cx_norm))
+            self._spawn_xs = self._spawn_xs[-60:]
+
+    def record_footpoint(self, fx_norm: float, fy_norm: float) -> None:
+        """Yürüyen kişilerin ayak izlerinden gerçek yürünebilir zemin bölgesini öğrenir."""
+        if 0.25 <= fy_norm <= 0.99:
+            self._foot_pts.append((float(fx_norm), float(fy_norm)))
+            self._foot_pts = self._foot_pts[-120:]
+
+    def discover_layout(self, frame_bgr: np.ndarray, *, now_epoch: float = 0.0, force: bool = False) -> Dict[str, Any]:
+        """Görüntüden kapı, zemin, masa, raf reyonları ve tekil ürün kutularını otomatik çıkarır."""
+        if not force and self._last_discovery_epoch > 0 and (now_epoch - self._last_discovery_epoch) < 12.0:
+            return self.get_layout_summary()
+        self._last_discovery_epoch = now_epoch or time.time()
+
+        h, w = frame_bgr.shape[:2]
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        blur = cv2.GaussianBlur(gray, (5, 5), 0)
+        edges = cv2.Canny(blur, 45, 135)
+        sobel_x = np.abs(cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3))
+        sobel_y = np.abs(cv2.Sobel(blur, cv2.CV_32F, 0, 1, ksize=3))
+
+        # 1) OTOMATİK KAPI TESPİTİ (Dikey kapı kasası kenarları + dış parlaklık kontrastı + geçiş geçmişi)
+        n_cols = 16
+        col_w = max(1, w // n_cols)
+        best_door_col = 11
+        best_door_score = -1.0
+        for ci in range(2, n_cols - 1):
+            x1, x2 = ci * col_w, min(w, (ci + 2) * col_w)
+            vert_strength = float(np.mean(sobel_x[int(h * 0.08):int(h * 0.85), x1:x2]))
+            lum = float(np.mean(blur[int(h * 0.08):int(h * 0.75), x1:x2])) / 255.0
+            # Geçiş (spawn/exit) yoğunluğu bonusu
+            center_norm = (x1 + x2) / (2.0 * w)
+            traj_bonus = 0.0
+            if self._spawn_xs:
+                near = sum(1 for sx in self._spawn_xs if abs(sx - center_norm) <= 0.14)
+                traj_bonus = (near / len(self._spawn_xs)) * 35.0
+            # Kapılar genelde kadrajın sağ veya sol üçte birlik giriş aksındadır
+            edge_prior = 6.0 if (center_norm >= 0.58 or center_norm <= 0.38) else 0.0
+            score = vert_strength * 0.45 + lum * 12.0 + traj_bonus + edge_prior
+            if score > best_door_score:
+                best_door_score = score
+                best_door_col = ci
+
+        door_cx = min(0.90, max(0.10, (best_door_col + 1) / float(n_cols)))
+        outside_side = "right" if door_cx >= 0.5 else "left"
+        dx = round(max(0.02, min(0.76, door_cx - 0.11)), 3)
+        self.auto_door_zone = {
+            "id": "oto-kapi",
+            "name": "Otomatik Algılanan Kapı",
+            "x": dx,
+            "y": 0.08,
+            "w": 0.22,
+            "h": 0.82,
+            "door_line_x": round(door_cx, 3),
+            "outside_side": outside_side,
+            "auto_detected": True,
+        }
+        ox = round(min(0.80, door_cx), 3) if outside_side == "right" else 0.0
+        self.auto_outside_zone = {
+            "id": "oto-dis-kisim",
+            "name": "Otomatik Kapı Önü / Dış Geçiş",
+            "x": ox,
+            "y": 0.10,
+            "w": round(max(0.16, 1.0 - ox if outside_side == "right" else max(0.16, door_cx)), 3),
+            "h": 0.80,
+            "auto_detected": True,
+        }
+
+        # 2) OTOMATİK ZEMİN TESPİTİ (Alt yarıdaki düşük kenar yoğunluklu düzlemsel alan + ayak izleri)
+        gx, gy = 12, 8
+        cw, ch = max(1, w // gx), max(1, h // gy)
+        edge_grid = np.zeros((gy, gx), dtype=np.float32)
+        horiz_grid = np.zeros((gy, gx), dtype=np.float32)
+        for r in range(gy):
+            for c in range(gx):
+                ys, ye = r * ch, min(h, (r + 1) * ch)
+                xs, xe = c * cw, min(w, (c + 1) * cw)
+                edge_grid[r, c] = float(np.mean(edges[ys:ye, xs:xe] > 0))
+                horiz_grid[r, c] = float(np.mean(sobel_y[ys:ye, xs:xe]))
+
+        floor_cols = [c for c in range(gx) if float(np.mean(edge_grid[5:8, c])) < 0.16]
+        if self._foot_pts:
+            xs_f = [p[0] for p in self._foot_pts]
+            ys_f = [p[1] for p in self._foot_pts]
+            fx1 = round(max(0.02, min(xs_f) - 0.06), 3)
+            fy1 = round(max(0.45, min(ys_f) - 0.05), 3)
+            fx2 = round(min(0.96, max(xs_f) + 0.06), 3)
+            self.auto_floor_zone = {
+                "id": "oto-zemin",
+                "name": "Otomatik Zemin Alanı",
+                "x": fx1,
+                "y": fy1,
+                "w": round(max(0.25, fx2 - fx1), 3),
+                "h": round(max(0.22, 0.98 - fy1), 3),
+                "auto_detected": True,
+            }
+        elif floor_cols:
+            fx1 = round(min(floor_cols) / float(gx), 3)
+            fx2 = round((max(floor_cols) + 1) / float(gx), 3)
+            self.auto_floor_zone = {
+                "id": "oto-zemin",
+                "name": "Otomatik Zemin Alanı",
+                "x": fx1,
+                "y": 0.58,
+                "w": round(max(0.28, fx2 - fx1), 3),
+                "h": 0.38,
+                "auto_detected": True,
+            }
+        else:
+            self.auto_floor_zone = {
+                "id": "oto-zemin",
+                "name": "Otomatik Zemin Alanı",
+                "x": 0.08,
+                "y": 0.58,
+                "w": 0.62,
+                "h": 0.38,
+                "auto_detected": True,
+            }
+
+        # 3) OTOMATİK MASA / TEZGAH TESPİTİ (Orta kuşakta yatay kenar baskın düz yüzeyler)
+        best_tc = int(np.argmax(np.mean(horiz_grid[3:6, :], axis=0)))
+        tx = round(max(0.05, min(0.72, (best_tc - 1) / float(gx))), 3)
+        self.auto_table_zones = [
+            {
+                "id": "oto-masa-1",
+                "name": "Otomatik Masa / Kasa Tezgâhı",
+                "x": tx,
+                "y": 0.38,
+                "w": 0.24,
+                "h": 0.24,
+                "auto_detected": True,
+            }
+        ]
+
+        # 4) OTOMATİK RAF REYONLARI VE ÜRÜN KUTULARI TESPİTİ (Yüksek doku/kenar yoğunluklu reyonlar)
+        shelf_mask = np.zeros((gy, gx), dtype=np.uint8)
+        door_c1 = int(self.auto_door_zone["x"] * gx)
+        door_c2 = int((self.auto_door_zone["x"] + self.auto_door_zone["w"]) * gx)
+        for r in range(0, 6):
+            for c in range(gx):
+                if door_c1 <= c <= door_c2:
+                    continue
+                if edge_grid[r, c] >= 0.11:
+                    shelf_mask[r, c] = 255
+
+        cnts, _ = cv2.findContours(shelf_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        shelves: List[Dict[str, Any]] = []
+        for idx, cnt in enumerate(sorted(cnts, key=cv2.contourArea, reverse=True)[:3]):
+            cx_g, cy_g, cw_g, ch_g = cv2.boundingRect(cnt)
+            if cw_g * ch_g < 2:
+                continue
+            shelves.append({
+                "id": f"oto-raf-{idx + 1}",
+                "name": f"Otomatik Raf Reyonu {idx + 1}",
+                "x": round(cx_g / float(gx), 3),
+                "y": round(cy_g / float(gy), 3),
+                "w": round(min(0.85, max(0.14, cw_g / float(gx))), 3),
+                "h": round(min(0.80, max(0.18, ch_g / float(gy))), 3),
+                "auto_detected": True,
+            })
+        if not shelves:
+            # Kapının ters tarafını ana raf reyonu olarak ata
+            sx_def = 0.05 if outside_side == "right" else 0.36
+            shelves = [{
+                "id": "oto-raf-1",
+                "name": "Otomatik Ana Raf Reyonu",
+                "x": sx_def,
+                "y": 0.12,
+                "w": 0.52,
+                "h": 0.56,
+                "auto_detected": True,
+            }]
+        self.auto_shelf_zones = shelves
+
+        # 5) RAFLARDAKİ ÜRÜNLERİ OTOMATİK TESPİT ET (Kontur kutuları + referans imza)
+        products: List[Dict[str, Any]] = []
+        new_baselines: Dict[str, np.ndarray] = {}
+        prod_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+        closed_edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, prod_kernel)
+
+        for sz in self.auto_shelf_zones:
+            sx1 = max(0, int(sz["x"] * w))
+            sy1 = max(0, int(sz["y"] * h))
+            sx2 = min(w, int((sz["x"] + sz["w"]) * w))
+            sy2 = min(h, int((sz["y"] + sz["h"]) * h))
+            if sx2 - sx1 < 16 or sy2 - sy1 < 16:
+                continue
+            roi_e = closed_edges[sy1:sy2, sx1:sx2]
+            p_cnts, _ = cv2.findContours(roi_e, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            slot_idx = 0
+            for pc in sorted(p_cnts, key=cv2.contourArea, reverse=True):
+                px, py, pw, ph = cv2.boundingRect(pc)
+                area = pw * ph
+                if area < 140 or area > ((sx2 - sx1) * (sy2 - sy1) * 0.65):
+                    continue
+                if pw < 10 or ph < 10:
+                    continue
+                slot_idx += 1
+                if slot_idx > 14:
+                    break
+                gx1, gy1 = sx1 + px, sy1 + py
+                pid = f"{sz['id']}-urun-{slot_idx}"
+                patch = cv2.resize(blur[gy1:gy1 + ph, gx1:gx1 + pw], (24, 24))
+                new_baselines[pid] = patch
+                products.append({
+                    "id": pid,
+                    "shelf_id": sz["id"],
+                    "shelf_name": sz["name"],
+                    "x": round(gx1 / float(w), 4),
+                    "y": round(gy1 / float(h), 4),
+                    "w": round(pw / float(w), 4),
+                    "h": round(ph / float(h), 4),
+                })
+
+        self.detected_products = products
+        if new_baselines:
+            self._product_baselines = new_baselines
+        return self.get_layout_summary()
+
+    def check_stolen_or_taken_products(
+        self,
+        frame_bgr: np.ndarray,
+        active_person_boxes: List[Tuple[int, int, int, int]],
+        depletion_threshold: float = 20.0,
+    ) -> List[Dict[str, Any]]:
+        """Otomatik tespit edilen ürün yuvalarından eksilen (raftan alınan) ürünleri bulur."""
+        if not self.detected_products or not self._product_baselines:
+            return []
+        h, w = frame_bgr.shape[:2]
+        gray = cv2.GaussianBlur(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+        taken: List[Dict[str, Any]] = []
+
+        for prod in self.detected_products:
+            pid = prod["id"]
+            base = self._product_baselines.get(pid)
+            if base is None:
+                continue
+            x1 = max(0, int(prod["x"] * w))
+            y1 = max(0, int(prod["y"] * h))
+            x2 = min(w, x1 + max(8, int(prod["w"] * w)))
+            y2 = min(h, y1 + max(8, int(prod["h"] * h)))
+            pbox = (x1, y1, x2 - x1, y2 - y1)
+            # Kişi şu an ürünün tam önünü kapatıyorsa el çekilene kadar bekle
+            if any(_boxes_overlap_or_near(pb, pbox, pad=4) for pb in active_person_boxes):
+                continue
+            cur_patch = cv2.resize(gray[y1:y2, x1:x2], (24, 24))
+            base_norm = base.astype(np.float32) - float(np.mean(base))
+            cur_norm = cur_patch.astype(np.float32) - float(np.mean(cur_patch))
+            diff_score = float(np.mean(np.abs(cur_norm - base_norm)))
+            if diff_score >= depletion_threshold:
+                taken.append({
+                    **prod,
+                    "depletion_score": round(diff_score, 2),
+                })
+                # Tekrar aynı ürün için üst üste tetiklenmemesi için referansı güncelle
+                self._product_baselines[pid] = cur_patch
+        return taken
+
+    def update_cleaning_activity(self, gray_frame: np.ndarray, *, timestamp_str: str = "") -> Dict[str, Any]:
+        """Zemin, masa ve dış giriş bölgelerindeki süpürme/silme hareketlerini otomatik algılar."""
+        h, w = gray_frame.shape[:2]
+        if self._prev_clean_gray is None or self._prev_clean_gray.shape != gray_frame.shape:
+            self._prev_clean_gray = gray_frame.copy()
+            return self.get_cleaning_summary()
+
+        diff = cv2.absdiff(gray_frame, self._prev_clean_gray)
+        self._prev_clean_gray = gray_frame.copy()
+
+        zone_map = {
+            "floor": self.auto_floor_zone,
+            "tables": self.auto_table_zones[0] if self.auto_table_zones else None,
+            "outside": self.auto_outside_zone,
+        }
+        active_now: List[str] = []
+        for key, z in zone_map.items():
+            if not z:
+                continue
+            x1 = max(0, int(z["x"] * w))
+            y1 = max(0, int(z["y"] * h))
+            x2 = min(w, int((z["x"] + z["w"]) * w))
+            y2 = min(h, int((z["y"] + z["h"]) * h))
+            if x2 <= x1 + 4 or y2 <= y1 + 4:
+                continue
+            ratio = float(np.mean(diff[y1:y2, x1:x2] > 18))
+            if 0.03 <= ratio <= 0.55:
+                self._cleaning_energy[key] = min(100.0, self._cleaning_energy[key] + ratio * 45.0)
+                active_now.append(key)
+            else:
+                self._cleaning_energy[key] = max(0.0, self._cleaning_energy[key] * 0.92)
+            if self._cleaning_energy[key] >= 25.0 and timestamp_str:
+                self._last_cleaned_at[key] = timestamp_str
+
+        return {
+            **self.get_cleaning_summary(),
+            "active_zones": active_now,
+        }
+
+    def get_cleaning_summary(self) -> Dict[str, Any]:
+        return {
+            "floor_cleaning_score": round(self._cleaning_energy["floor"], 1),
+            "tables_cleaning_score": round(self._cleaning_energy["tables"], 1),
+            "outside_cleaning_score": round(self._cleaning_energy["outside"], 1),
+            "last_cleaned_at": dict(self._last_cleaned_at),
+        }
+
+    def get_layout_summary(self) -> Dict[str, Any]:
+        return {
+            "door_zone": self.auto_door_zone,
+            "outside_zone": self.auto_outside_zone,
+            "floor_zone": self.auto_floor_zone,
+            "table_zones": list(self.auto_table_zones),
+            "shelf_zones": list(self.auto_shelf_zones),
+            "detected_products_count": len(self.detected_products),
+            "detected_products": list(self.detected_products[:24]),
+            "cleaning": self.get_cleaning_summary(),
+        }
+
+
+# ----------------------------------------------------------------------
 # PTZ / OYNAR BAŞLIKLI KAMERA OTOMATİK BÖLGE GÜNCELLEYİCİ
 # ----------------------------------------------------------------------
 
@@ -521,6 +1029,18 @@ class TrackedPerson:
     has_receipt: bool = False
     last_side: Optional[str] = None  # "outside" | "inside"
     embedding: Optional[np.ndarray] = None
+    customer_profile_id: Optional[str] = None
+    customer_label: Optional[str] = None
+    ever_inside: bool = False
+    outside_frames: int = 0
+    inside_frames: int = 0
+    shelf_reach_frames: int = 0
+    shelf_reach_count: int = 0
+    currently_reaching_shelf: bool = False
+    pre_exit_beep_sent: bool = False
+    suspicion_alert_sent: bool = False
+    suspicion_score: float = 0.0
+    suspicion_reasons: List[str] = field(default_factory=list)
 
 
 class PersonAndBagTracker:
@@ -579,6 +1099,9 @@ class PersonAndBagTracker:
                 "active_tracks": [],
                 "new_entries": [],
                 "new_exits": [],
+                "new_passerbys": [],
+                "pre_exit_shelf_probes": [],
+                "suspicious_tracks": [],
                 "staff_seen": [],
                 "bags_count": 0,
             }
@@ -650,6 +1173,9 @@ class PersonAndBagTracker:
         # Eşleşmeyen track'lerin missed sayacını artır ve eskiyenleri sil
         new_entries: List[TrackedPerson] = []
         new_exits: List[TrackedPerson] = []
+        new_passerbys: List[TrackedPerson] = []
+        pre_exit_shelf_probes: List[TrackedPerson] = []
+        suspicious_tracks: List[TrackedPerson] = []
         staff_seen: List[TrackedPerson] = []
 
         for tid in list(self.tracks.keys()):
@@ -657,10 +1183,19 @@ class PersonAndBagTracker:
             if tid not in matched_tids and tr.last_seen_epoch < now_epoch:
                 tr.missed_frames += 1
                 if tr.missed_frames > self.max_missed_frames:
+                    # Dükkana hiç girmeden kapı önünden geçip gittiyse 'gelen geçen' olarak say
+                    if not tr.is_staff and not tr.ever_inside and tr.outside_frames >= 2:
+                        new_passerbys.append(tr)
                     del self.tracks[tid]
                     continue
 
             cur_side = self._side_of_door(tr.centroid[0], w)
+            if cur_side == "inside":
+                tr.ever_inside = True
+                tr.inside_frames += 1
+            else:
+                tr.outside_frames += 1
+
             prev_side = tr.last_side
             if prev_side is not None and cur_side != prev_side:
                 if prev_side == "outside" and cur_side == "inside":
@@ -677,10 +1212,24 @@ class PersonAndBagTracker:
                         new_exits.append(tr)
             tr.last_side = cur_side
 
+            # Dükkandan çıkmadan önce rafa el uzatıp alma/bırakma ve şüpheli hareket analizi
+            if not tr.is_staff and cur_side == "inside":
+                if tr.touched_shelf and not tr.currently_reaching_shelf and not tr.pre_exit_beep_sent and not tr.has_receipt:
+                    # Eli/vücudu raftan çekildi ama henüz kasada fiş kesilmedi -> çıkmadan önce 1x BİP uyarısı
+                    tr.pre_exit_beep_sent = True
+                    pre_exit_shelf_probes.append(tr)
+
+                if tr.suspicion_score >= 0.65 and not tr.suspicion_alert_sent and not tr.has_receipt:
+                    tr.suspicion_alert_sent = True
+                    suspicious_tracks.append(tr)
+
         return {
             "active_tracks": list(self.tracks.values()),
             "new_entries": new_entries,
             "new_exits": new_exits,
+            "new_passerbys": new_passerbys,
+            "pre_exit_shelf_probes": pre_exit_shelf_probes,
+            "suspicious_tracks": suspicious_tracks,
             "staff_seen": staff_seen,
             "bags_count": len(bags),
         }
@@ -717,19 +1266,43 @@ class PersonAndBagTracker:
                 tr.staff_score = score
 
         # Poşet taşıma kontrolü
+        had_bag = tr.carrying_bag
         if any(_boxes_overlap_or_near(box, b) for b in bags):
             tr.bag_frames += 1
             if tr.bag_frames >= 2:
                 tr.carrying_bag = True
+                if not had_bag and tr.touched_shelf and not tr.has_receipt:
+                    tr.suspicion_score = min(1.0, tr.suspicion_score + 0.55)
+                    if "Raf teması sonrası poşet/gizleme hareketi" not in tr.suspicion_reasons:
+                        tr.suspicion_reasons.append("Raf teması sonrası poşet/gizleme hareketi")
 
-        # Raf etkileşim kontrolü
+        # Raf etkileşim (el uzatma / ürün inceleme) ve usulsüz hareket kontrolü
+        in_shelf_now = False
         if shelf_zones_px:
-            cx, cy = tr.centroid
             for zid, sx1, sy1, sx2, sy2 in shelf_zones_px:
-                if sx1 <= cx <= sx2 and sy1 <= cy <= sy2:
+                # Kişi kutusu veya el uzantısı (10px tolerans) raf bölgesiyle kesişiyor mu?
+                if not (x + bw < sx1 - 10 or x > sx2 + 10 or y + bh < sy1 - 6 or y > sy2 + 6):
+                    in_shelf_now = True
+                    tr.shelf_reach_frames += 1
+                    if not tr.currently_reaching_shelf:
+                        tr.currently_reaching_shelf = True
+                        tr.shelf_reach_count += 1
                     tr.touched_shelf = True
                     if zid not in tr.shelf_ids:
                         tr.shelf_ids.append(zid)
+        if not in_shelf_now:
+            tr.currently_reaching_shelf = False
+
+        # Tekrarlanan raf yoklaması veya uzun süre rafta oyalanıp ödeme yapmama şüphesi
+        if not tr.is_staff and not tr.has_receipt:
+            if tr.shelf_reach_count >= 2:
+                tr.suspicion_score = max(tr.suspicion_score, 0.70)
+                if "Birden fazla kez rafa el uzatma (satış yok)" not in tr.suspicion_reasons:
+                    tr.suspicion_reasons.append("Birden fazla kez rafa el uzatma (satış yok)")
+            if tr.shelf_reach_frames >= 12 and (now_epoch - tr.first_seen_epoch) >= 20.0:
+                tr.suspicion_score = max(tr.suspicion_score, 0.68)
+                if "Raf önünde uzun süreli şüpheli temas" not in tr.suspicion_reasons:
+                    tr.suspicion_reasons.append("Raf önünde uzun süreli şüpheli temas")
 
     def mark_active_customers_paid(self) -> int:
         """Fiş kesildiğinde içerideki (staff olmayan) aktif müşterileri ödendi olarak işaretler."""

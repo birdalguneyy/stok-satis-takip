@@ -1,6 +1,6 @@
 {
   "name": "gallus-mama-desktop",
-  "version": "1.0.9",
+  "version": "1.1.0",
   "description": "Gallus Mama POS — Güvenli, Çevrimdışı Destekli Windows Masaüstü ve Hibrit Bulut POS Uygulaması",
   "author": "Gallus Mama",
   "license": "UNLICENSED",
@@ -31,7 +31,10 @@
       "buildResources": "assets/icons"
     },
     "asar": true,
-    "extraResources": [{ "from": "build/GallusVideo.exe", "to": "GallusVideo.exe" }],
+    "extraResources": [
+      { "from": "build/GallusVideo.exe", "to": "GallusVideo.exe" },
+      { "from": "build/TapoGuardianWorker.exe", "to": "TapoGuardianWorker.exe" }
+    ],
     "asarUnpack": [
       "node_modules/sql.js/dist/sql-wasm.wasm"
     ],

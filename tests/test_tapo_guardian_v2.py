@@ -9,6 +9,8 @@ import numpy as np
 
 from app.services.tapo_camera_service import TapoGuardianEngine
 from app.services.vision_pipeline import (
+    AutoSceneLayoutDetector,
+    CustomerProfileBank,
     PTZZoneTracker,
     StaffReIDBank,
     configure_hardware_acceleration,
@@ -164,6 +166,120 @@ class TapoGuardianV2Tests(unittest.TestCase):
         self.assertEqual(cfg["outside_zone"]["name"], "Dış Kısım")
         self.assertEqual(cfg["floor_zone"]["name"], "Zemin")
         self.assertAlmostEqual(cfg["door_line_x"], 0.72, places=2)
+
+    def test_auto_scene_layout_products_and_cleaning(self) -> None:
+        scene = np.full((180, 320, 3), 65, dtype=np.uint8)
+        # Left side: textured shelf with distinct product boxes
+        for r in range(25, 105, 26):
+            for c in range(20, 150, 28):
+                scene[r:r + 20, c:c + 20] = (210, 140, 40)
+        # Right side: bright vertical doorway portal
+        scene[15:160, 250:305] = (235, 235, 235)
+        scene[15:160, 248:251] = (10, 10, 10)
+        # Lower center: smooth walkable floor
+        scene[118:176, 20:220] = (90, 90, 90)
+
+        det = AutoSceneLayoutDetector()
+        layout = det.discover_layout(scene, now_epoch=100.0, force=True)
+        self.assertIsNotNone(layout["door_zone"])
+        self.assertIsNotNone(layout["floor_zone"])
+        self.assertGreaterEqual(len(layout["table_zones"]), 1)
+        self.assertGreaterEqual(len(layout["shelf_zones"]), 1)
+        self.assertGreaterEqual(layout["detected_products_count"], 1)
+
+        # Remove a product box from the shelf -> should be detected as taken
+        prod0 = layout["detected_products"][0]
+        x1 = int(prod0["x"] * 320)
+        y1 = int(prod0["y"] * 180)
+        x2 = x1 + max(8, int(prod0["w"] * 320))
+        y2 = y1 + max(8, int(prod0["h"] * 180))
+        scene_after = scene.copy()
+        scene_after[y1:y2, x1:x2] = (20, 20, 20)
+        # Add checkerboard pattern absence/contrast change
+        scene_after[y1:min(180, y1 + 4), x1:x2] = (250, 250, 250)
+        taken = det.check_stolen_or_taken_products(scene_after, active_person_boxes=[], depletion_threshold=10.0)
+        self.assertGreaterEqual(len(taken), 1)
+
+        # Cleaning activity on floor
+        import cv2
+        g1 = cv2.cvtColor(scene, cv2.COLOR_BGR2GRAY)
+        g2 = g1.copy()
+        g2[125:168, 40:180] = 170
+        det.update_cleaning_activity(g1, timestamp_str="2026-12-19 10:00:00")
+        clean_res = det.update_cleaning_activity(g2, timestamp_str="2026-12-19 10:00:02")
+        self.assertGreater(clean_res["floor_cleaning_score"], 0.0)
+
+    def test_customer_profile_creation_and_receipt_linking(self) -> None:
+        bank = CustomerProfileBank(self.tmpdir / "customer_profiles.json", similarity_threshold=0.78)
+        emb1 = extract_person_embedding(_make_person_crop((180, 40, 40), (30, 30, 120)))
+        p1 = bank.identify_or_create(emb1, timestamp="2026-12-19 12:00:00")
+        self.assertEqual(p1["id"], "CUST-0001")
+
+        # Same customer returns -> matches CUST-0001 instead of creating duplicate
+        p1_again = bank.identify_or_create(emb1, timestamp="2026-12-19 12:05:00")
+        self.assertEqual(p1_again["id"], "CUST-0001")
+
+        linked = bank.link_sale("CUST-0001", {
+            "sale_id": 501,
+            "receipt_no": "FIS-501",
+            "customer_name": "Mehmet Kaya",
+            "total_amount": 780.0,
+            "payment_method": "kart",
+            "items_summary": "Köpek Maması 15kg x1",
+            "sold_at": "2026-12-19 12:06:00",
+        })
+        self.assertIsNotNone(linked)
+        self.assertEqual(linked["crm_customer_name"], "Mehmet Kaya")
+        self.assertEqual(linked["receipt_count"], 1)
+        self.assertAlmostEqual(linked["total_spent"], 780.0)
+
+    def test_three_tier_alarms_pos_prompts_and_employee_escalation(self) -> None:
+        # Tier 1: Pre-exit shelf reach -> 1x BIP + POS cashier warning
+        warn_p = self.engine.trigger_pre_exit_shelf_beep(
+            reason="Rafa el uzattı ve ürün almadı",
+            customer_profile_id="CUST-0001",
+            customer_label="Müşteri #1",
+            shelf_ids=["oto-raf-1"],
+            track_id=7,
+            now_epoch=2000.0,
+        )
+        self.assertEqual(warn_p["beep_count"], 1)
+        self.assertEqual(warn_p["kind"], "pos_cashier_warning")
+        self.assertGreaterEqual(len(self.engine.get_pos_prompts()), 1)
+
+        # No-purchase exit prompt + cashier confirming 'confirmed_no_purchase'
+        with self.engine._lock:
+            ask_p = self.engine._push_pos_prompt_locked({
+                "id": "pos_ask_test1",
+                "kind": "no_purchase_exit_prompt",
+                "severity": "info",
+                "beep_count": 0,
+                "occurred_at": "2026-12-19 12:10:00",
+                "epoch": 2010.0,
+                "customer_profile_id": "CUST-0001",
+                "customer_label": "Müşteri #1",
+                "resolved": False,
+                "title": "Müşteri Çıkış Doğrulaması",
+                "question": "Müşteri bir şey almadan çıktı, doğru mu?",
+            })
+        res_ok = self.engine.resolve_pos_prompt(prompt_id=ask_p["id"], decision="confirmed_no_purchase", now_epoch=2015.0)
+        self.assertTrue(res_ok["ok"])
+
+        # Tier 2 -> Tier 3 escalation when employee does NOT stop customer within deadline
+        with self.engine._lock:
+            self.engine._pending_interventions.append({
+                "id": "iv_test_1",
+                "epoch": 2020.0,
+                "deadline_epoch": 2045.0,
+                "customer_profile_id": "CUST-0001",
+                "customer_label": "Müşteri #1",
+                "shelf_name": "Otomatik Raf Reyonu 1",
+                "snapshot_rel": None,
+                "status": "waiting_employee",
+            })
+        escalated = self.engine.evaluate_pending_pickups(now_epoch=2050.0)
+        self.assertTrue(any(ev.get("kind") == "product_stolen_alarm" and ev.get("beep_count") == 3 for ev in escalated))
+        self.assertTrue(any(a.get("kind") == "product_stolen_alarm" for a in self.alerts))
 
 
 if __name__ == "__main__":

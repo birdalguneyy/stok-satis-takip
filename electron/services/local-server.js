@@ -58,6 +58,7 @@ class LocalDesktopServer {
     this.settingsStore = options.settingsStore;
     this.wakeUpService = options.wakeUpService;
     this.syncWorker = options.syncWorker;
+    this.hardwareManager = options.hardwareManager || null;
     this.fetchImpl = options.fetchImpl || global.fetch;
     this.preferredPort = options.preferredPort || 18420;
     this.isDev = Boolean(options.isDev);
@@ -367,6 +368,19 @@ class LocalDesktopServer {
       const cachedRecent = this.store.getCachedResponse('GET:/api/sales/recent?limit=5') || this.store.getCachedResponse('GET:/api/sales/recent');
       const baseRecent = (cachedRecent && cachedRecent.data && Array.isArray(cachedRecent.data.sales)) ? cachedRecent.data.sales : [];
       const mergedRecent = this._mergeQueuedSalesIntoRecent(baseRecent, 5);
+      if (this.hardwareManager && this.hardwareManager.camera) {
+        const itemsTxt = Array.isArray(payload.items)
+          ? payload.items.slice(0, 4).map((i) => `${i.product_name || 'Ürün'} x${i.quantity || 1}`).join(', ')
+          : '';
+        this.hardwareManager.camera.notifySale({
+          sale_id: `OFFLINE-${qRes.queueId || 1}`,
+          receipt_no: offReceiptNo,
+          customer_name: payload.customer_name || '',
+          total_amount: Number(payload.total_amount || 0),
+          payment_method: payload.payment_method || 'nakit',
+          items_summary: itemsTxt
+        }).catch(() => {});
+      }
       this._sendJson(res, 200, {
         ok: true,
         offline_queued: true,
@@ -455,22 +469,29 @@ class LocalDesktopServer {
         pathname === '/api/cash-day/open' ||
         pathname === '/api/cash-day/close' ||
         pathname === '/api/cash-day/midday/close' ||
-        pathname === '/api/cash-day/midday/snooze'
+        pathname === '/api/cash-day/midday/snooze' ||
+        pathname === '/api/cash-day/drawer-transfer' ||
+        pathname === '/api/cash-day/drawer-transfer/snooze'
       )
     ) {
       const opType = pathname.includes('stock-counts') ? 'blind_stock_count' : 'cash_day';
       const qRes = this.store.enqueueGenericOperation({ opType, method, endpoint: pathname, payload, headers: req.headers, actor });
+      // Update local cached cash-day summary immediately so closing & reopening the app never re-prompts!
+      this._patchCachedCashSummaryForOfflineAction(pathname, payload, actor);
       const msg = pathname === '/api/cash-day/midday/close'
-        ? '☀️ Öğle durumu yerel kuyruğa kaydedildi; sunucu erişildiğinde otomatik işlenecek.'
+        ? '☀️ Öğle durumu yerel önbelleğe ve kuyruğa kaydedildi; sunucu erişildiğinde otomatik işlenecek.'
         : (pathname === '/api/cash-day/midday/snooze'
           ? '⏰ Öğle durumu 10 dakika ertelendi.'
-          : '📦 İşlem yerel SQLite kuyruğuna alındı; internet bağlantısı gelince otomatik gönderilecek.');
+          : (pathname === '/api/cash-day/drawer-transfer'
+            ? '⬇️ Alt çekmece bütün para aktarımı kaydedildi; bağlantı gelince senkronize edilecek.'
+            : '📦 İşlem yerel SQLite kuyruğuna alındı; internet bağlantısı gelince otomatik gönderilecek.'));
       this._sendJson(res, 200, {
         ok: true,
         offline_queued: true,
         deduplicated: qRes.deduplicated,
         idempotency_key: qRes.opUuid,
         queue_id: qRes.queueId,
+        midday: pathname === '/api/cash-day/midday/close' ? { status: 'completed', is_completed: true, should_prompt: false } : undefined,
         message: msg
       });
       return true;
@@ -498,6 +519,73 @@ class LocalDesktopServer {
     return true;
   }
 
+  _patchCachedCashSummaryForOfflineAction(pathname, payload = {}, actor = {}) {
+    if (!this.store) return;
+    try {
+      const cached = this.store.getCachedResponse('GET:/api/cash-day/summary');
+      if (!cached || !cached.data || !cached.data.summary) return;
+      const nextData = JSON.parse(JSON.stringify(cached.data));
+      const s = nextData.summary;
+      const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
+      if (pathname === '/api/cash-day/midday/close') {
+        const lVal = Number(payload.lower_drawer_cash || 0);
+        const uVal = Number(payload.upper_drawer_cash || 0);
+        s.midday = {
+          ...(s.midday || {}),
+          status: 'completed',
+          is_completed: true,
+          should_prompt: false,
+          is_snoozed: false,
+          closed_at: nowIso,
+          closed_by: actor.name || 'Kullanıcı',
+          lower_drawer_cash: lVal,
+          upper_drawer_cash: uVal,
+          counted_cash: Number(payload.counted_cash || (lVal + uVal))
+        };
+        if (s.day) {
+          s.day.midday_status = 'completed';
+          s.day.midday_closed_at = nowIso;
+          s.day.midday_lower_drawer_cash = lVal;
+          s.day.midday_upper_drawer_cash = uVal;
+        }
+        s.midday_lower_drawer_cash = lVal;
+        if (typeof s.expected_cash === 'number') {
+          s.expected_cash = Math.round((s.expected_cash - lVal) * 100) / 100;
+        }
+      } else if (pathname === '/api/cash-day/midday/snooze') {
+        const mins = Number(payload.minutes || 10);
+        s.midday = {
+          ...(s.midday || {}),
+          is_snoozed: true,
+          should_prompt: false,
+          snooze_remaining_seconds: mins * 60
+        };
+      } else if (pathname === '/api/cash-day/drawer-transfer') {
+        const tfAmt = Number(payload.transfer_amount || 0);
+        s.intraday_lower_drawer_cash = Math.round((Number(s.intraday_lower_drawer_cash || 0) + tfAmt) * 100) / 100;
+        if (typeof s.expected_cash === 'number') {
+          s.expected_cash = Math.round((s.expected_cash - tfAmt) * 100) / 100;
+        }
+        const lim = Number(s.upper_drawer_limit || 600);
+        s.upper_drawer_alert = {
+          ...(s.upper_drawer_alert || {}),
+          limit_tl: lim,
+          exceeded: Number(s.expected_cash || 0) > lim + 0.005,
+          should_prompt: false
+        };
+      } else if (pathname === '/api/cash-day/close') {
+        s.is_closed = true;
+        s.is_open = false;
+        if (s.day) s.day.status = 'closed';
+      } else if (pathname === '/api/cash-day/open') {
+        s.is_open = true;
+        s.is_closed = false;
+        s.opening_amount = Number(payload.opening_amount || 0);
+      }
+      this.store.cacheResponse('GET:/api/cash-day/summary', '/api/cash-day/summary', nextData);
+    } catch (_) {}
+  }
+
   _updateLocalCacheFromResponse(pathname, searchParams, jsonData) {
     if (!jsonData || typeof jsonData !== 'object') return;
     try {
@@ -513,7 +601,13 @@ class LocalDesktopServer {
         pathname === '/api/cash-day/summary' ||
         pathname === '/api/sales/recent' ||
         pathname === '/api/gate/status' ||
-        pathname === '/api/info'
+        pathname === '/api/info' ||
+        pathname === '/api/auth/stores' ||
+        pathname === '/api/settings/store-hours' ||
+        pathname === '/api/settings/cash-drawer-limit' ||
+        pathname === '/api/printer/settings' ||
+        pathname === '/api/notifications/preferences' ||
+        pathname === '/api/reports/day-shifts-summary'
       ) {
         const key = `GET:${pathname}${searchParams.toString() ? '?' + searchParams.toString() : ''}`;
         this.store.cacheResponse(key, pathname, jsonData);
@@ -636,12 +730,41 @@ class LocalDesktopServer {
           if (upstream.ok && method === 'POST' && pathname === '/api/crm/customers' && parsed.ok && parsed.customer) {
             this.store.upsertLocalCrmCustomer(parsed.customer);
           }
-          if (upstream.ok && method === 'POST' && pathname === '/api/sales' && parsed.ok && Array.isArray(parsed.recent_sales)) {
-            this._updateLocalCacheFromResponse('/api/sales/recent', new URLSearchParams('limit=5'), {
-              ok: true,
-              has_firebase: Boolean(parsed.has_firebase),
-              sales: parsed.recent_sales
-            });
+          if (upstream.ok && method === 'POST' && pathname === '/api/sales' && parsed.ok) {
+            if (Array.isArray(parsed.recent_sales)) {
+              this._updateLocalCacheFromResponse('/api/sales/recent', new URLSearchParams('limit=5'), {
+                ok: true,
+                has_firebase: Boolean(parsed.has_firebase),
+                sales: parsed.recent_sales
+              });
+            }
+            if (this.hardwareManager && this.hardwareManager.camera) {
+              let saleReq = {};
+              try { saleReq = JSON.parse(bodyBuf.toString('utf8') || '{}'); } catch (_) {}
+              const itemsTxt = Array.isArray(saleReq.items)
+                ? saleReq.items.slice(0, 4).map((i) => `${i.product_name || 'Ürün'} x${i.quantity || 1}`).join(', ')
+                : '';
+              this.hardwareManager.camera.notifySale({
+                sale_id: parsed.sale_id,
+                receipt_no: parsed.receipt_no,
+                customer_name: saleReq.customer_name || '',
+                total_amount: Number(saleReq.total_amount || 0),
+                payment_method: saleReq.payment_method || 'nakit',
+                items_summary: itemsTxt
+              }).catch(() => {});
+            }
+          }
+          if (upstream.ok && method === 'POST' && pathname.startsWith('/api/cash-day/') && parsed.ok) {
+            if (parsed.summary && typeof parsed.summary === 'object' && parsed.summary.day) {
+              this._updateLocalCacheFromResponse('/api/cash-day/summary', new URLSearchParams(), {
+                ok: true,
+                summary: parsed.summary
+              });
+            } else {
+              let reqPayload = {};
+              try { reqPayload = JSON.parse(bodyBuf.toString('utf8') || '{}'); } catch (_) {}
+              this._patchCachedCashSummaryForOfflineAction(pathname, reqPayload, { name: req.headers['x-actor-name'] || 'Kullanıcı' });
+            }
           }
           if (upstream.ok && method === 'POST' && pathname === '/api/gate/verify' && parsed.ok) {
             const reqJson = JSON.parse(bodyBuf.toString('utf8') || '{}');
@@ -727,6 +850,84 @@ class LocalDesktopServer {
           return;
         }
 
+        if (pathname === '/api/desktop/ui-prefs') {
+          const m = (req.method || 'GET').toUpperCase();
+          if (m === 'GET') {
+            const uiPrefs = (this.settingsStore && this.settingsStore.get('uiPrefs')) || {};
+            const cashDrawerLimitTl = (this.settingsStore && this.settingsStore.get('cashDrawerLimitTl')) || 600;
+            this._sendJson(res, 200, { ok: true, uiPrefs, cashDrawerLimitTl });
+            return;
+          }
+          if (m === 'POST') {
+            const bodyBuf = await readRequestBody(req);
+            let payload = {};
+            try { payload = bodyBuf.length ? JSON.parse(bodyBuf.toString('utf8')) : {}; } catch (_) {}
+            if (this.settingsStore) {
+              const patch = {};
+              if (payload.uiPrefs && typeof payload.uiPrefs === 'object') patch.uiPrefs = payload.uiPrefs;
+              if (payload.cashDrawerLimitTl !== undefined) patch.cashDrawerLimitTl = payload.cashDrawerLimitTl;
+              this.settingsStore.update(patch);
+            }
+            this._sendJson(res, 200, {
+              ok: true,
+              uiPrefs: (this.settingsStore && this.settingsStore.get('uiPrefs')) || {}
+            });
+            return;
+          }
+        }
+
+        // Route Tapo TC71 LAN camera endpoints to local PC sidecar worker (never through Render cloud!)
+        if (
+          pathname.startsWith('/api/camera/') &&
+          pathname !== '/api/camera/drive-config' &&
+          this.hardwareManager &&
+          this.hardwareManager.camera &&
+          this.hardwareManager.camera.sidecarReady
+        ) {
+          const camOrigin = this.hardwareManager.camera.sidecarOrigin;
+          const m = (req.method || 'GET').toUpperCase();
+          const isBody = !['GET', 'HEAD'].includes(m);
+          const bodyBuf = isBody ? await readRequestBody(req) : Buffer.alloc(0);
+          try {
+            const camRes = await this.fetchImpl(`${camOrigin}${pathname}${parsedUrl.search || ''}`, {
+              method: m,
+              headers: isBody ? { 'Content-Type': req.headers['content-type'] || 'application/json' } : {},
+              body: isBody && bodyBuf.length ? bodyBuf : undefined
+            });
+            const ct = camRes.headers.get('content-type') || 'application/json; charset=utf-8';
+            const buf = Buffer.from(await camRes.arrayBuffer());
+            if (m === 'POST' && pathname === '/api/camera/config' && camRes.ok && this.settingsStore) {
+              try {
+                const reqCfg = JSON.parse(bodyBuf.toString('utf8') || '{}');
+                if (reqCfg.host !== undefined && reqCfg.password) {
+                  this.hardwareManager.camera.saveCredentials({
+                    host: reqCfg.host,
+                    rtspPort: reqCfg.rtsp_port || 554,
+                    username: reqCfg.username || '',
+                    password: reqCfg.password,
+                    cameraName: reqCfg.camera_name || 'Tapo TC71'
+                  });
+                } else if (reqCfg.host !== undefined) {
+                  this.settingsStore.update({
+                    cameraHost: String(reqCfg.host || ''),
+                    cameraEnabled: Boolean(reqCfg.enabled),
+                    cameraName: String(reqCfg.camera_name || 'Tapo TC71')
+                  });
+                }
+              } catch (_) {}
+            }
+            res.writeHead(camRes.status, {
+              'Content-Type': ct,
+              'Content-Length': buf.length,
+              'Cache-Control': 'no-store'
+            });
+            res.end(buf);
+            return;
+          } catch (_) {
+            // Fall through if sidecar busy
+          }
+        }
+
         if (pathname.startsWith('/api/') || pathname.startsWith('/uploads/')) {
           await this._handleApiProxy(req, res, parsedUrl);
           return;
@@ -750,7 +951,18 @@ class LocalDesktopServer {
         });
       });
 
-    for (let p = this.preferredPort; p < this.preferredPort + 10; p++) {
+    // Retry preferredPort briefly first so origin (and Chromium localStorage!) never drifts on quick app restart
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await tryListen(this.preferredPort);
+      } catch (_) {
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      }
+    }
+
+    for (let p = this.preferredPort + 1; p < this.preferredPort + 10; p++) {
       try {
         return await tryListen(p);
       } catch (_) {}

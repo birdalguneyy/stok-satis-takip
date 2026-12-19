@@ -36,6 +36,7 @@ NOTIFICATION_EVENT_CATALOG: Dict[str, Dict[str, Any]] = {
     "staff_logout": {"label": "Personel çıkış yaptı", "default": True},
     "cash_session_open": {"label": "Kasa oturumu açıldı", "default": True},
     "midday_close": {"label": "Öğle sonu kapama ve alt çekmece nakit bırakma", "default": True},
+    "drawer_limit_transfer": {"label": "600 ₺ kasa limit aşımı ve alt çekmece bütün para aktarımı", "default": True},
     "cash_session_close": {"label": "Kasa oturumu kapatıldı", "default": True},
     "patron_withdraw": {"label": "Patron kasadan nakit aldı", "default": True},
     "expense_added": {"label": "Yeni gider kaydedildi", "default": True},
@@ -53,6 +54,9 @@ NOTIFICATION_EVENT_CATALOG: Dict[str, Dict[str, Any]] = {
     "sync_error": {"label": "Senkronizasyon hatası oluştu", "default": True},
     "hardware_disconnected": {"label": "Fiziksel çekmece / kamera bağlantısı kesildi", "default": True},
     "unmatched_product_movement": {"label": "Satışla eşleşmeyen ürün hareketi algılandı", "default": True},
+    "shelf_theft_alert": {"label": "Tapo TC71 raf ürün eksilmesi ve 5 dk fişsiz çıkış hırsızlık uyarısı", "default": True},
+    "unpaid_exit_alarm": {"label": "Ödemesiz / fişsiz kapı çıkışı bip-bip alarmı", "default": True},
+    "system_started": {"label": "Sistem / uygulama açıldı bildirimi", "default": True},
 }
 
 ALLOWED_AI_MOVEMENTS = {
@@ -328,6 +332,11 @@ class OperationsSecurityService:
                 user_id=uid,
                 conn=conn,
             )
+        self.cloud_db._sync_doc_to_cloud(
+            "security_policies",
+            f"u{uid}_{key}",
+            {"user_id": uid, "policy_key": key, "policy_val": str(value), "updated_at": now},
+        )
 
     def list_staff_accounts(self, user_id: Optional[int] = None) -> Dict[str, Any]:
         uid = self.cloud_db._resolve_user_id(user_id)
@@ -411,6 +420,23 @@ class OperationsSecurityService:
         except Exception as exc:
             return False, f"Personel hesabı oluşturulamadı (kullanıcı adı zaten kayıtlı olabilir): {exc}", None
 
+        self.cloud_db._sync_doc_to_cloud(
+            "staff_accounts",
+            f"u{uid}_{clean_user}",
+            {
+                "id": rec["id"],
+                "user_id": uid,
+                "full_name": clean_name,
+                "username": clean_user,
+                "pin_hash": p_hash,
+                "pin_salt": salt,
+                "role": norm_role,
+                "is_active": 1,
+                "can_create_credit_customer": 1 if can_create_credit_customer else 0,
+                "created_at": now,
+                "updated_at": now,
+            },
+        )
         return True, f"'{clean_name}' için bireysel personel hesabı oluşturuldu.", rec
 
     def verify_staff_pin(self, pin: str, user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:

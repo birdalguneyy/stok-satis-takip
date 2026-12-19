@@ -55,6 +55,8 @@ def calculate_day_reconciliation(
     credit_collections_pos: float = 0.0,
     # Öğle sonu kapamada alt çekmeceye (100/200 ₺ bütün para) ayrılan nakit:
     midday_lower_drawer_cash: float = 0.0,
+    # Gün içinde kasa 600 ₺ limitini aştığında alt çekmeceye aktarılan bütün para:
+    intraday_lower_drawer_cash: float = 0.0,
     # Gün sonu kullanıcı girişleri (opsiyonel önizleme / kapanış):
     counted_cash: Optional[float] = None,
     entered_pos_total: Optional[float] = None,
@@ -79,6 +81,7 @@ def calculate_day_reconciliation(
     cc_cash = round(float(credit_collections_cash or 0.0), 2)
     cc_pos = round(float(credit_collections_pos or 0.0), 2)
     midday_lower = round(max(0.0, float(midday_lower_drawer_cash or 0.0)), 2)
+    intraday_lower = round(max(0.0, float(intraday_lower_drawer_cash or 0.0)), 2)
 
     # Genişletilebilir nakit kalem listesi (ileride yeni kalem eklemek için tek nokta)
     cash_formula_items: List[Dict[str, Any]] = [
@@ -100,6 +103,15 @@ def calculate_day_reconciliation(
                 "label": "Öğle Alt Çekmeceye Konulan (100/200 ₺)",
                 "sign": "-",
                 "amount": midday_lower,
+            }
+        )
+    if intraday_lower > 0:
+        cash_formula_items.append(
+            {
+                "key": "intraday_lower_drawer_cash",
+                "label": "Gün İçi Alt Çekmeceye Alınan Bütün Para (600 ₺ Limit)",
+                "sign": "-",
+                "amount": intraday_lower,
             }
         )
 
@@ -152,6 +164,7 @@ def calculate_day_reconciliation(
         "credit_collections_cash": cc_cash,
         "credit_collections_pos": cc_pos,
         "midday_lower_drawer_cash": midday_lower,
+        "intraday_lower_drawer_cash": intraday_lower,
         "expected_cash": expected_cash,
         "expected_pos": expected_pos,
         "cash_formula_items": cash_formula_items,

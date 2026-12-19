@@ -444,8 +444,16 @@ async function bootstrap() {
   hardwareManager = new HardwareManager({
     settingsStore,
     store: sqliteStore,
-    getMainWindow: () => mainWindow
+    getMainWindow: () => mainWindow,
+    onTheftAlert: () => {
+      if (wakeUpService && syncWorker) {
+        wakeUpService.wake('tapo_theft_alert', { maxRetries: 1 })
+          .then(() => syncWorker.flushAll('tapo_theft_alert'))
+          .catch(() => {});
+      }
+    }
   });
+  hardwareManager.camera.startSidecar(path.join(userDataDir, 'camera_recordings'));
 
   updaterService = new UpdaterService({
     appVersion: PKG_VERSION,
@@ -483,6 +491,7 @@ async function bootstrap() {
     settingsStore,
     wakeUpService,
     syncWorker,
+    hardwareManager,
     isDev: !app.isPackaged
   });
   serverRef = localServer;
@@ -517,6 +526,30 @@ async function bootstrap() {
   createMainWindow();
 
   // Non-blocking background startup wake-up + periodic heartbeat + sync loop
+  try {
+    const openedNow = new Date();
+    const timeStr = openedNow.toLocaleTimeString('tr-TR', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      timeZone: 'Europe/Istanbul'
+    });
+    const dateStr = openedNow.toLocaleDateString('tr-TR', { timeZone: 'Europe/Istanbul' });
+    const deviceLabel = settingsStore.get('deviceName') || 'Mağaza Bilgisayarı';
+    sqliteStore.enqueueNotification({
+      eventUuid: `system-started-${settingsStore.get('deviceId') || 'pos'}-${openedNow.toISOString().slice(0, 16)}`,
+      eventType: 'system_started',
+      title: '🟢 Sistem / Uygulama Açıldı',
+      body: `${deviceLabel} ${dateStr} saat ${timeStr} itibarıyla açıldı ve çalışmaya başladı.`,
+      url: '/?open=camera-security',
+      tag: `system-started-${dateStr}`,
+      metadata: {
+        device_id: settingsStore.get('deviceId'),
+        opened_at_iso: openedNow.toISOString(),
+        opened_at_tr: `${dateStr} ${timeStr}`
+      }
+    });
+  } catch (_) {}
   wakeUpService.wake('app_start').catch(() => {});
   wakeUpService.startHeartbeat();
   syncWorker.start(30000);
@@ -535,6 +568,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', async () => {
   forceQuitting = true;
+  if (hardwareManager && hardwareManager.camera) hardwareManager.camera.stopSidecar();
   if (wakeUpService) wakeUpService.stop();
   if (syncWorker) syncWorker.stop();
   if (localServer) await localServer.stop().catch(() => {});

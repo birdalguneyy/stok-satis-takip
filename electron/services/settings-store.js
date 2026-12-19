@@ -25,10 +25,12 @@ const DEFAULT_SETTINGS = {
   drawerEnabled: false,
   drawerPort: '',
   cameraEnabled: false,
-  cameraName: 'Tapo C200',
+  cameraName: 'Tapo TC71',
   cameraHost: '',
   cameraRtspPort: 554,
   aiVisionEnabled: false,
+  cashDrawerLimitTl: 600,
+  uiPrefs: {},
   windowBounds: {
     width: 1360,
     height: 860,
@@ -123,12 +125,41 @@ class SettingsStore {
     if (typeof patch.kioskMode === 'boolean') next.kioskMode = patch.kioskMode;
     if (typeof patch.startFullscreen === 'boolean') next.startFullscreen = patch.startFullscreen;
     if (typeof patch.printerName === 'string') next.printerName = patch.printerName.slice(0, 140);
+    if (patch.printerPaperWidthMm !== undefined) {
+      const pw = Number(patch.printerPaperWidthMm);
+      if (pw === 58 || pw === 80) next.printerPaperWidthMm = pw;
+    }
     if (typeof patch.autoPrintReceipt === 'boolean') next.autoPrintReceipt = patch.autoPrintReceipt;
     if (patch.barcodeMode === 'sales' || patch.barcodeMode === 'stock_count') next.barcodeMode = patch.barcodeMode;
+    if (patch.barcodeMinLength !== undefined && Number.isFinite(Number(patch.barcodeMinLength))) {
+      next.barcodeMinLength = Math.max(1, Math.min(32, Math.round(Number(patch.barcodeMinLength))));
+    }
+    if (patch.barcodeMaxInterKeyMs !== undefined && Number.isFinite(Number(patch.barcodeMaxInterKeyMs))) {
+      next.barcodeMaxInterKeyMs = Math.max(15, Math.min(300, Math.round(Number(patch.barcodeMaxInterKeyMs))));
+    }
+    if (typeof patch.scaleEnabled === 'boolean') next.scaleEnabled = patch.scaleEnabled;
     if (typeof patch.scalePort === 'string') next.scalePort = patch.scalePort.slice(0, 40);
+    if (patch.scaleBaudRate !== undefined && Number.isFinite(Number(patch.scaleBaudRate))) {
+      next.scaleBaudRate = Math.max(1200, Math.min(115200, Math.round(Number(patch.scaleBaudRate))));
+    }
+    if (typeof patch.drawerEnabled === 'boolean') next.drawerEnabled = patch.drawerEnabled;
     if (typeof patch.drawerPort === 'string') next.drawerPort = patch.drawerPort.slice(0, 40);
+    if (typeof patch.cameraEnabled === 'boolean') next.cameraEnabled = patch.cameraEnabled;
     if (typeof patch.cameraName === 'string') next.cameraName = patch.cameraName.slice(0, 80);
     if (typeof patch.cameraHost === 'string') next.cameraHost = patch.cameraHost.slice(0, 120);
+    if (patch.cameraRtspPort !== undefined && Number.isFinite(Number(patch.cameraRtspPort))) {
+      next.cameraRtspPort = Math.max(1, Math.min(65535, Math.round(Number(patch.cameraRtspPort))));
+    }
+    if (typeof patch.aiVisionEnabled === 'boolean') next.aiVisionEnabled = patch.aiVisionEnabled;
+    if (patch.cashDrawerLimitTl !== undefined && Number.isFinite(Number(patch.cashDrawerLimitTl))) {
+      next.cashDrawerLimitTl = Math.max(50, Math.round(Number(patch.cashDrawerLimitTl) * 100) / 100);
+    }
+    if (patch.uiPrefs && typeof patch.uiPrefs === 'object' && !Array.isArray(patch.uiPrefs)) {
+      next.uiPrefs = {
+        ...(next.uiPrefs && typeof next.uiPrefs === 'object' ? next.uiPrefs : {}),
+        ...patch.uiPrefs
+      };
+    }
     if (patch.windowBounds && typeof patch.windowBounds === 'object') {
       next.windowBounds = {
         ...next.windowBounds,

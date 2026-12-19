@@ -131,9 +131,10 @@ CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date);
 CREATE INDEX IF NOT EXISTS idx_expenses_status ON expenses(status);
 
 CREATE TABLE IF NOT EXISTS store_settings (
-    user_id         INTEGER PRIMARY KEY REFERENCES users(id),
-    weekday_hours   TEXT,
-    weekend_hours   TEXT
+    user_id                 INTEGER PRIMARY KEY REFERENCES users(id),
+    weekday_hours           TEXT,
+    weekend_hours           TEXT,
+    cash_drawer_limit_tl    REAL NOT NULL DEFAULT 600
 );
 
 CREATE TABLE IF NOT EXISTS farm_customers (
@@ -229,6 +230,23 @@ CREATE TABLE IF NOT EXISTS cash_days (
     reopened_at             TEXT,
     reopened_by             TEXT,
     reopen_reason           TEXT,
+    midday_status               TEXT NOT NULL DEFAULT 'pending',
+    midday_closed_at            TEXT,
+    midday_closed_by            TEXT,
+    midday_closed_by_role       TEXT,
+    midday_expected_cash        REAL,
+    midday_counted_cash         REAL,
+    midday_cash_diff            REAL,
+    midday_expected_pos         REAL,
+    midday_entered_pos          REAL,
+    midday_pos_diff             REAL,
+    midday_lower_drawer_cash    REAL NOT NULL DEFAULT 0,
+    midday_upper_drawer_cash    REAL,
+    midday_closing_note         TEXT,
+    midday_snoozed_until        TEXT,
+    intraday_lower_drawer_cash  REAL NOT NULL DEFAULT 0,
+    drawer_transfers_json       TEXT,
+    drawer_limit_snoozed_until  TEXT,
     UNIQUE(user_id, business_date)
 );
 

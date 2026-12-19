@@ -955,48 +955,213 @@ class CloudDatabase:
         pulled = 0
         for doc in cd_docs:
             d = doc.to_dict() or {}
-            cd_uid = self._resolve_user_id(d.get("user_id"))
+            doc_uid = d.get("user_id")
+            if doc_uid is None and getattr(doc, "id", "").startswith("u") and "_" in getattr(doc, "id", ""):
+                try:
+                    doc_uid = int(doc.id.split("_")[0][1:])
+                except Exception:
+                    doc_uid = None
+            cd_uid = self._resolve_user_id(doc_uid)
             b_date = str(d.get("business_date") or "").strip()[:10]
+            if not b_date and "_" in getattr(doc, "id", ""):
+                cand = doc.id.split("_", 1)[1][:10]
+                if len(cand) == 10 and cand[4] == "-" and cand[7] == "-":
+                    b_date = cand
             if not b_date:
                 continue
-            conn.execute(
+
+            existing_row = conn.execute(
                 """
-                INSERT OR REPLACE INTO cash_days (
-                    id, user_id, business_date, opening_amount, opened_at, opened_by, opened_by_role,
-                    opening_note, status, closed_at, closed_by, closed_by_role, closing_amount,
-                    expected_cash, expected_pos, expected_expenses, counted_cash, entered_pos_total,
-                    entered_expenses_total, cash_diff, pos_diff, expense_diff, closing_note,
-                    upper_drawer_cash, lower_drawer_cash, reopened_at, reopened_by, reopen_reason,
-                    midday_status, midday_closed_at, midday_closed_by, midday_closed_by_role,
-                    midday_expected_cash, midday_counted_cash, midday_cash_diff,
-                    midday_expected_pos, midday_entered_pos, midday_pos_diff,
-                    midday_lower_drawer_cash, midday_upper_drawer_cash, midday_closing_note,
-                    midday_snoozed_until
-                ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-                )
+                SELECT * FROM cash_days
+                WHERE business_date = ? AND (user_id = ? OR user_id IS NULL)
+                ORDER BY id DESC LIMIT 1
                 """,
-                (
-                    d.get("id"), cd_uid, b_date, float(d.get("opening_amount") or 0.0),
-                    d.get("opened_at") or get_turkey_now_str(), d.get("opened_by") or "Patron",
-                    d.get("opened_by_role") or "patron", d.get("opening_note") or "",
-                    d.get("status") or "open", d.get("closed_at"), d.get("closed_by"),
-                    d.get("closed_by_role"), d.get("closing_amount"),
-                    d.get("expected_cash"), d.get("expected_pos"), d.get("expected_expenses"),
-                    d.get("counted_cash"), d.get("entered_pos_total"), d.get("entered_expenses_total"),
-                    d.get("cash_diff"), d.get("pos_diff"), d.get("expense_diff"),
-                    d.get("closing_note"), d.get("upper_drawer_cash"), d.get("lower_drawer_cash"),
-                    d.get("reopened_at"), d.get("reopened_by"), d.get("reopen_reason"),
-                    d.get("midday_status") or "pending", d.get("midday_closed_at"),
-                    d.get("midday_closed_by"), d.get("midday_closed_by_role"),
-                    d.get("midday_expected_cash"), d.get("midday_counted_cash"),
-                    d.get("midday_cash_diff"), d.get("midday_expected_pos"),
-                    d.get("midday_entered_pos"), d.get("midday_pos_diff"),
-                    float(d.get("midday_lower_drawer_cash") or 0.0), d.get("midday_upper_drawer_cash"),
-                    d.get("midday_closing_note"), d.get("midday_snoozed_until"),
-                ),
+                (b_date, cd_uid),
+            ).fetchone()
+            existing = dict(existing_row) if existing_row else None
+
+            # Monotonic protection: never downgrade an already completed midday close or closed day
+            inc_midday_status = str(d.get("midday_status") or "pending").strip().lower()
+            loc_midday_status = str((existing or {}).get("midday_status") or "pending").strip().lower()
+            preserve_local_midday = bool(existing and loc_midday_status == "completed" and inc_midday_status != "completed")
+
+            midday_status_val = "completed" if (preserve_local_midday or inc_midday_status == "completed") else (d.get("midday_status") or (existing or {}).get("midday_status") or "pending")
+            midday_closed_at_val = existing.get("midday_closed_at") if preserve_local_midday else (d.get("midday_closed_at") or (existing or {}).get("midday_closed_at"))
+            midday_closed_by_val = existing.get("midday_closed_by") if preserve_local_midday else (d.get("midday_closed_by") or (existing or {}).get("midday_closed_by"))
+            midday_closed_by_role_val = existing.get("midday_closed_by_role") if preserve_local_midday else (d.get("midday_closed_by_role") or (existing or {}).get("midday_closed_by_role"))
+            midday_expected_cash_val = existing.get("midday_expected_cash") if preserve_local_midday else (d.get("midday_expected_cash") if d.get("midday_expected_cash") is not None else (existing or {}).get("midday_expected_cash"))
+            midday_counted_cash_val = existing.get("midday_counted_cash") if preserve_local_midday else (d.get("midday_counted_cash") if d.get("midday_counted_cash") is not None else (existing or {}).get("midday_counted_cash"))
+            midday_cash_diff_val = existing.get("midday_cash_diff") if preserve_local_midday else (d.get("midday_cash_diff") if d.get("midday_cash_diff") is not None else (existing or {}).get("midday_cash_diff"))
+            midday_expected_pos_val = existing.get("midday_expected_pos") if preserve_local_midday else (d.get("midday_expected_pos") if d.get("midday_expected_pos") is not None else (existing or {}).get("midday_expected_pos"))
+            midday_entered_pos_val = existing.get("midday_entered_pos") if preserve_local_midday else (d.get("midday_entered_pos") if d.get("midday_entered_pos") is not None else (existing or {}).get("midday_entered_pos"))
+            midday_pos_diff_val = existing.get("midday_pos_diff") if preserve_local_midday else (d.get("midday_pos_diff") if d.get("midday_pos_diff") is not None else (existing or {}).get("midday_pos_diff"))
+            midday_lower_val = float(existing.get("midday_lower_drawer_cash") or 0.0) if preserve_local_midday else float(d.get("midday_lower_drawer_cash") if d.get("midday_lower_drawer_cash") is not None else ((existing or {}).get("midday_lower_drawer_cash") or 0.0))
+            midday_upper_val = existing.get("midday_upper_drawer_cash") if preserve_local_midday else (d.get("midday_upper_drawer_cash") if d.get("midday_upper_drawer_cash") is not None else (existing or {}).get("midday_upper_drawer_cash"))
+            midday_note_val = existing.get("midday_closing_note") if preserve_local_midday else (d.get("midday_closing_note") or (existing or {}).get("midday_closing_note"))
+            midday_snooze_val = None if midday_status_val == "completed" else (d.get("midday_snoozed_until") or (existing or {}).get("midday_snoozed_until"))
+
+            # Merge intraday 600 TL drawer transfers safely without losing local or cloud records
+            merged_transfers: List[Dict[str, Any]] = []
+            seen_tf_ids: set[str] = set()
+            for raw_tf_src in ((existing or {}).get("drawer_transfers_json"), d.get("drawer_transfers_json")):
+                tf_list = raw_tf_src
+                if isinstance(raw_tf_src, str) and raw_tf_src.strip():
+                    try:
+                        tf_list = json.loads(raw_tf_src)
+                    except Exception:
+                        tf_list = []
+                if isinstance(tf_list, list):
+                    for item in tf_list:
+                        if not isinstance(item, dict):
+                            continue
+                        tid = str(item.get("id") or item.get("time") or len(merged_transfers))
+                        if tid not in seen_tf_ids:
+                            seen_tf_ids.add(tid)
+                            merged_transfers.append(item)
+            if merged_transfers:
+                intraday_lower_val = round(sum(max(0.0, float(t.get("transfer_amount") or 0.0)) for t in merged_transfers), 2)
+                transfers_json_val = json.dumps(merged_transfers, ensure_ascii=False)
+            else:
+                intraday_lower_val = round(max(
+                    float(d.get("intraday_lower_drawer_cash") or 0.0),
+                    float((existing or {}).get("intraday_lower_drawer_cash") or 0.0),
+                ), 2)
+                transfers_json_val = None
+            drawer_limit_snooze_val = d.get("drawer_limit_snoozed_until") or (existing or {}).get("drawer_limit_snoozed_until")
+
+            inc_status = str(d.get("status") or "open").strip().lower()
+            loc_status = str((existing or {}).get("status") or "open").strip().lower()
+            preserve_local_close = bool(
+                existing
+                and loc_status == "closed"
+                and inc_status != "closed"
+                and not d.get("reopened_at")
             )
+            status_val = "closed" if preserve_local_close else (d.get("status") or "open")
+
+            row_values = (
+                cd_uid,
+                b_date,
+                float(d.get("opening_amount") if d.get("opening_amount") is not None else ((existing or {}).get("opening_amount") or 0.0)),
+                d.get("opened_at") or (existing or {}).get("opened_at") or get_turkey_now_str(),
+                d.get("opened_by") or (existing or {}).get("opened_by") or "Patron",
+                d.get("opened_by_role") or (existing or {}).get("opened_by_role") or "patron",
+                d.get("opening_note") if d.get("opening_note") is not None else ((existing or {}).get("opening_note") or ""),
+                status_val,
+                existing.get("closed_at") if preserve_local_close else d.get("closed_at"),
+                existing.get("closed_by") if preserve_local_close else d.get("closed_by"),
+                existing.get("closed_by_role") if preserve_local_close else d.get("closed_by_role"),
+                existing.get("closing_amount") if preserve_local_close else d.get("closing_amount"),
+                existing.get("expected_cash") if preserve_local_close else d.get("expected_cash"),
+                existing.get("expected_pos") if preserve_local_close else d.get("expected_pos"),
+                existing.get("expected_expenses") if preserve_local_close else d.get("expected_expenses"),
+                existing.get("counted_cash") if preserve_local_close else d.get("counted_cash"),
+                existing.get("entered_pos_total") if preserve_local_close else d.get("entered_pos_total"),
+                existing.get("entered_expenses_total") if preserve_local_close else d.get("entered_expenses_total"),
+                existing.get("cash_diff") if preserve_local_close else d.get("cash_diff"),
+                existing.get("pos_diff") if preserve_local_close else d.get("pos_diff"),
+                existing.get("expense_diff") if preserve_local_close else d.get("expense_diff"),
+                existing.get("closing_note") if preserve_local_close else d.get("closing_note"),
+                existing.get("upper_drawer_cash") if preserve_local_close else d.get("upper_drawer_cash"),
+                existing.get("lower_drawer_cash") if preserve_local_close else d.get("lower_drawer_cash"),
+                d.get("reopened_at") or (existing or {}).get("reopened_at"),
+                d.get("reopened_by") or (existing or {}).get("reopened_by"),
+                d.get("reopen_reason") or (existing or {}).get("reopen_reason"),
+                midday_status_val,
+                midday_closed_at_val,
+                midday_closed_by_val,
+                midday_closed_by_role_val,
+                midday_expected_cash_val,
+                midday_counted_cash_val,
+                midday_cash_diff_val,
+                midday_expected_pos_val,
+                midday_entered_pos_val,
+                midday_pos_diff_val,
+                midday_lower_val,
+                midday_upper_val,
+                midday_note_val,
+                midday_snooze_val,
+                intraday_lower_val,
+                transfers_json_val,
+                drawer_limit_snooze_val,
+            )
+
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE cash_days SET
+                        user_id = ?, business_date = ?, opening_amount = ?, opened_at = ?,
+                        opened_by = ?, opened_by_role = ?, opening_note = ?, status = ?,
+                        closed_at = ?, closed_by = ?, closed_by_role = ?, closing_amount = ?,
+                        expected_cash = ?, expected_pos = ?, expected_expenses = ?,
+                        counted_cash = ?, entered_pos_total = ?, entered_expenses_total = ?,
+                        cash_diff = ?, pos_diff = ?, expense_diff = ?, closing_note = ?,
+                        upper_drawer_cash = ?, lower_drawer_cash = ?,
+                        reopened_at = ?, reopened_by = ?, reopen_reason = ?,
+                        midday_status = ?, midday_closed_at = ?, midday_closed_by = ?, midday_closed_by_role = ?,
+                        midday_expected_cash = ?, midday_counted_cash = ?, midday_cash_diff = ?,
+                        midday_expected_pos = ?, midday_entered_pos = ?, midday_pos_diff = ?,
+                        midday_lower_drawer_cash = ?, midday_upper_drawer_cash = ?, midday_closing_note = ?,
+                        midday_snoozed_until = ?, intraday_lower_drawer_cash = ?,
+                        drawer_transfers_json = ?, drawer_limit_snoozed_until = ?
+                    WHERE id = ?
+                    """,
+                    (*row_values, existing["id"]),
+                )
+            else:
+                cand_id = d.get("id")
+                use_explicit_id = False
+                if cand_id is not None:
+                    try:
+                        cand_id = int(cand_id)
+                        id_taken = conn.execute("SELECT 1 FROM cash_days WHERE id = ?", (cand_id,)).fetchone()
+                        use_explicit_id = id_taken is None
+                    except Exception:
+                        use_explicit_id = False
+                if use_explicit_id:
+                    conn.execute(
+                        """
+                        INSERT INTO cash_days (
+                            id, user_id, business_date, opening_amount, opened_at, opened_by, opened_by_role,
+                            opening_note, status, closed_at, closed_by, closed_by_role, closing_amount,
+                            expected_cash, expected_pos, expected_expenses, counted_cash, entered_pos_total,
+                            entered_expenses_total, cash_diff, pos_diff, expense_diff, closing_note,
+                            upper_drawer_cash, lower_drawer_cash, reopened_at, reopened_by, reopen_reason,
+                            midday_status, midday_closed_at, midday_closed_by, midday_closed_by_role,
+                            midday_expected_cash, midday_counted_cash, midday_cash_diff,
+                            midday_expected_pos, midday_entered_pos, midday_pos_diff,
+                            midday_lower_drawer_cash, midday_upper_drawer_cash, midday_closing_note,
+                            midday_snoozed_until, intraday_lower_drawer_cash, drawer_transfers_json,
+                            drawer_limit_snoozed_until
+                        ) VALUES (
+                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                        )
+                        """,
+                        (cand_id, *row_values),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO cash_days (
+                            user_id, business_date, opening_amount, opened_at, opened_by, opened_by_role,
+                            opening_note, status, closed_at, closed_by, closed_by_role, closing_amount,
+                            expected_cash, expected_pos, expected_expenses, counted_cash, entered_pos_total,
+                            entered_expenses_total, cash_diff, pos_diff, expense_diff, closing_note,
+                            upper_drawer_cash, lower_drawer_cash, reopened_at, reopened_by, reopen_reason,
+                            midday_status, midday_closed_at, midday_closed_by, midday_closed_by_role,
+                            midday_expected_cash, midday_counted_cash, midday_cash_diff,
+                            midday_expected_pos, midday_entered_pos, midday_pos_diff,
+                            midday_lower_drawer_cash, midday_upper_drawer_cash, midday_closing_note,
+                            midday_snoozed_until, intraday_lower_drawer_cash, drawer_transfers_json,
+                            drawer_limit_snoozed_until
+                        ) VALUES (
+                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                        )
+                        """,
+                        row_values,
+                    )
             pulled += 1
         return pulled
 
@@ -1656,27 +1821,117 @@ class CloudDatabase:
                         quota_hit = self._record_quota_if_needed(e)
                         logger.warning(f"Kasa hareketlerini buluttan çekme hatası: {e}")
 
-                # 6. PULL STORE SETTINGS & GEMINI API KEY
+                # 6. PULL STORE SETTINGS, NOTIFICATION PREFERENCES, STAFF ACCOUNTS & PRINTER SETTINGS
                 if not quota_hit:
                     try:
                         settings_docs = self.firestore_db.collection("store_settings").stream()
                         for doc in settings_docs:
-                            d = doc.to_dict()
+                            d = doc.to_dict() or {}
                             suid = d.get("user_id") or (int(doc.id.replace("u", "")) if doc.id.replace("u", "").isdigit() else 1)
                             try:
                                 suid = int(suid)
                             except Exception:
                                 suid = 1
+                            limit_val = float(d.get("cash_drawer_limit_tl") if d.get("cash_drawer_limit_tl") is not None else 600.0)
                             conn.execute(
                                 """
-                                INSERT OR REPLACE INTO store_settings (user_id, weekday_hours, weekend_hours)
-                                VALUES (?, ?, ?)
+                                INSERT OR REPLACE INTO store_settings (user_id, weekday_hours, weekend_hours, cash_drawer_limit_tl)
+                                VALUES (?, ?, ?, ?)
                                 """,
-                                (suid, d.get("weekday_hours", "08:00 - 22:00"), d.get("weekend_hours", "09:00 - 23:00")),
+                                (suid, d.get("weekday_hours", "08:00 - 22:00"), d.get("weekend_hours", "09:00 - 23:00"), limit_val),
                             )
                     except Exception as e:
                         quota_hit = self._record_quota_if_needed(e)
                         logger.warning(f"İşletme ayarlarını buluttan çekme hatası: {e}")
+
+                if not quota_hit:
+                    try:
+                        np_docs = self.firestore_db.collection("notification_preferences").stream()
+                        for doc in np_docs:
+                            d = doc.to_dict() or {}
+                            nuid = self._resolve_user_id(d.get("user_id"))
+                            prefs_map = d.get("preferences") or {}
+                            upd_at = normalize_datetime_str(d.get("updated_at"))
+                            if isinstance(prefs_map, dict):
+                                for ev_k, ev_en in prefs_map.items():
+                                    conn.execute(
+                                        """
+                                        INSERT INTO notification_preferences (user_id, event_type, enabled, updated_at)
+                                        VALUES (?, ?, ?, ?)
+                                        ON CONFLICT(user_id, event_type) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at
+                                        """,
+                                        (nuid, str(ev_k), 1 if ev_en else 0, upd_at),
+                                    )
+                    except Exception as e:
+                        quota_hit = self._record_quota_if_needed(e)
+                        logger.debug(f"Bildirim tercihlerini buluttan çekme uyarısı: {e}")
+
+                if not quota_hit:
+                    try:
+                        sp_docs = self.firestore_db.collection("security_policies").stream()
+                        for doc in sp_docs:
+                            d = doc.to_dict() or {}
+                            puid = self._resolve_user_id(d.get("user_id"))
+                            pkey = str(d.get("policy_key") or "").strip()
+                            if pkey:
+                                conn.execute(
+                                    """
+                                    INSERT INTO security_policies (user_id, policy_key, policy_val, updated_at)
+                                    VALUES (?, ?, ?, ?)
+                                    ON CONFLICT(user_id, policy_key) DO UPDATE SET policy_val = excluded.policy_val, updated_at = excluded.updated_at
+                                    """,
+                                    (puid, pkey, str(d.get("policy_val") or ""), normalize_datetime_str(d.get("updated_at"))),
+                                )
+                        sa_docs = self.firestore_db.collection("staff_accounts").stream()
+                        for doc in sa_docs:
+                            d = doc.to_dict() or {}
+                            uname = str(d.get("username") or "").strip().lower()
+                            if uname and d.get("pin_hash") and d.get("pin_salt"):
+                                sauid = self._resolve_user_id(d.get("user_id"))
+                                conn.execute(
+                                    """
+                                    INSERT INTO staff_accounts (
+                                        user_id, full_name, username, pin_hash, pin_salt, role,
+                                        is_active, can_create_credit_customer, created_at, updated_at
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    ON CONFLICT(username) DO UPDATE SET
+                                        full_name = excluded.full_name,
+                                        pin_hash = excluded.pin_hash,
+                                        pin_salt = excluded.pin_salt,
+                                        role = excluded.role,
+                                        is_active = excluded.is_active,
+                                        can_create_credit_customer = excluded.can_create_credit_customer,
+                                        updated_at = excluded.updated_at
+                                    """,
+                                    (
+                                        sauid,
+                                        str(d.get("full_name") or uname),
+                                        uname,
+                                        str(d.get("pin_hash")),
+                                        str(d.get("pin_salt")),
+                                        str(d.get("role") or "calisan"),
+                                        1 if d.get("is_active", 1) else 0,
+                                        1 if d.get("can_create_credit_customer", 1) else 0,
+                                        normalize_datetime_str(d.get("created_at")),
+                                        normalize_datetime_str(d.get("updated_at")),
+                                    ),
+                                )
+                    except Exception as e:
+                        quota_hit = self._record_quota_if_needed(e)
+                        logger.debug(f"Güvenlik politikası/personel hesaplarını çekme uyarısı: {e}")
+
+                if not quota_hit:
+                    try:
+                        p_doc = self.firestore_db.collection("system_settings").document("printer_settings").get()
+                        if p_doc.exists:
+                            p_data = p_doc.to_dict() or {}
+                            if isinstance(p_data.get("settings"), dict):
+                                p_file = DATA_DIR / "printer_settings.json"
+                                if not p_file.exists():
+                                    p_file.write_text(json.dumps(p_data["settings"], ensure_ascii=False, indent=2), encoding="utf-8")
+                    except Exception as e:
+                        quota_hit = self._record_quota_if_needed(e)
+                        logger.debug(f"Yazıcı ayarlarını buluttan çekme uyarısı: {e}")
 
                 # 6.1 PULL GEMINI API KEY FROM FIRESTORE
                 if not quota_hit:
@@ -2373,6 +2628,42 @@ class CloudDatabase:
                         pushed_count += 1
                     except Exception as ex:
                         logger.warning(f"CRM müşteri {cr_id} tam senkronizasyon hatası: {ex}")
+
+                # 8c. Tüm kasa günlerini (öğle sonu + gün içi alt çekmece + akşam kapanış) eşitle
+                cd_rows = conn.execute("SELECT * FROM cash_days WHERE user_id = ? OR user_id IS NULL", (uid,)).fetchall()
+                for cd in cd_rows:
+                    cd_dict = dict(cd)
+                    cd_uid = cd_dict.get("user_id") or uid
+                    b_date = str(cd_dict.get("business_date") or "").strip()[:10]
+                    if b_date:
+                        try:
+                            self.firestore_db.collection("cash_days").document(f"u{cd_uid}_{b_date}").set(cd_dict, merge=True)
+                            pushed_count += 1
+                        except Exception as ex:
+                            logger.warning(f"Kasa günü {b_date} tam senkronizasyon hatası: {ex}")
+
+                # 8d. Tüm kasa hareketlerini eşitle
+                cm_rows = conn.execute("SELECT * FROM cash_movements WHERE user_id = ? OR user_id IS NULL", (uid,)).fetchall()
+                for cm in cm_rows:
+                    cm_dict = dict(cm)
+                    cm_id = cm_dict["id"]
+                    cm_uid = cm_dict.get("user_id") or uid
+                    cm_dict["synced_to_cloud"] = 1
+                    try:
+                        self.firestore_db.collection("cash_movements").document(f"u{cm_uid}_cm{cm_id}").set(cm_dict, merge=True)
+                        conn.execute("UPDATE cash_movements SET synced_to_cloud = 1 WHERE id = ?", (cm_id,))
+                        pushed_count += 1
+                    except Exception as ex:
+                        logger.warning(f"Kasa hareketi {cm_id} tam senkronizasyon hatası: {ex}")
+
+                # 8e. İşletme ayarlarını eşitle
+                st_row = conn.execute("SELECT * FROM store_settings WHERE user_id = ?", (uid,)).fetchone()
+                if st_row:
+                    try:
+                        self.firestore_db.collection("store_settings").document(f"u{uid}").set(dict(st_row), merge=True)
+                        pushed_count += 1
+                    except Exception as ex:
+                        logger.debug(f"İşletme ayarları tam senkronizasyon uyarısı: {ex}")
 
             # 9. Çift yönlü çekme (Spark kota dostu — yalnızca güncel dönem)
             pulled_count = self.pull_all_from_firebase(user_id=uid, recent_only=True)
@@ -5336,6 +5627,8 @@ class CloudDatabase:
                     changes_made += 1
 
         summary = self.get_cash_summary(business_date=b_date, user_id=uid)
+        if changes_made > 0 and summary.get("day"):
+            self._sync_doc_to_cloud("cash_days", f"u{uid}_{b_date}", dict(summary["day"]))
         msg = "Kasa değerleri kaydedildi ve saatli geçmişe işlendi." if (changes_made > 0 or new_expenses) else "Değişiklik yapılmadı."
         return True, msg, summary
 
@@ -5720,6 +6013,27 @@ class CloudDatabase:
             if (exclude_midday_transfer or not midday_completed)
             else round(max(0.0, float((day or {}).get("midday_lower_drawer_cash") or 0.0)), 2)
         )
+        drawer_transfers: List[Dict[str, Any]] = []
+        raw_transfers = (day or {}).get("drawer_transfers_json")
+        if isinstance(raw_transfers, str) and raw_transfers.strip():
+            try:
+                parsed_tf = json.loads(raw_transfers)
+                if isinstance(parsed_tf, list):
+                    drawer_transfers = [t for t in parsed_tf if isinstance(t, dict)]
+            except Exception:
+                drawer_transfers = []
+        elif isinstance(raw_transfers, list):
+            drawer_transfers = [t for t in raw_transfers if isinstance(t, dict)]
+
+        intraday_lower_drawer = round(
+            max(
+                0.0,
+                sum(max(0.0, float(t.get("transfer_amount") or 0.0)) for t in drawer_transfers)
+                if drawer_transfers
+                else float((day or {}).get("intraday_lower_drawer_cash") or 0.0),
+            ),
+            2,
+        )
 
         rec = calculate_day_reconciliation(
             opening_amount=opening_amount,
@@ -5734,6 +6048,7 @@ class CloudDatabase:
             credit_collections_cash=credit_collections_cash,
             credit_collections_pos=credit_collections_pos,
             midday_lower_drawer_cash=midday_lower_drawer,
+            intraday_lower_drawer_cash=intraday_lower_drawer,
             counted_cash=eff_counted,
             entered_pos_total=eff_pos,
             entered_expenses_total=eff_exp,
@@ -5746,8 +6061,17 @@ class CloudDatabase:
         total_revenue = round(rec["cash_sales"] + rec["pos_sales"] + credit_sales_r + rec["internet_sales"], 2)
         evening_lower = day.get("lower_drawer_cash") if day else None
         total_lower_drawer = round(
-            midday_lower_drawer + (float(evening_lower) if evening_lower is not None else 0.0),
+            midday_lower_drawer
+            + intraday_lower_drawer
+            + (float(evening_lower) if evening_lower is not None else 0.0),
             2,
+        )
+        drawer_limit_tl = self.get_cash_drawer_limit(user_id=uid)
+        upper_drawer_alert = self.build_upper_drawer_alert(
+            day,
+            current_upper_cash=rec["expected_cash"],
+            limit_tl=drawer_limit_tl,
+            blind_mode=False,
         )
 
         return {
@@ -5757,6 +6081,10 @@ class CloudDatabase:
             "day": day,
             "midday": self.build_midday_status(day),
             "midday_lower_drawer_cash": midday_lower_drawer,
+            "intraday_lower_drawer_cash": intraday_lower_drawer,
+            "drawer_transfers": drawer_transfers,
+            "upper_drawer_limit": drawer_limit_tl,
+            "upper_drawer_alert": upper_drawer_alert,
             "total_lower_drawer_cash": total_lower_drawer,
             "opening_amount": rec["opening_amount"],
             "cash_sales": rec["cash_sales"],
@@ -6267,6 +6595,651 @@ class CloudDatabase:
             f"☀️ {b_date} öğle sonu tamamlandı! Alt çekmeceye {clean_lower:.2f} ₺ (100/200 ₺) kaydedildi, gün satışa açık devam ediyor.",
             result_payload,
         )
+
+    def build_upper_drawer_alert(
+        self,
+        day: Optional[Dict[str, Any]],
+        *,
+        current_upper_cash: float = 0.0,
+        limit_tl: float = 600.0,
+        blind_mode: bool = False,
+        now_tr: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Üst çekmecede biriken nakit limit_tl (varsayılan 600 ₺) üzerine çıktığında
+        'Lütfen bütün parayı aşağıya alınız' uyarısını ve sayım durumunu üretir."""
+        cur = now_tr or get_turkey_now()
+        if cur.tzinfo is None:
+            cur = cur.replace(tzinfo=TURKEY_TZ)
+        today_str = cur.strftime("%Y-%m-%d")
+
+        is_open = bool(day and str(day.get("status") or "").lower() == "open")
+        day_date = str((day or {}).get("business_date") or "")[:10]
+        is_today = (day_date == today_str) if day_date else False
+        clean_limit = round(max(50.0, float(limit_tl or 600.0)), 2)
+        upper_val = round(float(current_upper_cash or 0.0), 2)
+        exceeded = bool(is_open and is_today and upper_val > clean_limit + 0.005)
+
+        snoozed_raw = str((day or {}).get("drawer_limit_snoozed_until") or "").strip()
+        snooze_dt: Optional[datetime] = None
+        if snoozed_raw:
+            try:
+                snooze_dt = datetime.strptime(
+                    snoozed_raw.replace("T", " ")[:19],
+                    "%Y-%m-%d %H:%M:%S",
+                ).replace(tzinfo=TURKEY_TZ)
+            except Exception:
+                snooze_dt = None
+        is_snoozed = bool(snooze_dt is not None and cur < snooze_dt)
+        snooze_rem = max(0, int((snooze_dt - cur).total_seconds())) if is_snoozed and snooze_dt else 0
+        should_prompt = bool(exceeded and not is_snoozed)
+
+        transfers: List[Dict[str, Any]] = []
+        raw_tf = (day or {}).get("drawer_transfers_json")
+        if isinstance(raw_tf, str) and raw_tf.strip():
+            try:
+                parsed = json.loads(raw_tf)
+                if isinstance(parsed, list):
+                    transfers = [x for x in parsed if isinstance(x, dict)]
+            except Exception:
+                transfers = []
+
+        alert_msg = (
+            f"⚠️ Kasada biriken nakit {clean_limit:,.0f} ₺ limitini aştı! Lütfen bütün parayı aşağıya (alt çekmeceye) alınız ve tüm paranın sayımını yapınız."
+            if exceeded
+            else ""
+        )
+        res: Dict[str, Any] = {
+            "limit_tl": clean_limit,
+            "exceeded": exceeded,
+            "should_prompt": should_prompt,
+            "is_snoozed": is_snoozed,
+            "snoozed_until": snoozed_raw if is_snoozed else None,
+            "snooze_remaining_seconds": snooze_rem,
+            "transfer_count": len(transfers),
+            "total_intraday_transferred": round(float((day or {}).get("intraday_lower_drawer_cash") or 0.0), 2),
+            "message": alert_msg,
+        }
+        if not blind_mode:
+            res["current_upper_cash"] = upper_val
+            res["excess_amount"] = round(max(0.0, upper_val - clean_limit), 2)
+        return res
+
+    def snooze_drawer_limit_alert(
+        self,
+        *,
+        business_date: Optional[str] = None,
+        minutes: int = 5,
+        user_id: Optional[int] = None,
+        actor: Optional[Dict[str, Any]] = None,
+        now_tr: Optional[datetime] = None,
+    ) -> tuple[bool, str, Optional[Dict[str, Any]]]:
+        uid = self._resolve_user_id(user_id)
+        cur = now_tr or get_turkey_now()
+        if cur.tzinfo is None:
+            cur = cur.replace(tzinfo=TURKEY_TZ)
+        b_date = (business_date or cur.strftime("%Y-%m-%d")).strip()[:10]
+        day = self.get_cash_day(business_date=b_date, user_id=uid)
+        if not day or str(day.get("status") or "").lower() != "open":
+            return False, "Açık bir kasa günü bulunamadı.", None
+        mins = max(1, min(30, int(minutes or 5)))
+        until_dt = cur + timedelta(minutes=mins)
+        until_str = until_dt.strftime("%Y-%m-%d %H:%M:%S")
+        with self.db.get_connection() as conn:
+            conn.execute(
+                "UPDATE cash_days SET drawer_limit_snoozed_until = ? WHERE id = ?",
+                (until_str, day["id"]),
+            )
+        updated_summary = self.get_cash_summary(business_date=b_date, user_id=uid)
+        if updated_summary.get("day"):
+            self._sync_doc_to_cloud("cash_days", f"u{uid}_{b_date}", dict(updated_summary["day"]))
+        blind = normalize_role((actor or {}).get("role")) != "patron"
+        alert = self.build_upper_drawer_alert(
+            updated_summary.get("day"),
+            current_upper_cash=updated_summary.get("expected_cash", 0.0),
+            limit_tl=updated_summary.get("upper_drawer_limit", 600.0),
+            blind_mode=blind,
+            now_tr=cur,
+        )
+        return True, f"⏰ Alt çekmece aktarım uyarısı {mins} dakika ertelendi.", alert
+
+    def transfer_upper_to_lower_drawer(
+        self,
+        *,
+        transfer_amount: float,
+        remaining_upper_cash: float,
+        denominations: Optional[Dict[str, Any]] = None,
+        business_date: Optional[str] = None,
+        note: str = "",
+        confirm_insist: bool = False,
+        check_only: bool = False,
+        user_id: Optional[int] = None,
+        actor: Optional[Dict[str, Any]] = None,
+    ) -> tuple[bool, str, Optional[Dict[str, Any]]]:
+        """Kasa 600 ₺ limitini aştığında bütün paraların (200/100/50 ₺ vb.) sayımını ve
+        alt çekmeceye aktarımını doğrular, tam kasa sayımı (bütün + kalan bozuk) ile mutabakat yapar."""
+        clean_transfer = round(float(transfer_amount or 0.0), 2)
+        clean_remaining = round(float(remaining_upper_cash or 0.0), 2)
+        if clean_transfer <= 0:
+            return False, "Alt çekmeceye aktarılacak bütün para tutarı 0'dan büyük olmalıdır!", None
+        if clean_remaining < 0:
+            return False, "Üst çekmecede kalan bozuk para tutarı negatif olamaz!", None
+
+        clean_denoms: Dict[str, int] = {}
+        if isinstance(denominations, dict):
+            for k in ("200", "100", "50", "20", "10", "5"):
+                try:
+                    cnt = int(denominations.get(k) or 0)
+                except (ValueError, TypeError):
+                    cnt = 0
+                if cnt > 0:
+                    clean_denoms[k] = cnt
+
+        uid = self._resolve_user_id(user_id)
+        b_date = (business_date or get_turkey_now_str("%Y-%m-%d")).strip()[:10]
+        day = self.get_cash_day(business_date=b_date, user_id=uid)
+        if not day:
+            return False, f"{b_date} günü için henüz sabah kasa açılışı yapılmamış!", None
+        if str(day.get("status") or "").lower() != "open":
+            return False, f"{b_date} günü kapalı olduğu için çekmece aktarımı yapılamaz!", None
+
+        pre_summary = self.get_cash_summary(business_date=b_date, user_id=uid)
+        expected_before = round(float(pre_summary.get("expected_cash") or 0.0), 2)
+        counted_total = round(clean_transfer + clean_remaining, 2)
+        cash_diff = round(counted_total - expected_before, 2)
+        has_diff = abs(cash_diff) >= 0.005
+        cash_status = "match" if not has_diff else ("surplus" if cash_diff > 0 else "shortage")
+
+        if check_only:
+            if has_diff:
+                diff_lbl = f"{abs(cash_diff):.2f} ₺ AÇIK (eksik)" if cash_diff < 0 else f"+{cash_diff:.2f} ₺ FAZLALIK"
+                msg = (
+                    f"⚠️ Kasa sayımında fark tespit edildi: Nakit kasada {diff_lbl} görünüyor. "
+                    "Lütfen bütün paraları ve üst çekmecedeki bozuk parayı tekrar sayıp kontrol ediniz!"
+                )
+            else:
+                msg = "✅ Bütün para ve bozuk para sayımınız tam tutuyor! Bütün paraları alt çekmeceye koyabilirsiniz."
+            return True, msg, {
+                "has_difference": has_diff,
+                "cash_diff": cash_diff,
+                "cash_status": cash_status,
+                "counted_total": counted_total,
+                "transfer_amount": clean_transfer,
+                "remaining_upper_cash": clean_remaining,
+            }
+
+        act = actor or {"name": "Patron", "role": "patron", "user_id": uid}
+        actor_name = str(act.get("name") or "Patron")
+        actor_role = normalize_role(act.get("role"))
+        clean_note = str(note or "").strip()
+
+        if has_diff and len(clean_note) < 3 and not confirm_insist:
+            return (
+                False,
+                "⚠️ Kasa sayımında fark bulunduğu için lütfen tekrar sayınız veya açıklama notu giriniz!",
+                {"has_difference": True, "cash_diff": cash_diff},
+            )
+        if has_diff and not clean_note and confirm_insist:
+            clean_note = "Çalışan tekrar sayım sonrası aynı bütün/bozuk para tutarlarını onayladı"
+
+        now = get_turkey_now_str()
+        existing_transfers = list(pre_summary.get("drawer_transfers") or [])
+        tf_record: Dict[str, Any] = {
+            "id": f"dtf_{int(time.time() * 1000)}_{len(existing_transfers) + 1}",
+            "time": now,
+            "hhmm": now.split(" ")[1][:5] if " " in now else now[-8:-3],
+            "actor": actor_name,
+            "actor_role": actor_role,
+            "denominations": clean_denoms,
+            "transfer_amount": clean_transfer,
+            "remaining_upper_cash": clean_remaining,
+            "counted_total": counted_total,
+            "expected_before": expected_before,
+            "cash_diff": cash_diff,
+            "has_difference": has_diff,
+            "note": clean_note,
+        }
+        existing_transfers.append(tf_record)
+        new_intraday_total = round(
+            sum(max(0.0, float(t.get("transfer_amount") or 0.0)) for t in existing_transfers),
+            2,
+        )
+        transfers_json = json.dumps(existing_transfers, ensure_ascii=False)
+
+        with self.db.get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE cash_days
+                SET intraday_lower_drawer_cash = ?,
+                    drawer_transfers_json = ?,
+                    drawer_limit_snoozed_until = NULL
+                WHERE id = ?
+                """,
+                (new_intraday_total, transfers_json, day["id"]),
+            )
+            log_audit(
+                action="UPPER_DRAWER_LIMIT_TRANSFER",
+                entity_type="cash_day",
+                entity_id=day["id"],
+                old_value={"intraday_lower_drawer_cash": pre_summary.get("intraday_lower_drawer_cash", 0.0)},
+                new_value=tf_record,
+                reason=clean_note or f"600 ₺ limit aşımı: {clean_transfer:.2f} ₺ bütün para alt çekmeceye alındı",
+                actor=act,
+                user_id=uid,
+                conn=conn,
+            )
+
+        updated_summary = self.get_cash_summary(business_date=b_date, user_id=uid)
+        if updated_summary.get("day"):
+            self._sync_doc_to_cloud("cash_days", f"u{uid}_{b_date}", dict(updated_summary["day"]))
+
+        return (
+            True,
+            f"⬇️ {clean_transfer:.2f} ₺ bütün para sayıldı ve alt çekmeceye aktarıldı (Üst çekmecede kalan bozuk: {clean_remaining:.2f} ₺).",
+            {
+                "transfer": tf_record,
+                "summary": updated_summary,
+                "has_difference": has_diff,
+            },
+        )
+
+    def get_day_shifts_report(
+        self,
+        business_date: Optional[str] = None,
+        user_id: Optional[Union[int, str]] = None,
+    ) -> Dict[str, Any]:
+        """Satış Raporları için yan yana 3 tablolu detaylı gün raporu üretir:
+        1) Öğle Sonu Tablosu (Sabah -> Öğle Sonu yapılan iş, kasa sayımı, çekmece, fark)
+        2) Gün Sonu Tablosu (Öğle Sonrası yapılan iş, akşam kasa sayımı, çekmece, fark)
+        3) Tüm Günün Özeti & En Çok Satan Ürünler Tablosu (Genel toplam + ürün bazlı adet/ciro sıralaması)
+        """
+        uid = self._resolve_user_id(user_id)
+        b_date = (business_date or get_turkey_now_str("%Y-%m-%d")).strip()[:10]
+        self.ensure_sales_range_hydrated(start_date=b_date, end_date=b_date, user_id=uid)
+        self.ensure_expenses_range_hydrated(start_date=b_date, end_date=b_date, user_id=uid)
+        self.ensure_cash_movements_range_hydrated(start_date=b_date, end_date=b_date, user_id=uid)
+
+        full_summary = self.get_cash_summary(business_date=b_date, user_id=uid)
+        day = full_summary.get("day") or {}
+        is_open = bool(full_summary.get("is_open"))
+        is_closed = bool(full_summary.get("is_closed"))
+        midday_info = self.build_midday_status(day if day else None, blind_mode=False)
+        midday_completed = bool(midday_info.get("is_completed"))
+
+        raw_midday_ts = str(day.get("midday_closed_at") or "").strip().replace("T", " ")
+        cutoff_ts = raw_midday_ts[:19] if len(raw_midday_ts) >= 19 else f"{b_date} 13:00:00"
+        start_ts = f"{b_date} 00:00:00"
+        end_ts = f"{b_date} 23:59:59"
+
+        def _acc_slice() -> Dict[str, Any]:
+            return {
+                "sales_count": 0,
+                "cash_sales": 0.0,
+                "pos_sales": 0.0,
+                "credit_sales": 0.0,
+                "internet_sales": 0.0,
+                "revenue": 0.0,
+                "credit_collections_cash": 0.0,
+                "credit_collections_pos": 0.0,
+                "cash_expenses": 0.0,
+                "card_expenses": 0.0,
+                "patron_withdrawals": 0.0,
+                "other_cash_in": 0.0,
+                "other_cash_out": 0.0,
+            }
+
+        morning = _acc_slice()
+        afternoon = _acc_slice()
+        product_map: Dict[str, Dict[str, Any]] = {}
+
+        with self.db.get_connection() as conn:
+            sales_rows = conn.execute(
+                """
+                SELECT id, total_amount, sold_at, channel, COALESCE(payment_method, 'nakit') AS payment_method,
+                       COALESCE(paid_cash_amount, 0) AS paid_cash_amount,
+                       COALESCE(paid_pos_amount, 0) AS paid_pos_amount,
+                       overpayment_mode
+                FROM sales
+                WHERE (user_id = ? OR user_id IS NULL)
+                  AND COALESCE(status, 'active') != 'cancelled'
+                  AND replace(sold_at, 'T', ' ') >= ?
+                  AND replace(sold_at, 'T', ' ') <= ?
+                ORDER BY replace(sold_at, 'T', ' ') ASC, id ASC
+                """,
+                (uid, start_ts, end_ts),
+            ).fetchall()
+
+            sale_ids = [int(r["id"]) for r in sales_rows]
+            items_by_sale: Dict[int, List[Dict[str, Any]]] = {}
+            if sale_ids:
+                ph = ",".join("?" for _ in sale_ids)
+                item_rows = conn.execute(
+                    f"""
+                    SELECT si.sale_id, si.product_id, si.product_name, si.quantity, si.unit_price, si.subtotal,
+                           COALESCE(si.unit, p.unit, 'adet') AS unit
+                    FROM sale_items si
+                    LEFT JOIN products p ON p.id = si.product_id
+                    WHERE si.sale_id IN ({ph})
+                    """,
+                    sale_ids,
+                ).fetchall()
+                for ir in item_rows:
+                    sid = int(ir["sale_id"])
+                    items_by_sale.setdefault(sid, []).append(dict(ir))
+
+            col_rows = conn.execute(
+                """
+                SELECT payment_method, amount_kurus, replace(tx_date, 'T', ' ') AS norm_ts
+                FROM credit_transactions
+                WHERE (user_id = ? OR user_id IS NULL)
+                  AND tx_type = 'tahsilat'
+                  AND COALESCE(status, 'active') != 'cancelled'
+                  AND replace(tx_date, 'T', ' ') >= ?
+                  AND replace(tx_date, 'T', ' ') <= ?
+                """,
+                (uid, start_ts, end_ts),
+            ).fetchall()
+
+        for sr in sales_rows:
+            s_ts = str(sr["sold_at"] or "").replace("T", " ")[:19]
+            bucket = morning if s_ts <= cutoff_ts else afternoon
+            bucket["sales_count"] += 1
+            amt = round(float(sr["total_amount"] or 0.0), 2)
+            pm = str(sr["payment_method"] or "nakit").strip().lower()
+            ch = str(sr["channel"] or "magaza").strip().lower()
+            p_cash = round(float(sr["paid_cash_amount"] or 0.0), 2)
+            p_pos = round(float(sr["paid_pos_amount"] or 0.0), 2)
+            ov_mode = str(sr["overpayment_mode"] or "").strip().lower()
+            is_over = ov_mode in ("change", "credit")
+
+            if ch == "internet":
+                bucket["internet_sales"] = round(bucket["internet_sales"] + amt, 2)
+                bucket["revenue"] = round(bucket["revenue"] + amt, 2)
+            elif pm == "veresiye":
+                bucket["credit_sales"] = round(bucket["credit_sales"] + amt, 2)
+                bucket["revenue"] = round(bucket["revenue"] + amt, 2)
+            elif pm == "nakit":
+                eff_c = p_cash if (is_over and p_cash > amt + 0.005) else amt
+                bucket["cash_sales"] = round(bucket["cash_sales"] + eff_c, 2)
+                bucket["revenue"] = round(bucket["revenue"] + eff_c, 2)
+            elif pm in ("kart", "pos"):
+                bucket["pos_sales"] = round(bucket["pos_sales"] + amt, 2)
+                bucket["revenue"] = round(bucket["revenue"] + amt, 2)
+            elif pm == "karma":
+                eff_c = max(0.0, p_cash)
+                eff_p = max(0.0, p_pos)
+                psum = round(eff_c + eff_p, 2)
+                if not is_over and psum > amt + 0.005 and psum > 0:
+                    ratio = amt / psum
+                    eff_c = round(eff_c * ratio, 2)
+                    eff_p = round(amt - eff_c, 2)
+                rem_cr = max(0.0, round(amt - (eff_c + eff_p), 2))
+                bucket["cash_sales"] = round(bucket["cash_sales"] + eff_c, 2)
+                bucket["pos_sales"] = round(bucket["pos_sales"] + eff_p, 2)
+                bucket["credit_sales"] = round(bucket["credit_sales"] + rem_cr, 2)
+                bucket["revenue"] = round(bucket["revenue"] + eff_c + eff_p + rem_cr, 2)
+            else:
+                bucket["pos_sales"] = round(bucket["pos_sales"] + amt, 2)
+                bucket["revenue"] = round(bucket["revenue"] + amt, 2)
+
+            sid = int(sr["id"])
+            s_items = items_by_sale.get(sid, [])
+            seen_keys_in_sale: set[str] = set()
+            for it in s_items:
+                pname = str(it.get("product_name") or "Ürün").strip() or "Ürün"
+                pid = it.get("product_id")
+                unit = str(it.get("unit") or "adet").strip().lower() or "adet"
+                qty = float(it.get("quantity") or 0.0)
+                sub = float(it.get("subtotal") if it.get("subtotal") is not None else (qty * float(it.get("unit_price") or 0.0)))
+                pkey = f"id:{pid}" if pid is not None else f"nm:{pname.lower()}"
+                entry = product_map.setdefault(
+                    pkey,
+                    {
+                        "product_id": pid,
+                        "product_name": pname,
+                        "unit": unit,
+                        "quantity_sold": 0.0,
+                        "morning_qty": 0.0,
+                        "afternoon_qty": 0.0,
+                        "receipt_count": 0,
+                        "total_revenue": 0.0,
+                    },
+                )
+                entry["quantity_sold"] = round(entry["quantity_sold"] + qty, 3)
+                if s_ts <= cutoff_ts:
+                    entry["morning_qty"] = round(entry["morning_qty"] + qty, 3)
+                else:
+                    entry["afternoon_qty"] = round(entry["afternoon_qty"] + qty, 3)
+                entry["total_revenue"] = round(entry["total_revenue"] + sub, 2)
+                if pkey not in seen_keys_in_sale:
+                    seen_keys_in_sale.add(pkey)
+                    entry["receipt_count"] += 1
+
+        for cr in col_rows:
+            c_ts = str(cr["norm_ts"] or "")[:19]
+            bucket = morning if c_ts <= cutoff_ts else afternoon
+            val = from_kurus(int(cr["amount_kurus"] or 0))
+            if str(cr["payment_method"] or "nakit").lower() == "nakit":
+                bucket["credit_collections_cash"] = round(bucket["credit_collections_cash"] + val, 2)
+            else:
+                bucket["credit_collections_pos"] = round(bucket["credit_collections_pos"] + val, 2)
+
+        for mv in (full_summary.get("movements") or []):
+            if str(mv.get("status") or "active").lower() == "cancelled":
+                continue
+            m_ts = str(mv.get("movement_date") or mv.get("created_at") or "").replace("T", " ")[:19]
+            bucket = morning if (not m_ts or m_ts <= cutoff_ts) else afternoon
+            amt = round(float(mv.get("amount") or 0.0), 2)
+            mt = str(mv.get("movement_type") or "")
+            cat = str(mv.get("category") or "genel")
+            if mt == "tahsilat":
+                bucket["credit_collections_cash"] = round(bucket["credit_collections_cash"] + amt, 2)
+            elif mt == "kasa_giris":
+                bucket["other_cash_in"] = round(bucket["other_cash_in"] + amt, 2)
+            elif mt == "kasa_cikis":
+                if cat == "patron_cekis":
+                    bucket["patron_withdrawals"] = round(bucket["patron_withdrawals"] + amt, 2)
+                else:
+                    bucket["other_cash_out"] = round(bucket["other_cash_out"] + amt, 2)
+
+        for ex in (full_summary.get("expenses") or []):
+            if str(ex.get("status") or "active").lower() == "cancelled":
+                continue
+            e_ts = str(ex.get("created_at") or "").replace("T", " ")[:19]
+            bucket = morning if (not e_ts or e_ts <= cutoff_ts) else afternoon
+            amt = round(float(ex.get("amount") or 0.0), 2)
+            if str(ex.get("payment_method") or "nakit").lower() == "nakit":
+                bucket["cash_expenses"] = round(bucket["cash_expenses"] + amt, 2)
+            else:
+                bucket["card_expenses"] = round(bucket["card_expenses"] + amt, 2)
+
+        transfers = list(full_summary.get("drawer_transfers") or [])
+        morning_transfers = [t for t in transfers if str(t.get("time") or "")[:19] <= cutoff_ts]
+        afternoon_transfers = [t for t in transfers if str(t.get("time") or "")[:19] > cutoff_ts]
+        morning_intraday_tf = round(sum(float(t.get("transfer_amount") or 0.0) for t in morning_transfers), 2)
+        afternoon_intraday_tf = round(sum(float(t.get("transfer_amount") or 0.0) for t in afternoon_transfers), 2)
+
+        opening_amt = round(float(full_summary.get("opening_amount") or 0.0), 2)
+        calc_morning_exp_cash = round(
+            opening_amt
+            + morning["cash_sales"]
+            + morning["credit_collections_cash"]
+            + morning["other_cash_in"]
+            - morning["cash_expenses"]
+            - morning["patron_withdrawals"]
+            - morning["other_cash_out"]
+            - morning_intraday_tf,
+            2,
+        )
+        calc_morning_exp_pos = round(morning["pos_sales"] + morning["credit_collections_pos"], 2)
+
+        midday_exp_cash = (
+            round(float(day["midday_expected_cash"]), 2)
+            if (midday_completed and day.get("midday_expected_cash") is not None)
+            else calc_morning_exp_cash
+        )
+        midday_cnt_cash = (
+            round(float(day["midday_counted_cash"]), 2)
+            if (midday_completed and day.get("midday_counted_cash") is not None)
+            else None
+        )
+        midday_c_diff = (
+            round(float(day["midday_cash_diff"]), 2)
+            if (midday_completed and day.get("midday_cash_diff") is not None)
+            else (round(midday_cnt_cash - midday_exp_cash, 2) if midday_cnt_cash is not None else None)
+        )
+        midday_exp_pos = (
+            round(float(day["midday_expected_pos"]), 2)
+            if (midday_completed and day.get("midday_expected_pos") is not None)
+            else calc_morning_exp_pos
+        )
+        midday_ent_pos = (
+            round(float(day["midday_entered_pos"]), 2)
+            if (midday_completed and day.get("midday_entered_pos") is not None)
+            else None
+        )
+        midday_p_diff = (
+            round(float(day["midday_pos_diff"]), 2)
+            if (midday_completed and day.get("midday_pos_diff") is not None)
+            else (round(midday_ent_pos - midday_exp_pos, 2) if midday_ent_pos is not None else None)
+        )
+        midday_closed_at = day.get("midday_closed_at")
+        midday_time_hhmm = (
+            str(midday_closed_at).replace("T", " ").split(" ")[1][:5]
+            if (midday_closed_at and " " in str(midday_closed_at).replace("T", " "))
+            else None
+        )
+        evening_closed_at = day.get("closed_at")
+        evening_time_hhmm = (
+            str(evening_closed_at).replace("T", " ").split(" ")[1][:5]
+            if (evening_closed_at and " " in str(evening_closed_at).replace("T", " "))
+            else None
+        )
+
+        tot_rev_for_share = max(0.01, float(full_summary.get("total_revenue") or 0.0))
+        top_products = sorted(
+            product_map.values(),
+            key=lambda x: (-float(x["quantity_sold"]), -float(x["total_revenue"]), x["product_name"]),
+        )
+        for idx, tp in enumerate(top_products, start=1):
+            tp["rank"] = idx
+            tp["revenue_share_pct"] = round((float(tp["total_revenue"]) / tot_rev_for_share) * 100.0, 1) if full_summary.get("total_revenue") else 0.0
+
+        most_by_qty = top_products[0] if top_products else None
+        most_by_rev = max(top_products, key=lambda x: float(x["total_revenue"])) if top_products else None
+
+        ev_cash_diff = day.get("cash_diff") if is_closed else full_summary["comparison"]["cash"]["diff"]
+        ev_pos_diff = day.get("pos_diff") if is_closed else full_summary["comparison"]["pos"]["diff"]
+
+        midday_table = {
+            "is_completed": midday_completed,
+            "cutoff_timestamp": cutoff_ts,
+            "closed_at": midday_closed_at,
+            "closed_time": midday_time_hhmm,
+            "closed_by": day.get("midday_closed_by"),
+            "opened_at": day.get("opened_at"),
+            "opened_time": str(day.get("opened_at") or "").replace("T", " ").split(" ")[1][:5] if day.get("opened_at") and " " in str(day.get("opened_at")).replace("T", " ") else None,
+            "opened_by": day.get("opened_by"),
+            "opening_amount": opening_amt,
+            "work_revenue": morning["revenue"],
+            "sales_count": morning["sales_count"],
+            "cash_sales": morning["cash_sales"],
+            "pos_sales": morning["pos_sales"],
+            "credit_sales": morning["credit_sales"],
+            "internet_sales": morning["internet_sales"],
+            "credit_collections_cash": morning["credit_collections_cash"],
+            "credit_collections_pos": morning["credit_collections_pos"],
+            "expenses_total": round(morning["cash_expenses"] + morning["card_expenses"], 2),
+            "cash_expenses": morning["cash_expenses"],
+            "patron_withdrawals": morning["patron_withdrawals"],
+            "intraday_drawer_transfers": morning_intraday_tf,
+            "expected_cash": midday_exp_cash,
+            "counted_cash": midday_cnt_cash,
+            "lower_drawer_cash": round(float(day.get("midday_lower_drawer_cash") or 0.0), 2) if midday_completed else 0.0,
+            "upper_drawer_cash": round(float(day["midday_upper_drawer_cash"]), 2) if (midday_completed and day.get("midday_upper_drawer_cash") is not None) else None,
+            "cash_diff": midday_c_diff,
+            "expected_pos": midday_exp_pos,
+            "entered_pos": midday_ent_pos,
+            "pos_diff": midday_p_diff,
+            "has_difference": bool(
+                (midday_c_diff is not None and abs(float(midday_c_diff)) >= 0.005)
+                or (midday_p_diff is not None and abs(float(midday_p_diff)) >= 0.005)
+            ),
+            "closing_note": day.get("midday_closing_note") or "",
+        }
+
+        evening_table = {
+            "is_open": is_open,
+            "is_closed": is_closed,
+            "closed_at": evening_closed_at,
+            "closed_time": evening_time_hhmm,
+            "closed_by": day.get("closed_by"),
+            "afternoon_work_revenue": afternoon["revenue"],
+            "afternoon_sales_count": afternoon["sales_count"],
+            "afternoon_cash_sales": afternoon["cash_sales"],
+            "afternoon_pos_sales": afternoon["pos_sales"],
+            "afternoon_credit_sales": afternoon["credit_sales"],
+            "afternoon_internet_sales": afternoon["internet_sales"],
+            "afternoon_credit_collections_cash": afternoon["credit_collections_cash"],
+            "afternoon_credit_collections_pos": afternoon["credit_collections_pos"],
+            "afternoon_expenses_total": round(afternoon["cash_expenses"] + afternoon["card_expenses"], 2),
+            "afternoon_cash_expenses": afternoon["cash_expenses"],
+            "afternoon_patron_withdrawals": afternoon["patron_withdrawals"],
+            "afternoon_intraday_drawer_transfers": afternoon_intraday_tf,
+            "carryover_from_midday_upper": midday_table["upper_drawer_cash"],
+            "expected_cash": round(float(day["expected_cash"]), 2) if (is_closed and day.get("expected_cash") is not None) else full_summary["expected_cash"],
+            "counted_cash": round(float(day["counted_cash"]), 2) if (day.get("counted_cash") is not None) else None,
+            "lower_drawer_cash": round(float(day["lower_drawer_cash"]), 2) if (day.get("lower_drawer_cash") is not None) else None,
+            "upper_drawer_cash": round(float(day["upper_drawer_cash"]), 2) if (day.get("upper_drawer_cash") is not None) else None,
+            "cash_diff": round(float(ev_cash_diff), 2) if ev_cash_diff is not None else None,
+            "expected_pos": round(float(day["expected_pos"]), 2) if (is_closed and day.get("expected_pos") is not None) else full_summary["expected_pos"],
+            "entered_pos": round(float(day["entered_pos_total"]), 2) if (day.get("entered_pos_total") is not None) else None,
+            "pos_diff": round(float(ev_pos_diff), 2) if ev_pos_diff is not None else None,
+            "expense_diff": round(float(day["expense_diff"]), 2) if (day.get("expense_diff") is not None) else 0.0,
+            "has_difference": bool(
+                (ev_cash_diff is not None and abs(float(ev_cash_diff)) >= 0.005)
+                or (ev_pos_diff is not None and abs(float(ev_pos_diff)) >= 0.005)
+            ),
+            "closing_note": day.get("closing_note") or "",
+        }
+
+        full_day_table = {
+            "business_date": b_date,
+            "day_status": "closed" if is_closed else ("open" if is_open else "not_opened"),
+            "opening_amount": opening_amt,
+            "total_revenue": full_summary["total_revenue"],
+            "total_sales_count": full_summary["total_sales_count"],
+            "cash_sales": full_summary["cash_sales"],
+            "pos_sales": full_summary["pos_sales"],
+            "credit_sales": full_summary["credit_sales"],
+            "internet_sales": full_summary["internet_sales"],
+            "credit_collections_cash": full_summary["credit_collections_cash"],
+            "credit_collections_pos": full_summary["credit_collections_pos"],
+            "total_expenses": full_summary["total_expenses"],
+            "cash_expenses": full_summary["cash_expenses"],
+            "card_expenses": full_summary["card_expenses"],
+            "patron_withdrawals": full_summary["patron_withdrawals"],
+            "midday_lower_drawer_cash": full_summary["midday_lower_drawer_cash"],
+            "intraday_lower_drawer_cash": full_summary["intraday_lower_drawer_cash"],
+            "evening_lower_drawer_cash": round(float(day.get("lower_drawer_cash") or 0.0), 2),
+            "total_lower_drawer_cash": full_summary["total_lower_drawer_cash"],
+            "final_upper_drawer_cash": evening_table["upper_drawer_cash"] if evening_table["upper_drawer_cash"] is not None else full_summary["expected_cash"],
+            "drawer_transfers": transfers,
+            "midday_cash_diff": midday_table["cash_diff"],
+            "evening_cash_diff": evening_table["cash_diff"],
+            "evening_pos_diff": evening_table["pos_diff"],
+            "total_items_qty_sold": round(sum(float(p["quantity_sold"]) for p in top_products), 3),
+            "unique_products_sold": len(top_products),
+            "most_sold_by_qty": most_by_qty,
+            "most_sold_by_revenue": most_by_rev,
+            "top_products": top_products,
+        }
+
+        return {
+            "business_date": b_date,
+            "midday_table": midday_table,
+            "evening_table": evening_table,
+            "full_day_table": full_day_table,
+        }
 
     def get_discrepancy_report(
         self,
@@ -7518,38 +8491,76 @@ class CloudDatabase:
 
             return expenses
 
-    def get_store_hours(self, user_id: Optional[int] = None) -> Dict[str, str]:
-        uid = user_id or 1
+    def get_store_hours(self, user_id: Optional[int] = None) -> Dict[str, Any]:
+        uid = self._resolve_user_id(user_id)
         with self.db.get_connection() as conn:
-            row = conn.execute("SELECT weekday_hours, weekend_hours FROM store_settings WHERE user_id = ?", (uid,)).fetchone()
+            row = conn.execute(
+                "SELECT weekday_hours, weekend_hours, COALESCE(cash_drawer_limit_tl, 600) AS cash_drawer_limit_tl FROM store_settings WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
             if row:
                 return {
                     "weekday": row["weekday_hours"] or "08:00 - 22:00",
                     "weekend": row["weekend_hours"] or "09:00 - 23:00",
+                    "cash_drawer_limit_tl": round(float(row["cash_drawer_limit_tl"] or 600.0), 2),
                 }
-            return {"weekday": "08:00 - 22:00", "weekend": "09:00 - 23:00"}
+            return {"weekday": "08:00 - 22:00", "weekend": "09:00 - 23:00", "cash_drawer_limit_tl": 600.0}
 
-    def save_store_hours(self, weekday: str, weekend: str, user_id: Optional[int] = None) -> bool:
-        uid = user_id or 1
+    def get_cash_drawer_limit(self, user_id: Optional[int] = None) -> float:
+        info = self.get_store_hours(user_id=user_id)
+        val = float(info.get("cash_drawer_limit_tl") or 600.0)
+        return round(val if val > 0 else 600.0, 2)
+
+    def save_cash_drawer_limit(self, limit_tl: float, user_id: Optional[int] = None) -> float:
+        uid = self._resolve_user_id(user_id)
+        clean_limit = round(max(50.0, float(limit_tl or 600.0)), 2)
+        cur = self.get_store_hours(user_id=uid)
         with self.db.get_connection() as conn:
             conn.execute(
                 """
-                INSERT INTO store_settings (user_id, weekday_hours, weekend_hours)
-                VALUES (?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET weekday_hours = excluded.weekday_hours, weekend_hours = excluded.weekend_hours
+                INSERT INTO store_settings (user_id, weekday_hours, weekend_hours, cash_drawer_limit_tl)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET cash_drawer_limit_tl = excluded.cash_drawer_limit_tl
                 """,
-                (uid, weekday.strip(), weekend.strip()),
+                (uid, cur["weekday"], cur["weekend"], clean_limit),
             )
-        if self.firestore_db:
-            try:
-                doc_id = f"u{uid}"
-                self.firestore_db.collection("store_settings").document(doc_id).set({
-                    "user_id": uid,
-                    "weekday_hours": weekday.strip(),
-                    "weekend_hours": weekend.strip(),
-                })
-            except Exception:
-                pass
+        self._sync_doc_to_cloud(
+            "store_settings",
+            f"u{uid}",
+            {
+                "user_id": uid,
+                "weekday_hours": cur["weekday"],
+                "weekend_hours": cur["weekend"],
+                "cash_drawer_limit_tl": clean_limit,
+            },
+        )
+        return clean_limit
+
+    def save_store_hours(self, weekday: str, weekend: str, user_id: Optional[int] = None, cash_drawer_limit_tl: Optional[float] = None) -> bool:
+        uid = self._resolve_user_id(user_id)
+        cur_limit = round(max(50.0, float(cash_drawer_limit_tl)), 2) if cash_drawer_limit_tl is not None else self.get_cash_drawer_limit(user_id=uid)
+        with self.db.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO store_settings (user_id, weekday_hours, weekend_hours, cash_drawer_limit_tl)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    weekday_hours = excluded.weekday_hours,
+                    weekend_hours = excluded.weekend_hours,
+                    cash_drawer_limit_tl = excluded.cash_drawer_limit_tl
+                """,
+                (uid, weekday.strip(), weekend.strip(), cur_limit),
+            )
+        self._sync_doc_to_cloud(
+            "store_settings",
+            f"u{uid}",
+            {
+                "user_id": uid,
+                "weekday_hours": weekday.strip(),
+                "weekend_hours": weekend.strip(),
+                "cash_drawer_limit_tl": cur_limit,
+            },
+        )
         return True
 
     def save_gemini_key(self, api_key: str) -> bool:

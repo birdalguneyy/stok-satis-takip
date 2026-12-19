@@ -1,0 +1,170 @@
+from __future__ import annotations
+
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from app.services.tapo_camera_service import TapoGuardianEngine
+from app.services.vision_pipeline import (
+    PTZZoneTracker,
+    StaffReIDBank,
+    configure_hardware_acceleration,
+    detect_bags_in_frame,
+    extract_person_embedding,
+)
+
+
+def _make_person_crop(bgr_top, bgr_bottom):
+    img = np.zeros((100, 50, 3), dtype=np.uint8)
+    img[:50, :] = bgr_top
+    img[50:, :] = bgr_bottom
+    return img
+
+
+class TapoGuardianV2Tests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="tapo_v2_test_"))
+        self.alerts = []
+        self.engine = TapoGuardianEngine(
+            storage_dir=self.tmpdir,
+            on_theft_alert=lambda ev: self.alerts.append(ev),
+        )
+        # Keep unit tests silent
+        self.engine.update_config({"audible_alarm_enabled": False})
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_hardware_accel_info(self) -> None:
+        info = configure_hardware_acceleration()
+        self.assertIn("opencv_version", info)
+        self.assertIn(info["backend"], ("cpu", "opencl", "cuda"))
+
+    def test_staff_reid_enroll_match_and_persist(self) -> None:
+        staff_crop = _make_person_crop((20, 180, 20), (40, 40, 40))  # green shirt, dark pants
+        other_crop = _make_person_crop((200, 20, 20), (220, 220, 220))  # blue shirt, light pants
+
+        ok, msg, prof = self.engine.enroll_staff_from_bgr(name="Ahmet", crop_bgr=staff_crop, role="kasiyer")
+        self.assertTrue(ok, msg)
+        self.assertIsNotNone(prof)
+
+        # Reload bank from disk
+        bank2 = StaffReIDBank(self.tmpdir / "staff_profiles.json", similarity_threshold=0.80)
+        emb_same = extract_person_embedding(_make_person_crop((22, 175, 22), (42, 42, 42)))
+        emb_diff = extract_person_embedding(other_crop)
+
+        m_same, s_same = bank2.match(emb_same, auto_adapt=False)
+        m_diff, s_diff = bank2.match(emb_diff, auto_adapt=False)
+
+        self.assertIsNotNone(m_same)
+        self.assertEqual(m_same["name"], "Ahmet")
+        self.assertGreater(s_same, 0.85)
+        self.assertIsNone(m_diff)
+        self.assertLess(s_diff, 0.80)
+
+        self.assertTrue(self.engine.delete_staff(prof["id"]))
+        self.assertEqual(len(self.engine.list_staff()), 0)
+
+    def test_ptz_tracker_detects_pan_and_transforms_zone(self) -> None:
+        rng = np.random.default_rng(42)
+        base = rng.integers(30, 220, size=(180, 320), dtype=np.uint8)
+        tracker = PTZZoneTracker(pan_shift_px_threshold=4.0)
+
+        st0 = tracker.update(base, now_epoch=1.0)
+        self.assertFalse(st0["is_panning"])
+
+        # Shift scene by 20 px right to simulate camera pan
+        shifted = np.roll(base, shift=20, axis=1)
+        st1 = tracker.update(shifted, now_epoch=1.2)
+        self.assertTrue(st1["is_panning"])
+
+        # Settle for 3 frames
+        for i in range(3):
+            st_settle = tracker.update(shifted, now_epoch=1.4 + i * 0.2)
+        self.assertFalse(st_settle["is_panning"])
+
+        zone = {"id": "raf-1", "x": 0.10, "y": 0.20, "w": 0.30, "h": 0.40}
+        adj = tracker.transform_zone(zone, 320, 180)
+        self.assertGreater(adj["x"], zone["x"])
+
+    def test_bag_detection_finds_white_bag(self) -> None:
+        frame = np.full((180, 320, 3), 40, dtype=np.uint8)
+        # Draw a bright white shopping bag rectangle
+        frame[80:115, 120:148] = (240, 240, 240)
+        bags = detect_bags_in_frame(frame)
+        self.assertGreaterEqual(len(bags), 1)
+
+    def test_system_opened_notification(self) -> None:
+        ev = self.engine.record_system_opened(opened_at="2026-12-19 08:45:12", device_name="Kasa PC")
+        self.assertEqual(ev["kind"], "system_started")
+        self.assertIn("08:45", ev["summary"])
+        self.assertEqual(len(self.alerts), 1)
+        self.assertEqual(self.alerts[0]["kind"], "system_started")
+
+    def test_unpaid_exit_alarm_and_sale_matching(self) -> None:
+        # 1) Unpaid exit triggers alarm event & callback
+        al = self.engine.trigger_unpaid_exit_alarm(
+            reason="Test fişsiz çıkış",
+            carrying_bag=True,
+            shelf_ids=["raf-mama-ana"],
+            now_epoch=1000.0,
+        )
+        self.assertEqual(al["kind"], "unpaid_exit_alarm")
+        self.assertTrue(any(a["kind"] == "unpaid_exit_alarm" for a in self.alerts))
+
+        # 2) Shelf pickup matched accurately by sale
+        self.engine.register_shelf_depletion(
+            shelf_id="raf-mama-ana",
+            shelf_name="Ana Raf",
+            depletion_score=22.0,
+            now_epoch=1010.0,
+        )
+        res = self.engine.notify_sale(
+            sale_id=99,
+            receipt_no="FIS-99",
+            customer_name="Ayşe Yılmaz",
+            total_amount=450.0,
+            items_summary="Kedi Maması 2kg x1",
+            now_epoch=1050.0,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["matched_pickups"], 1)
+
+        stats = self.engine.get_daily_stats()
+        self.assertGreaterEqual(stats["unpaid_alarms"], 1)
+        self.assertGreaterEqual(stats["matched_sales"], 1)
+        self.assertGreaterEqual(stats["shelf_pickups"], 1)
+
+    def test_cleanup_old_recordings(self) -> None:
+        old_dir = self.tmpdir / "2020-01-01"
+        new_dir = self.tmpdir / "2026-12-19"
+        old_dir.mkdir(parents=True, exist_ok=True)
+        new_dir.mkdir(parents=True, exist_ok=True)
+        (old_dir / "old.jpg").write_bytes(b"x")
+        (new_dir / "new.jpg").write_bytes(b"y")
+
+        removed = self.engine.cleanup_old_recordings(now_epoch=9999999999.0)
+        self.assertGreaterEqual(removed, 1)
+        self.assertFalse(old_dir.exists())
+        self.assertTrue(new_dir.exists())
+
+    def test_config_persists_new_zones_and_flags(self) -> None:
+        ok, _, cfg = self.engine.update_config({
+            "outside_zone": {"id": "dis", "name": "Dış Kısım", "x": 0.80, "y": 0.10, "w": 0.20, "h": 0.80},
+            "floor_zone": {"id": "zemin", "name": "Zemin", "x": 0.05, "y": 0.60, "w": 0.60, "h": 0.35},
+            "ptz_auto_update_enabled": True,
+            "bag_tracking_enabled": True,
+            "door_line_x": 0.72,
+            "outside_side": "right",
+        })
+        self.assertTrue(ok)
+        self.assertEqual(cfg["outside_zone"]["name"], "Dış Kısım")
+        self.assertEqual(cfg["floor_zone"]["name"], "Zemin")
+        self.assertAlmostEqual(cfg["door_line_x"], 0.72, places=2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -132,6 +132,10 @@ def _ensure_security_infrastructure(conn) -> None:
         ("midday_upper_drawer_cash", "REAL"),
         ("midday_closing_note", "TEXT"),
         ("midday_snoozed_until", "TEXT"),
+        # Gün içi 600 ₺ limit aşımında alt çekmeceye aktarılan bütün paralar
+        ("intraday_lower_drawer_cash", "REAL NOT NULL DEFAULT 0"),
+        ("drawer_transfers_json", "TEXT"),
+        ("drawer_limit_snoozed_until", "TEXT"),
     ):
         _ensure_column(conn, "cash_days", col, col_def)
 
@@ -804,12 +808,14 @@ def _run_migrations_inner(db: Database, schema_sql: str) -> None:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS store_settings (
-                    user_id         INTEGER PRIMARY KEY,
-                    weekday_hours   TEXT,
-                    weekend_hours   TEXT
+                    user_id                 INTEGER PRIMARY KEY,
+                    weekday_hours           TEXT,
+                    weekend_hours           TEXT,
+                    cash_drawer_limit_tl    REAL NOT NULL DEFAULT 600
                 )
                 """
             )
+            _ensure_column(conn, "store_settings", "cash_drawer_limit_tl", "REAL NOT NULL DEFAULT 600")
 
             # Ensure farm tables exist
             conn.execute(

@@ -1,0 +1,1464 @@
+"""Tapo TC71 (ve C200/C210/ONVIF RTSP ailesi) Yerel Ağ Güvenlik Kamerası,
+Bilgisayara MP4/Anlık Görüntü Kaydedici, Fiş-Müşteri Eşleştirici ve
+Raf Ürün Eksilmesi + Müşteri Çıkışı Sonrası 5 Dakika Fişsiz Çıkış (Hırsızlık) Uyarı Servisi.
+
+Güvenlik Kuralları:
+- RTSP akışı YALNIZCA yerel ağ (LAN: 192.168.x.x / 10.x.x.x / 172.16-31.x.x / localhost) üzerinden bağlanır.
+- Kamera kullanıcı adı / şifresi kaynak koda asla gömülmez ve API yanıtlarında düz metin döndürülmez.
+- Video dosyaları (.mp4) ve kareler (.jpg) yalnızca mağaza bilgisayarında yerel klasöre kaydedilir;
+  Render veya Firestore'a ikili video verisi yüklenmez (0 bulut bant genişliği).
+- Raftan ürün eksilmesi stoktan otomatik düşmez; müşteri çıkışından itibaren 5 dakika içinde
+  fiş kesilmezse Patron'a inceleme/hırsızlık uyarısı bildirimi gönderir.
+"""
+
+from __future__ import annotations
+
+import collections
+import json
+import logging
+import os
+import re
+import shutil
+import threading
+import time
+import urllib.parse
+import uuid
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from app.config import DATA_DIR, TURKEY_TZ, get_turkey_now, get_turkey_now_str
+from app.services.vision_pipeline import (
+    PTZZoneTracker,
+    PersonAndBagTracker,
+    StaffReIDBank,
+    configure_hardware_acceleration,
+    extract_person_embedding,
+)
+
+logger = logging.getLogger(__name__)
+
+_LAN_HOST_RE = re.compile(
+    r"^(192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
+    r"172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|127\.0\.0\.1|localhost|[a-z0-9.-]+\.local)$",
+    re.IGNORECASE,
+)
+
+DEFAULT_SHELF_ZONES: List[Dict[str, Any]] = [
+    {
+        "id": "raf-mama-ana",
+        "name": "Ana Mama & Ürün Rafı",
+        "x": 0.06,
+        "y": 0.14,
+        "w": 0.54,
+        "h": 0.68,
+    }
+]
+
+DEFAULT_EXIT_ZONE: Dict[str, Any] = {
+    "id": "kapi-cikis",
+    "name": "Mağaza Çıkış Kapısı",
+    "x": 0.66,
+    "y": 0.08,
+    "w": 0.30,
+    "h": 0.82,
+}
+
+DEFAULT_OUTSIDE_ZONE: Dict[str, Any] = {
+    "id": "dis-kisim",
+    "name": "Kapı Dış Kısım",
+    "x": 0.78,
+    "y": 0.12,
+    "w": 0.22,
+    "h": 0.76,
+}
+
+DEFAULT_FLOOR_ZONE: Dict[str, Any] = {
+    "id": "zemin-alani",
+    "name": "Mağaza Zemin Alanı",
+    "x": 0.10,
+    "y": 0.56,
+    "w": 0.58,
+    "h": 0.40,
+}
+
+
+def trigger_bip_bip_alarm(repeat: int = 2, freq_hz: int = 1850, duration_ms: int = 180, pause_ms: int = 110) -> bool:
+    """Ödemesiz / fişsiz çıkış veya hırsızlık anında arka planda 'bip bip' sesli alarm çalar."""
+    def _run_beep() -> None:
+        try:
+            import winsound
+            for i in range(max(1, min(6, int(repeat)))):
+                winsound.Beep(int(freq_hz), int(duration_ms))
+                if i < repeat - 1:
+                    time.sleep(pause_ms / 1000.0)
+        except Exception:
+            try:
+                # Yedek konsol zili
+                print("\a\a", end="", flush=True)
+            except Exception:
+                pass
+
+    try:
+        t = threading.Thread(target=_run_beep, name="TapoBipBipAlarm", daemon=True)
+        t.start()
+        return True
+    except Exception:
+        return False
+
+
+def is_valid_lan_camera_host(host: str) -> bool:
+    clean = str(host or "").strip()
+    if not clean:
+        return False
+    return bool(_LAN_HOST_RE.match(clean))
+
+
+def build_tapo_rtsp_url(
+    *,
+    host: str,
+    username: str = "",
+    password: str = "",
+    rtsp_port: int = 554,
+    stream_path: str = "/stream1",
+) -> str:
+    clean_host = str(host or "").strip()
+    if not is_valid_lan_camera_host(clean_host):
+        raise ValueError("Güvenlik politikası: Tapo kamera adresi yalnızca yerel ağ (LAN IP) olabilir.")
+    port = max(1, min(65535, int(rtsp_port or 554)))
+    path = "/" + str(stream_path or "/stream1").strip().lstrip("/")
+    user_enc = urllib.parse.quote(str(username or "").strip(), safe="")
+    pass_enc = urllib.parse.quote(str(password or ""), safe="")
+    auth_part = f"{user_enc}:{pass_enc}@" if user_enc else ""
+    return f"rtsp://{auth_part}{clean_host}:{port}{path}"
+
+
+class TapoGuardianEngine:
+    """Tapo TC71 RTSP yerel kayıt, müşteri-fiş eşleştirme ve raf ürün eksilmesi takip motoru."""
+
+    def __init__(
+        self,
+        *,
+        storage_dir: Optional[Path] = None,
+        on_theft_alert: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> None:
+        self.storage_dir = Path(storage_dir) if storage_dir else (DATA_DIR / "camera_recordings")
+        self.storage_dir.mkdir(parents=True, exist_ok=True)
+        self.config_path = self.storage_dir / "tapo_tc71_config.json"
+        self.events_path = self.storage_dir / "tapo_tc71_events.json"
+        self.staff_profiles_path = self.storage_dir / "staff_profiles.json"
+        self.on_theft_alert = on_theft_alert
+
+        self._lock = threading.RLock()
+        self._hw_info: Dict[str, Any] = configure_hardware_acceleration()
+        self._config: Dict[str, Any] = self._load_config()
+        self._events: List[Dict[str, Any]] = self._load_events()
+        self._pending_pickups: List[Dict[str, Any]] = [
+            e for e in self._events
+            if e.get("kind") == "shelf_pickup" and e.get("status") in ("waiting_customer_exit", "waiting_receipt")
+        ]
+        self._recent_sales: List[Dict[str, Any]] = []
+
+        self._staff_bank = StaffReIDBank(
+            self.staff_profiles_path,
+            similarity_threshold=float(self._config.get("staff_match_threshold") or 0.80),
+        )
+        self._ptz_tracker = PTZZoneTracker()
+        self._person_tracker = PersonAndBagTracker(
+            staff_bank=self._staff_bank,
+            door_line_x_norm=float(self._config.get("door_line_x") or 0.66),
+            outside_side=str(self._config.get("outside_side") or "right"),
+        )
+
+        self._worker_thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+        self._connected = False
+        self._last_frame_at: Optional[str] = None
+        self._last_error: Optional[str] = None
+        self._latest_jpeg: Optional[bytes] = None
+        self._latest_frame_bgr: Any = None
+        self._active_motion_session: Optional[Dict[str, Any]] = None
+        self._last_alarm_beep_epoch: float = 0.0
+        self._last_cleanup_epoch: float = 0.0
+
+        # Shelf ROI tracking state (zone_id -> dict)
+        self._shelf_states: Dict[str, Dict[str, Any]] = {}
+        self._prev_gray_small: Any = None
+
+    def _default_config(self) -> Dict[str, Any]:
+        return {
+            "enabled": False,
+            "camera_model": "Tapo TC71",
+            "camera_name": "Tapo TC71 Mağaza Güvenlik Kamerası",
+            "host": "",
+            "rtsp_port": 554,
+            "username": "",
+            "password": "",
+            "record_stream": "/stream1",
+            "analysis_stream": "/stream2",
+            "record_to_pc": True,
+            "motion_detection_enabled": True,
+            "shelf_guard_enabled": True,
+            "customer_counting_enabled": True,
+            "bag_tracking_enabled": True,
+            "ptz_auto_update_enabled": True,
+            "staff_exclusion_enabled": True,
+            "audible_alarm_enabled": True,
+            "unpaid_exit_instant_alarm": True,
+            "unbilled_alert_minutes": 5.0,
+            "sale_match_window_seconds": 300.0,
+            "staff_match_threshold": 0.80,
+            "door_line_x": 0.66,
+            "outside_side": "right",
+            "bag_hsv_low": [0, 0, 195],
+            "bag_hsv_high": [179, 58, 255],
+            "shelf_depletion_threshold": 14.0,
+            "motion_pixel_threshold": 18.0,
+            "max_storage_days": 14,
+            "shelf_zones": list(DEFAULT_SHELF_ZONES),
+            "exit_zone": dict(DEFAULT_EXIT_ZONE),
+            "outside_zone": dict(DEFAULT_OUTSIDE_ZONE),
+            "floor_zone": dict(DEFAULT_FLOOR_ZONE),
+            "updated_at": get_turkey_now_str(),
+        }
+
+    def _load_config(self) -> Dict[str, Any]:
+        cfg = self._default_config()
+        if self.config_path.exists():
+            try:
+                loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cfg.update(loaded)
+            except Exception as exc:
+                logger.warning("Tapo kamera yapılandırması okunamadı: %s", exc)
+        return cfg
+
+    def _save_config(self) -> None:
+        try:
+            self.storage_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.config_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._config, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.config_path)
+        except Exception as exc:
+            logger.warning("Tapo kamera yapılandırması kaydedilemedi: %s", exc)
+
+    def _load_events(self) -> List[Dict[str, Any]]:
+        if not self.events_path.exists():
+            return []
+        try:
+            raw = json.loads(self.events_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return [x for x in raw if isinstance(x, dict)][-300:]
+        except Exception:
+            pass
+        return []
+
+    def _save_events(self) -> None:
+        try:
+            self._events = self._events[-300:]
+            tmp = self.events_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._events, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.events_path)
+        except Exception as exc:
+            logger.debug("Tapo olay günlüğü yazma uyarısı: %s", exc)
+
+    def get_public_config(self) -> Dict[str, Any]:
+        with self._lock:
+            pub = dict(self._config)
+            has_pass = bool(pub.pop("password", ""))
+            pub["has_password"] = has_pass
+            pub["recording_dir"] = str(self.storage_dir.resolve())
+            return pub
+
+    def update_config(self, patch: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
+        if not isinstance(patch, dict):
+            return False, "Geçersiz kamera ayar verisi.", self.get_public_config()
+
+        with self._lock:
+            next_cfg = dict(self._config)
+            if "host" in patch:
+                h = str(patch.get("host") or "").strip()
+                if h and not is_valid_lan_camera_host(h):
+                    return (
+                        False,
+                        "Güvenlik politikası: Tapo TC71 IP adresi yalnızca yerel ağ (örn. 192.168.1.50) olabilir.",
+                        self.get_public_config(),
+                    )
+                next_cfg["host"] = h
+            if "rtsp_port" in patch and patch.get("rtsp_port") is not None:
+                try:
+                    next_cfg["rtsp_port"] = max(1, min(65535, int(patch["rtsp_port"])))
+                except (ValueError, TypeError):
+                    pass
+            if "username" in patch and patch.get("username") is not None:
+                next_cfg["username"] = str(patch["username"]).strip()[:80]
+            if "password" in patch and str(patch.get("password") or "") != "":
+                next_cfg["password"] = str(patch["password"])
+            if patch.get("clear_password"):
+                next_cfg["password"] = ""
+            for str_key in ("camera_model", "camera_name", "record_stream", "analysis_stream"):
+                if str_key in patch and patch.get(str_key):
+                    next_cfg[str_key] = str(patch[str_key]).strip()[:90]
+            for bool_key in (
+                "enabled",
+                "record_to_pc",
+                "motion_detection_enabled",
+                "shelf_guard_enabled",
+                "customer_counting_enabled",
+                "bag_tracking_enabled",
+                "ptz_auto_update_enabled",
+                "staff_exclusion_enabled",
+                "audible_alarm_enabled",
+                "unpaid_exit_instant_alarm",
+            ):
+                if bool_key in patch:
+                    next_cfg[bool_key] = bool(patch[bool_key])
+            if "unbilled_alert_minutes" in patch and patch.get("unbilled_alert_minutes") is not None:
+                try:
+                    next_cfg["unbilled_alert_minutes"] = round(max(0.5, min(60.0, float(patch["unbilled_alert_minutes"]))), 2)
+                except (ValueError, TypeError):
+                    pass
+            if "door_line_x" in patch and patch.get("door_line_x") is not None:
+                try:
+                    next_cfg["door_line_x"] = round(max(0.05, min(0.95, float(patch["door_line_x"]))), 4)
+                    self._person_tracker.door_line_x_norm = next_cfg["door_line_x"]
+                except (ValueError, TypeError):
+                    pass
+            if "outside_side" in patch and patch.get("outside_side") in ("left", "right"):
+                next_cfg["outside_side"] = str(patch["outside_side"])
+                self._person_tracker.outside_side = next_cfg["outside_side"]
+            if "staff_match_threshold" in patch and patch.get("staff_match_threshold") is not None:
+                try:
+                    thr = round(max(0.55, min(0.98, float(patch["staff_match_threshold"]))), 3)
+                    next_cfg["staff_match_threshold"] = thr
+                    self._staff_bank.similarity_threshold = thr
+                except (ValueError, TypeError):
+                    pass
+            if "sale_match_window_seconds" in patch and patch.get("sale_match_window_seconds") is not None:
+                try:
+                    next_cfg["sale_match_window_seconds"] = round(max(30.0, min(1800.0, float(patch["sale_match_window_seconds"]))), 1)
+                except (ValueError, TypeError):
+                    pass
+            if "max_storage_days" in patch and patch.get("max_storage_days") is not None:
+                try:
+                    next_cfg["max_storage_days"] = max(1, min(120, int(patch["max_storage_days"])))
+                except (ValueError, TypeError):
+                    pass
+            for hsv_key in ("bag_hsv_low", "bag_hsv_high"):
+                if isinstance(patch.get(hsv_key), (list, tuple)) and len(patch[hsv_key]) == 3:
+                    try:
+                        next_cfg[hsv_key] = [max(0, min(255, int(v))) for v in patch[hsv_key]]
+                    except (ValueError, TypeError):
+                        pass
+            if "shelf_depletion_threshold" in patch and patch.get("shelf_depletion_threshold") is not None:
+                try:
+                    next_cfg["shelf_depletion_threshold"] = round(max(4.0, min(80.0, float(patch["shelf_depletion_threshold"]))), 2)
+                except (ValueError, TypeError):
+                    pass
+            if isinstance(patch.get("shelf_zones"), list) and patch["shelf_zones"]:
+                cleaned_zones = []
+                for idx, z in enumerate(patch["shelf_zones"][:6]):
+                    if not isinstance(z, dict):
+                        continue
+                    cleaned_zones.append({
+                        "id": str(z.get("id") or f"raf-{idx + 1}")[:40],
+                        "name": str(z.get("name") or f"Raf Bölgesi {idx + 1}")[:60],
+                        "x": max(0.0, min(0.95, float(z.get("x", 0.06)))),
+                        "y": max(0.0, min(0.95, float(z.get("y", 0.14)))),
+                        "w": max(0.05, min(1.0, float(z.get("w", 0.50)))),
+                        "h": max(0.05, min(1.0, float(z.get("h", 0.65)))),
+                    })
+                if cleaned_zones:
+                    next_cfg["shelf_zones"] = cleaned_zones
+            for zone_key, def_name in (("exit_zone", "Mağaza Çıkış Kapısı"), ("outside_zone", "Kapı Dış Kısım"), ("floor_zone", "Mağaza Zemin Alanı")):
+                if isinstance(patch.get(zone_key), dict):
+                    ez = patch[zone_key]
+                    next_cfg[zone_key] = {
+                        "id": str(ez.get("id") or zone_key)[:40],
+                        "name": str(ez.get("name") or def_name)[:60],
+                        "x": max(0.0, min(0.95, float(ez.get("x", 0.66)))),
+                        "y": max(0.0, min(0.95, float(ez.get("y", 0.08)))),
+                        "w": max(0.05, min(1.0, float(ez.get("w", 0.30)))),
+                        "h": max(0.05, min(1.0, float(ez.get("h", 0.82)))),
+                    }
+
+            next_cfg["updated_at"] = get_turkey_now_str()
+            self._config = next_cfg
+            self._save_config()
+
+        if self._config.get("enabled") and self._config.get("host"):
+            self.start_worker()
+        elif not self._config.get("enabled"):
+            self.stop_worker()
+
+        return True, "✅ Tapo TC71 kamera ve raf güvenlik ayarları kaydedildi.", self.get_public_config()
+
+    def get_status(self) -> Dict[str, Any]:
+        with self._lock:
+            host = self._config.get("host") or ""
+            worker_alive = bool(self._worker_thread and self._worker_thread.is_alive())
+            pending_cnt = sum(
+                1 for p in self._pending_pickups
+                if p.get("status") in ("waiting_customer_exit", "waiting_receipt")
+            )
+            alerts_cnt = sum(
+                1 for e in self._events
+                if e.get("status") in ("theft_alert_sent", "unpaid_exit_alarm")
+            )
+            daily = self._compute_daily_stats_locked()
+            return {
+                "ok": True,
+                "camera_model": self._config.get("camera_model") or "Tapo TC71",
+                "camera_name": self._config.get("camera_name") or "Tapo TC71",
+                "configured": bool(host),
+                "enabled": bool(self._config.get("enabled")),
+                "worker_running": worker_alive,
+                "connected": bool(self._connected and worker_alive),
+                "last_frame_at": self._last_frame_at,
+                "last_error": self._last_error,
+                "recording_dir": str(self.storage_dir.resolve()),
+                "pending_shelf_pickups": pending_cnt,
+                "theft_alerts_count": alerts_cnt,
+                "staff_profiles_count": len(self._staff_bank.list_public()),
+                "unbilled_alert_minutes": float(self._config.get("unbilled_alert_minutes") or 5.0),
+                "ptz_status": self._ptz_tracker.status(),
+                "hardware_accel": dict(self._hw_info),
+                "daily_stats": daily,
+                "config": self.get_public_config(),
+            }
+
+    def _compute_daily_stats_locked(self, date_filter: Optional[str] = None) -> Dict[str, Any]:
+        day_s = (str(date_filter).strip()[:10] if date_filter else get_turkey_now_str("%Y-%m-%d"))
+        day_evs = [e for e in self._events if str(e.get("occurred_at") or "")[:10] == day_s]
+        entries = sum(1 for e in day_evs if e.get("kind") == "customer_entry")
+        exits = sum(1 for e in day_evs if e.get("kind") == "customer_exit")
+        staff_seen = sum(1 for e in day_evs if e.get("kind") == "staff_seen")
+        bag_exits = sum(1 for e in day_evs if e.get("kind") in ("customer_exit", "unpaid_exit_alarm") and e.get("carrying_bag"))
+        matched_sales = sum(1 for e in day_evs if e.get("receipt_cut"))
+        unpaid_alarms = sum(1 for e in day_evs if e.get("kind") == "unpaid_exit_alarm" or e.get("status") in ("theft_alert_sent", "unpaid_exit_alarm"))
+        shelf_pickups = sum(1 for e in day_evs if e.get("kind") == "shelf_pickup")
+        return {
+            "date": day_s,
+            "customer_entries": entries,
+            "customer_exits": exits,
+            "current_inside_estimate": max(0, entries - exits),
+            "staff_detections": staff_seen,
+            "bag_exits": bag_exits,
+            "matched_sales": matched_sales,
+            "shelf_pickups": shelf_pickups,
+            "unpaid_alarms": unpaid_alarms,
+        }
+
+    def get_daily_stats(self, date_filter: Optional[str] = None) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "ok": True,
+                **self._compute_daily_stats_locked(date_filter),
+                "ptz_status": self._ptz_tracker.status(),
+                "staff_profiles": self._staff_bank.list_public(),
+                "hardware_accel": dict(self._hw_info),
+            }
+
+    # ------------------------------------------------------------------
+    # ÇALIŞAN ÖĞRENME / YÖNETİMİ
+    # ------------------------------------------------------------------
+    def list_staff(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return self._staff_bank.list_public()
+
+    def enroll_staff_from_bgr(
+        self,
+        *,
+        name: str,
+        crop_bgr: Any,
+        role: str = "personel",
+        staff_id: Optional[str] = None,
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        with self._lock:
+            prof = self._staff_bank.enroll(
+                name=name,
+                crop_bgr=crop_bgr,
+                role=role,
+                timestamp=get_turkey_now_str(),
+                staff_id=staff_id,
+            )
+            if not prof:
+                return False, "Çalışan görüntüsünden yeterli özellik çıkarılamadı.", None
+            return True, f"✅ '{prof['name']}' çalışan profili öğrenildi ({prof['samples']} örnek).", prof
+
+    def enroll_staff_from_track(
+        self,
+        *,
+        name: str,
+        track_id: int,
+        role: str = "personel",
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        with self._lock:
+            tr = self._person_tracker.get_track(int(track_id))
+            if tr is None or tr.embedding is None:
+                return False, "Belirtilen kişi izi (track) aktif değil.", None
+            prof = self._staff_bank.enroll(
+                name=name,
+                embedding=tr.embedding,
+                role=role,
+                timestamp=get_turkey_now_str(),
+            )
+            if not prof:
+                return False, "Çalışan profili kaydedilemedi.", None
+            tr.is_staff = True
+            tr.staff_id = prof["id"]
+            tr.staff_name = prof["name"]
+            return True, f"✅ Track #{track_id} '{prof['name']}' olarak öğrenildi ve müşteri sayımından çıkarıldı.", prof
+
+    def enroll_staff_from_jpeg(
+        self,
+        *,
+        name: str,
+        jpeg_bytes: bytes,
+        role: str = "personel",
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        import cv2
+        import numpy as np
+        arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return False, "Geçersiz JPEG görseli.", None
+        return self.enroll_staff_from_bgr(name=name, crop_bgr=img, role=role)
+
+    def delete_staff(self, staff_id: str) -> bool:
+        with self._lock:
+            return self._staff_bank.delete(staff_id)
+
+    def recalibrate_ptz(self) -> Dict[str, Any]:
+        """Oynar başlıklı kamera yeni konuma getirildiğinde referans kareyi hemen günceller."""
+        import cv2
+        with self._lock:
+            if self._latest_frame_bgr is not None:
+                small = cv2.resize(self._latest_frame_bgr, (320, 180))
+                gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                gray_blur = cv2.GaussianBlur(gray, (5, 5), 0)
+                self._ptz_tracker.reset_reference(gray_blur)
+                self._init_shelf_baselines(gray_blur, self._latest_jpeg)
+                self._prev_gray_small = gray_blur
+                return {"ok": True, "message": "✅ Kamera referans açısı ve tüm bölgeler güncellendi.", "ptz_status": self._ptz_tracker.status()}
+            return {"ok": False, "message": "Henüz canlı görüntü karesi yok; bağlantı kurulunca otomatik kalibre edilecek."}
+
+    def record_system_opened(self, *, opened_at: Optional[str] = None, device_name: str = "Mağaza PC") -> Dict[str, Any]:
+        """Çalışan PC'yi veya uygulamayı açtığında kayıt altına alır ve patrona bildirim yayar."""
+        occ_str = opened_at or get_turkey_now_str()
+        hhmm = occ_str.split(" ")[1][:5] if " " in occ_str else occ_str
+        ev = {
+            "id": f"sys_open_{uuid.uuid4().hex[:10]}",
+            "event_uuid": str(uuid.uuid4()),
+            "kind": "system_started",
+            "camera_model": self._config.get("camera_model") or "Tapo TC71",
+            "device_name": str(device_name or "Mağaza PC")[:80],
+            "occurred_at": occ_str,
+            "epoch": time.time(),
+            "status": "system_opened",
+            "summary": f"🟢 Sistem / Uygulama Açıldı — {device_name} saat {hhmm} itibarıyla çalışıyor.",
+        }
+        with self._lock:
+            self._events.append(ev)
+            self._save_events()
+        if callable(self.on_theft_alert):
+            try:
+                self.on_theft_alert(ev)
+            except Exception as exc:
+                logger.debug("Sistem açılış bildirimi callback uyarısı: %s", exc)
+        return ev
+
+    def cleanup_old_recordings(self, *, now_epoch: Optional[float] = None) -> int:
+        """max_storage_days süresini aşan günlük video/snapshot klasörlerini temizler."""
+        ts = float(now_epoch if now_epoch is not None else time.time())
+        if (ts - self._last_cleanup_epoch) < 3600.0:
+            return 0
+        self._last_cleanup_epoch = ts
+        days = int(self._config.get("max_storage_days") or 14)
+        cutoff = (get_turkey_now() - timedelta(days=days)).strftime("%Y-%m-%d")
+        removed = 0
+        try:
+            for child in self.storage_dir.iterdir():
+                if child.is_dir() and re.match(r"^\d{4}-\d{2}-\d{2}$", child.name) and child.name < cutoff:
+                    shutil.rmtree(child, ignore_errors=True)
+                    removed += 1
+        except Exception:
+            pass
+        return removed
+
+    def list_events(self, limit: int = 60, date_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+        self.evaluate_pending_pickups()
+        with self._lock:
+            items = list(self._events)
+            if date_filter and len(str(date_filter).strip()) >= 10:
+                df = str(date_filter).strip()[:10]
+                items = [e for e in items if str(e.get("occurred_at") or "")[:10] == df]
+            items.sort(key=lambda x: str(x.get("occurred_at") or ""), reverse=True)
+            return items[: max(1, min(int(limit or 60), 200))]
+
+    def _day_folder(self, dt_str: Optional[str] = None) -> Path:
+        day_s = (dt_str or get_turkey_now_str("%Y-%m-%d"))[:10]
+        folder = self.storage_dir / day_s
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def _save_snapshot_bytes(self, jpeg_bytes: Optional[bytes], prefix: str, dt_str: Optional[str] = None) -> Optional[str]:
+        if not jpeg_bytes:
+            return None
+        now_s = dt_str or get_turkey_now_str()
+        hhmmss = now_s.replace("T", " ").split(" ")[1].replace(":", "")[:6] if " " in now_s.replace("T", " ") else "000000"
+        folder = self._day_folder(now_s)
+        fname = f"{prefix}_{hhmmss}_{uuid.uuid4().hex[:6]}.jpg"
+        fpath = folder / fname
+        try:
+            fpath.write_bytes(jpeg_bytes)
+            return f"{folder.name}/{fname}"
+        except Exception:
+            return None
+
+    # ------------------------------------------------------------------
+    # FİŞ KESİLDİĞİNDE MÜŞTERİ GÖRÜNTÜSÜNÜ ETİKETLE VE RAF SAYACINI EŞLEŞTİR
+    # ------------------------------------------------------------------
+    def notify_sale(
+        self,
+        *,
+        sale_id: Any,
+        receipt_no: Optional[str] = None,
+        customer_name: Optional[str] = None,
+        total_amount: float = 0.0,
+        payment_method: str = "nakit",
+        items_summary: str = "",
+        sold_at: Optional[str] = None,
+        now_epoch: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        ts = float(now_epoch if now_epoch is not None else time.time())
+        sold_str = sold_at or get_turkey_now_str()
+        cust_display = (str(customer_name or "").strip() or "Mağaza Müşterisi")
+        rec_no = str(receipt_no or f"#{sale_id}")
+
+        with self._lock:
+            snap_rel = self._save_snapshot_bytes(self._latest_jpeg, f"fis_{sale_id}", sold_str)
+            sale_info = {
+                "sale_id": sale_id,
+                "receipt_no": rec_no,
+                "customer_name": cust_display,
+                "total_amount": round(float(total_amount or 0.0), 2),
+                "payment_method": payment_method,
+                "items_summary": items_summary,
+                "sold_at": sold_str,
+                "epoch": ts,
+                "snapshot_rel": snap_rel,
+            }
+            self._recent_sales.append(sale_info)
+            self._recent_sales = self._recent_sales[-100:]
+
+            # 1) Aktif/son satış eşleştirme penceresi içindeki en yakın fişsiz müşteri giriş/hareket olayını eşleştir
+            win_sec = float(self._config.get("sale_match_window_seconds") or 300.0)
+            best_ev: Optional[Dict[str, Any]] = None
+            best_delta = float("inf")
+            for ev in reversed(self._events):
+                if ev.get("kind") in ("customer_entry", "customer_exit", "motion_customer") and not ev.get("receipt_cut"):
+                    ev_ep = float(ev.get("epoch") or 0.0)
+                    delta = abs(ts - ev_ep)
+                    if delta <= win_sec and delta < best_delta:
+                        # Aktif veya raf teması olan olaylara öncelik ver
+                        weighted = delta * (0.65 if ev.get("kind") == "customer_entry" else 1.0)
+                        if weighted < best_delta:
+                            best_delta = weighted
+                            best_ev = ev
+            matched_motion = False
+            match_conf = 0.0
+            if best_ev is not None:
+                raw_delta = abs(ts - float(best_ev.get("epoch") or ts))
+                match_conf = round(max(0.35, min(0.99, 1.0 - (raw_delta / max(1.0, win_sec)) * 0.6)), 2)
+                best_ev["receipt_cut"] = True
+                best_ev["linked_sale_id"] = sale_id
+                best_ev["receipt_no"] = rec_no
+                best_ev["customer_name"] = cust_display
+                best_ev["sale_amount"] = sale_info["total_amount"]
+                best_ev["payment_method"] = payment_method
+                best_ev["items_summary"] = items_summary
+                best_ev["match_confidence"] = match_conf
+                if snap_rel and not best_ev.get("sale_snapshot_rel"):
+                    best_ev["sale_snapshot_rel"] = snap_rel
+                if not best_ev.get("clip_rel") and (self._active_motion_session or {}).get("clip_rel"):
+                    best_ev["clip_rel"] = (self._active_motion_session or {}).get("clip_rel")
+                matched_motion = True
+
+            # Aktif müşteri izlerini ödendi olarak işaretle (kapıdan çıkarken bip bip çalmasın)
+            paid_tracks = self._person_tracker.mark_active_customers_paid()
+
+            # 2) Fiş için doğrudan kamera-fiş kaydı da oluştur (hangi fiş hangi müşteriye ait görünsün)
+            if not matched_motion:
+                self._events.append({
+                    "id": f"cam_sale_{uuid.uuid4().hex[:10]}",
+                    "kind": "sale_tagged",
+                    "occurred_at": sold_str,
+                    "epoch": ts,
+                    "camera_model": self._config.get("camera_model") or "Tapo TC71",
+                    "receipt_cut": True,
+                    "linked_sale_id": sale_id,
+                    "receipt_no": rec_no,
+                    "customer_name": cust_display,
+                    "sale_amount": sale_info["total_amount"],
+                    "payment_method": payment_method,
+                    "items_summary": items_summary,
+                    "snapshot_rel": snap_rel,
+                    "sale_snapshot_rel": snap_rel,
+                    "clip_rel": (self._active_motion_session or {}).get("clip_rel"),
+                    "match_confidence": 0.90 if snap_rel else 0.70,
+                    "status": "matched_sale",
+                    "summary": f"🧾 Fiş Kesildi ({rec_no}) — Müşteri: {cust_display} · {sale_info['total_amount']:.2f} ₺",
+                })
+
+            # 3) Bekleyen raf ürün alımlarını ('waiting_customer_exit' veya 'waiting_receipt') zaman penceresine göre eşleştir!
+            matched_pickups = 0
+            for pk in self._pending_pickups:
+                if pk.get("status") in ("waiting_customer_exit", "waiting_receipt"):
+                    pk_ep = float(pk.get("epoch") or 0.0)
+                    if pk_ep > 0 and (ts - pk_ep) > max(win_sec * 2.0, 900.0):
+                        continue
+                    pk["status"] = "matched_sale"
+                    pk["receipt_cut"] = True
+                    pk["linked_sale_id"] = sale_id
+                    pk["receipt_no"] = rec_no
+                    pk["customer_name"] = cust_display
+                    pk["sale_amount"] = sale_info["total_amount"]
+                    pk["items_summary"] = items_summary
+                    pk["matched_at"] = sold_str
+                    pk["match_confidence"] = round(
+                        max(0.45, min(0.99, 1.0 - max(0.0, ts - pk_ep) / max(1.0, win_sec * 2.0) * 0.5)),
+                        2,
+                    )
+                    if snap_rel:
+                        pk["sale_snapshot_rel"] = snap_rel
+                    pk["summary"] = (
+                        f"✅ Raf Ürün Alımı Fiş ile Eşleşti ({pk.get('shelf_name')}) — "
+                        f"Fiş: {rec_no} · Müşteri: {cust_display} ({sale_info['total_amount']:.2f} ₺)"
+                    )
+                    matched_pickups += 1
+
+            self._pending_pickups = [
+                p for p in self._pending_pickups
+                if p.get("status") in ("waiting_customer_exit", "waiting_receipt")
+            ]
+            self._save_events()
+
+        return {
+            "ok": True,
+            "matched_pickups": matched_pickups,
+            "matched_motion": matched_motion,
+            "paid_tracks": paid_tracks,
+            "match_confidence": match_conf,
+            "snapshot_rel": snap_rel,
+        }
+
+    # ------------------------------------------------------------------
+    # RAF ÜRÜN EKSİLMESİ -> MÜŞTERİ ÇIKIŞI -> 5 DK FİŞ KONTROLÜ DEVRE MOTORU
+    # ------------------------------------------------------------------
+    def register_shelf_depletion(
+        self,
+        *,
+        shelf_id: str,
+        shelf_name: str,
+        depletion_score: float,
+        before_jpeg: Optional[bytes] = None,
+        after_jpeg: Optional[bytes] = None,
+        clip_rel: Optional[str] = None,
+        occurred_at: Optional[str] = None,
+        now_epoch: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Raftan ürün alındığında (ve raftan eksildiğinde) müşteri çıkana kadar bekleyen kayıt açar."""
+        ts = float(now_epoch if now_epoch is not None else time.time())
+        occ_str = occurred_at or get_turkey_now_str()
+        with self._lock:
+            before_rel = self._save_snapshot_bytes(before_jpeg, f"raf_once_{shelf_id}", occ_str)
+            after_rel = self._save_snapshot_bytes(after_jpeg, f"raf_sonra_{shelf_id}", occ_str)
+            ev = {
+                "id": f"pickup_{uuid.uuid4().hex[:10]}",
+                "event_uuid": str(uuid.uuid4()),
+                "kind": "shelf_pickup",
+                "camera_model": self._config.get("camera_model") or "Tapo TC71",
+                "shelf_id": shelf_id,
+                "shelf_name": shelf_name,
+                "depletion_score": round(float(depletion_score), 2),
+                "confidence_score": round(min(0.98, max(0.55, float(depletion_score) / 35.0)), 2),
+                "occurred_at": occ_str,
+                "epoch": ts,
+                "customer_exited_at": None,
+                "customer_exit_epoch": None,
+                "alert_deadline_epoch": None,
+                "receipt_cut": False,
+                "linked_sale_id": None,
+                "receipt_no": None,
+                "customer_name": None,
+                "before_snapshot_rel": before_rel,
+                "after_snapshot_rel": after_rel,
+                "clip_rel": clip_rel or (self._active_motion_session or {}).get("clip_rel"),
+                "status": "waiting_customer_exit",
+                "summary": f"📦 Raftan Ürün Alındı ({shelf_name}) — Müşteri çıkışı ve fiş kesimi bekleniyor...",
+            }
+            self._events.append(ev)
+            self._pending_pickups.append(ev)
+            self._save_events()
+            return ev
+
+    def register_customer_exit(
+        self,
+        *,
+        exited_at: Optional[str] = None,
+        now_epoch: Optional[float] = None,
+        exit_jpeg: Optional[bytes] = None,
+    ) -> int:
+        """Müşteri çıkış kapısından çıktığında bekleyen raf alımları için 5 dakikalık fiş sayacını başlatır."""
+        ts = float(now_epoch if now_epoch is not None else time.time())
+        exit_str = exited_at or get_turkey_now_str()
+        wait_sec = float(self._config.get("unbilled_alert_minutes") or 5.0) * 60.0
+        transitioned = 0
+        with self._lock:
+            exit_rel = self._save_snapshot_bytes(exit_jpeg, "cikis", exit_str) if exit_jpeg else None
+            for pk in self._pending_pickups:
+                if pk.get("status") == "waiting_customer_exit":
+                    pk["status"] = "waiting_receipt"
+                    pk["customer_exited_at"] = exit_str
+                    pk["customer_exit_epoch"] = ts
+                    pk["alert_deadline_epoch"] = ts + wait_sec
+                    if exit_rel:
+                        pk["exit_snapshot_rel"] = exit_rel
+                    mins_txt = int(round(wait_sec / 60.0))
+                    pk["summary"] = (
+                        f"🚪 Müşteri Çıktı ({pk.get('shelf_name')}) — "
+                        f"{mins_txt} dk içinde fiş kesilmezse hırsızlık uyarısı gönderilecek."
+                    )
+                    transitioned += 1
+            if transitioned:
+                self._save_events()
+        return transitioned
+
+    def evaluate_pending_pickups(self, *, now_epoch: Optional[float] = None) -> List[Dict[str, Any]]:
+        """Müşteri çıkışından itibaren 5 dakika geçtiği halde fiş kesilmemiş raf eksilmeleri için
+        hırsızlık/fişsiz çıkış uyarısı üretir."""
+        ts = float(now_epoch if now_epoch is not None else time.time())
+        wait_min = float(self._config.get("unbilled_alert_minutes") or 5.0)
+        triggered: List[Dict[str, Any]] = []
+
+        with self._lock:
+            for pk in list(self._pending_pickups):
+                st = pk.get("status")
+                # Eğer kapı bölgesi tetiklenmeden mağaza 3 dakikadır tamamen hareketsiz kaldıysa çıkış kabul et
+                if st == "waiting_customer_exit":
+                    last_act = float((self._active_motion_session or {}).get("last_motion_epoch") or pk.get("epoch") or ts)
+                    if (ts - float(pk.get("epoch") or ts)) >= 180 and (ts - last_act) >= 120:
+                        pk["status"] = "waiting_receipt"
+                        pk["customer_exited_at"] = get_turkey_now_str()
+                        pk["customer_exit_epoch"] = ts
+                        pk["alert_deadline_epoch"] = ts + (wait_min * 60.0)
+                        st = "waiting_receipt"
+
+                if st == "waiting_receipt":
+                    deadline = float(pk.get("alert_deadline_epoch") or (float(pk.get("customer_exit_epoch") or ts) + wait_min * 60.0))
+                    # Bu arada kesilmiş bir satış var mı son kez kontrol et
+                    pk_start = float(pk.get("epoch") or 0.0)
+                    matched_sale = next(
+                        (s for s in self._recent_sales if float(s.get("epoch") or 0.0) >= pk_start - 5.0),
+                        None,
+                    )
+                    if matched_sale:
+                        pk["status"] = "matched_sale"
+                        pk["receipt_cut"] = True
+                        pk["linked_sale_id"] = matched_sale["sale_id"]
+                        pk["receipt_no"] = matched_sale["receipt_no"]
+                        pk["customer_name"] = matched_sale["customer_name"]
+                        pk["sale_amount"] = matched_sale["total_amount"]
+                        pk["summary"] = (
+                            f"✅ Raf Ürün Alımı Fiş ile Eşleşti ({pk.get('shelf_name')}) — "
+                            f"Fiş: {matched_sale['receipt_no']} ({matched_sale['customer_name']})"
+                        )
+                        continue
+
+                    if ts >= deadline:
+                        pk["status"] = "theft_alert_sent"
+                        pk["alert_sent_at"] = get_turkey_now_str()
+                        mins_lbl = int(round(wait_min))
+                        pk["summary"] = (
+                            f"🚨 HIRSIZLIK / FİŞSİZ ÇIKIŞ UYARISI! '{pk.get('shelf_name')}' rafından "
+                            f"({pk.get('occurred_at', '')[-8:]}) ürün eksildi, müşteri çıkışından sonraki "
+                            f"{mins_lbl} dakika içinde hiçbir satış fişi kesilmedi!"
+                        )
+                        triggered.append(dict(pk))
+
+            self._pending_pickups = [
+                p for p in self._pending_pickups
+                if p.get("status") in ("waiting_customer_exit", "waiting_receipt")
+            ]
+            if triggered:
+                self._save_events()
+
+        for alert_ev in triggered:
+            if self._config.get("audible_alarm_enabled", True) and (ts - self._last_alarm_beep_epoch) >= 4.0:
+                self._last_alarm_beep_epoch = ts
+                trigger_bip_bip_alarm(repeat=2)
+            if callable(self.on_theft_alert):
+                try:
+                    self.on_theft_alert(alert_ev)
+                except Exception as exc:
+                    logger.warning("Hırsızlık uyarısı callback hatası: %s", exc)
+
+        return triggered
+
+    def trigger_unpaid_exit_alarm(
+        self,
+        *,
+        reason: str = "Fişsiz / ödemesiz kapı çıkışı",
+        carrying_bag: bool = False,
+        shelf_ids: Optional[List[str]] = None,
+        track_id: Optional[int] = None,
+        snapshot_jpeg: Optional[bytes] = None,
+        occurred_at: Optional[str] = None,
+        now_epoch: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Fişi kesilmeden / ödemesiz kapıdan çıkışta anında bip-bip alarmı ve olay kaydı üretir."""
+        ts = float(now_epoch if now_epoch is not None else time.time())
+        occ_str = occurred_at or get_turkey_now_str()
+        with self._lock:
+            snap_rel = self._save_snapshot_bytes(snapshot_jpeg or self._latest_jpeg, "odemesiz_cikis", occ_str)
+            ev = {
+                "id": f"unpaid_{uuid.uuid4().hex[:10]}",
+                "event_uuid": str(uuid.uuid4()),
+                "kind": "unpaid_exit_alarm",
+                "camera_model": self._config.get("camera_model") or "Tapo TC71",
+                "occurred_at": occ_str,
+                "epoch": ts,
+                "track_id": track_id,
+                "carrying_bag": bool(carrying_bag),
+                "shelf_ids": list(shelf_ids or []),
+                "receipt_cut": False,
+                "snapshot_rel": snap_rel,
+                "clip_rel": (self._active_motion_session or {}).get("clip_rel"),
+                "status": "unpaid_exit_alarm",
+                "beep_triggered": bool(self._config.get("audible_alarm_enabled", True)),
+                "summary": (
+                    f"🚨 BİP BİP ALARM — Fişsiz Çıkış! {reason}"
+                    + (" (Poşet tespit edildi)" if carrying_bag else "")
+                ),
+            }
+            self._events.append(ev)
+            self._save_events()
+
+        if self._config.get("audible_alarm_enabled", True) and (ts - self._last_alarm_beep_epoch) >= 3.0:
+            self._last_alarm_beep_epoch = ts
+            trigger_bip_bip_alarm(repeat=2, freq_hz=1950, duration_ms=190, pause_ms=110)
+
+        if callable(self.on_theft_alert):
+            try:
+                self.on_theft_alert(ev)
+            except Exception as exc:
+                logger.warning("Ödemesiz çıkış alarmı callback hatası: %s", exc)
+        return ev
+
+    # ------------------------------------------------------------------
+    # OPENCV RTSP CANLI TEST, GÖRÜNTÜ YAKALAMA & ARKA PLAN KAYIT İŞÇİSİ
+    # ------------------------------------------------------------------
+    def test_connection_and_snapshot(self, override_cfg: Optional[Dict[str, Any]] = None) -> Tuple[bool, str, Optional[bytes]]:
+        cfg = dict(self._config)
+        if isinstance(override_cfg, dict):
+            for k, v in override_cfg.items():
+                if v is not None and (k != "password" or str(v) != ""):
+                    cfg[k] = v
+
+        host = str(cfg.get("host") or "").strip()
+        if not host:
+            return False, "Lütfen önce Tapo TC71 kameranızın yerel IP adresini (örn. 192.168.1.50) giriniz.", None
+        try:
+            rtsp_url = build_tapo_rtsp_url(
+                host=host,
+                username=str(cfg.get("username") or ""),
+                password=str(cfg.get("password") or ""),
+                rtsp_port=int(cfg.get("rtsp_port") or 554),
+                stream_path=str(cfg.get("analysis_stream") or "/stream2"),
+            )
+        except ValueError as ve:
+            return False, str(ve), None
+
+        try:
+            import cv2
+        except ImportError:
+            return False, "OpenCV (cv2) kütüphanesi bulunamadı.", None
+
+        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;5000000"
+        cap = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG)
+        try:
+            if not cap or not cap.isOpened():
+                return (
+                    False,
+                    f"Tapo TC71 ({host}:{cfg.get('rtsp_port', 554)}) RTSP akışına bağlanılamadı. "
+                    "Tapo uygulamasından 'Kamera Hesabı (Camera Account)' açtığınızdan ve IP/şifrenin doğru olduğundan emin olunuz.",
+                    None,
+                )
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                return False, "Tapo TC71 bağlantısı kuruldu ancak görüntü karesi okunamadı.", None
+            enc_ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            if not enc_ok:
+                return False, "Görüntü JPEG formatına dönüştürülemedi.", None
+            jpeg_bytes = buf.tobytes()
+            with self._lock:
+                self._latest_jpeg = jpeg_bytes
+                self._last_frame_at = get_turkey_now_str()
+                self._last_error = None
+            h, w = frame.shape[:2]
+            return True, f"✅ Tapo TC71 bağlantısı başarılı ({w}x{h}). Canlı görüntü alındı!", jpeg_bytes
+        except Exception as exc:
+            return False, f"Kamera bağlantı hatası: {exc}", None
+        finally:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
+    def get_latest_snapshot(self) -> Optional[bytes]:
+        with self._lock:
+            if self._latest_jpeg:
+                return self._latest_jpeg
+        ok, _, jpg = self.test_connection_and_snapshot()
+        return jpg if ok else None
+
+    def process_bgr_frame(self, frame: Any, *, now_epoch: Optional[float] = None) -> Dict[str, Any]:
+        """Tek bir BGR kareyi analiz eder:
+        - PTZ (oynar başlıklı) kamera kayma kontrolü & bölge homografi güncellemesi
+        - Çalışan tanıma (Re-ID) & müşteri sayımından hariç tutma
+        - Poşet takibi ve kapı çizgisi geçiş yönüyle benzersiz müşteri giriş/çıkışı
+        - Raf ürün eksilmesi (yalnızca çalışan dışı ve kamera sabitken)
+        - Fişsiz kapı çıkışında anlık 'bip bip' alarmı
+        """
+        import cv2
+        import numpy as np
+
+        ts = float(now_epoch if now_epoch is not None else time.time())
+        now_str = get_turkey_now_str()
+        small = cv2.resize(frame, (320, 180))
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        gray_blur = cv2.GaussianBlur(gray, (7, 7), 0)
+        h_s, w_s = gray_blur.shape[:2]
+
+        enc_ok, jpg_buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+        cur_jpeg = jpg_buf.tobytes() if enc_ok else None
+        with self._lock:
+            if cur_jpeg:
+                self._latest_jpeg = cur_jpeg
+            self._latest_frame_bgr = small.copy()
+            self._last_frame_at = now_str
+
+        # 0) PTZ / Oynar başlıklı kamera kayma kontrolü ve bölge güncelleme
+        ptz_status = {"is_panning": False}
+        if self._config.get("ptz_auto_update_enabled", True):
+            ptz_status = self._ptz_tracker.update(gray_blur, now_epoch=ts)
+            is_panning = bool(ptz_status.get("is_panning"))
+        else:
+            is_panning = False
+
+        if self._prev_gray_small is None:
+            self._prev_gray_small = gray_blur
+            self._init_shelf_baselines(gray_blur, cur_jpeg)
+            return {
+                "motion": False,
+                "pickups": [],
+                "exits": 0,
+                "alerts": [],
+                "customer_entries": 0,
+                "customer_exits": 0,
+                "staff_seen": 0,
+                "bags_count": 0,
+                "ptz_status": ptz_status,
+            }
+
+        frame_diff = cv2.absdiff(gray_blur, self._prev_gray_small)
+        self._prev_gray_small = gray_blur
+
+        # Kamera dönerken yanlış hareket, müşteri sayımı veya raf eksilmesi alarmı üretme!
+        if is_panning:
+            return {
+                "motion": False,
+                "pickups": [],
+                "exits": 0,
+                "alerts": [],
+                "customer_entries": 0,
+                "customer_exits": 0,
+                "staff_seen": 0,
+                "bags_count": 0,
+                "ptz_status": ptz_status,
+            }
+
+        # Güncel (homografi ile güncellenmiş) raf & kapı bölgeleri
+        raw_shelves = self._config.get("shelf_zones") or DEFAULT_SHELF_ZONES
+        shelf_zones = (
+            [self._ptz_tracker.transform_zone(z, w_s, h_s) for z in raw_shelves]
+            if self._config.get("ptz_auto_update_enabled", True)
+            else raw_shelves
+        )
+        raw_exit = self._config.get("exit_zone") or DEFAULT_EXIT_ZONE
+        exit_zone = (
+            self._ptz_tracker.transform_zone(raw_exit, w_s, h_s)
+            if self._config.get("ptz_auto_update_enabled", True)
+            else raw_exit
+        )
+
+        shelf_zones_px = []
+        for zone in shelf_zones:
+            zid = str(zone.get("id") or "raf-1")
+            x1 = max(0, min(w_s - 4, int(float(zone.get("x", 0.06)) * w_s)))
+            y1 = max(0, min(h_s - 4, int(float(zone.get("y", 0.14)) * h_s)))
+            x2 = max(x1 + 4, min(w_s, int((float(zone.get("x", 0.06)) + float(zone.get("w", 0.54))) * w_s)))
+            y2 = max(y1 + 4, min(h_s, int((float(zone.get("y", 0.14)) + float(zone.get("h", 0.68))) * h_s)))
+            shelf_zones_px.append((zid, x1, y1, x2, y2))
+
+        motion_thresh = float(self._config.get("motion_pixel_threshold") or 18.0)
+        global_motion_ratio = float(np.mean(frame_diff > motion_thresh))
+        has_motion = global_motion_ratio >= 0.012
+
+        # 1) Kişi, Çalışan Re-ID, Poşet ve Kapı Geçiş Yönü Takibi
+        tracker_res = {"active_tracks": [], "new_entries": [], "new_exits": [], "staff_seen": [], "bags_count": 0}
+        instant_alarms: List[Dict[str, Any]] = []
+        if self._config.get("customer_counting_enabled", True) or self._config.get("bag_tracking_enabled", True):
+            bag_low = tuple(self._config.get("bag_hsv_low") or [0, 0, 195])
+            bag_high = tuple(self._config.get("bag_hsv_high") or [179, 58, 255])
+            door_x = float(exit_zone.get("x", self._config.get("door_line_x") or 0.66))
+            tracker_res = self._person_tracker.update(
+                small,
+                now_epoch=ts,
+                timestamp_str=now_str,
+                is_panning=False,
+                shelf_zones_px=shelf_zones_px,
+                bag_hsv_low=bag_low,
+                bag_hsv_high=bag_high,
+                door_line_x_norm=door_x,
+            )
+
+            with self._lock:
+                for tr in tracker_res["staff_seen"]:
+                    self._events.append({
+                        "id": f"staff_{uuid.uuid4().hex[:10]}",
+                        "kind": "staff_seen",
+                        "camera_model": self._config.get("camera_model") or "Tapo TC71",
+                        "occurred_at": now_str,
+                        "epoch": ts,
+                        "staff_id": tr.staff_id,
+                        "staff_name": tr.staff_name,
+                        "staff_score": round(tr.staff_score, 3),
+                        "status": "staff_excluded",
+                        "summary": f"👤 Çalışan algılandı ({tr.staff_name}) — Müşteri sayımına eklenmedi.",
+                    })
+                for tr in tracker_res["new_entries"]:
+                    snap_rel = self._save_snapshot_bytes(cur_jpeg, "musteri_giris", now_str)
+                    self._events.append({
+                        "id": f"entry_{uuid.uuid4().hex[:10]}",
+                        "kind": "customer_entry",
+                        "camera_model": self._config.get("camera_model") or "Tapo TC71",
+                        "occurred_at": now_str,
+                        "epoch": ts,
+                        "track_id": tr.track_id,
+                        "carrying_bag": tr.carrying_bag,
+                        "receipt_cut": False,
+                        "snapshot_rel": snap_rel,
+                        "clip_rel": (self._active_motion_session or {}).get("clip_rel"),
+                        "status": "customer_entered",
+                        "summary": f"🟢 Müşteri Girişi (İz #{tr.track_id})",
+                    })
+                for tr in tracker_res["new_exits"]:
+                    snap_rel = self._save_snapshot_bytes(cur_jpeg, "musteri_cikis", now_str)
+                    has_paid = bool(tr.has_receipt) or any(
+                        float(s.get("epoch") or 0.0) >= tr.first_seen_epoch - 5.0
+                        for s in self._recent_sales
+                    )
+                    self._events.append({
+                        "id": f"exit_{uuid.uuid4().hex[:10]}",
+                        "kind": "customer_exit",
+                        "camera_model": self._config.get("camera_model") or "Tapo TC71",
+                        "occurred_at": now_str,
+                        "epoch": ts,
+                        "track_id": tr.track_id,
+                        "carrying_bag": tr.carrying_bag,
+                        "touched_shelf": tr.touched_shelf,
+                        "shelf_ids": list(tr.shelf_ids),
+                        "receipt_cut": has_paid,
+                        "snapshot_rel": snap_rel,
+                        "clip_rel": (self._active_motion_session or {}).get("clip_rel"),
+                        "status": "customer_exited_paid" if has_paid else "customer_exited_unpaid",
+                        "summary": (
+                            f"🚪 Müşteri Çıkışı (İz #{tr.track_id}) — "
+                            + ("✅ Fiş kesildi" if has_paid else "⚠️ Fiş eşleşmedi")
+                            + (" · Poşetli" if tr.carrying_bag else "")
+                        ),
+                    })
+                    if (
+                        not has_paid
+                        and self._config.get("unpaid_exit_instant_alarm", True)
+                        and (tr.carrying_bag or tr.touched_shelf or self._pending_pickups)
+                    ):
+                        al = self.trigger_unpaid_exit_alarm(
+                            reason=f"Müşteri İz #{tr.track_id} fişsiz çıkış yaptı",
+                            carrying_bag=tr.carrying_bag,
+                            shelf_ids=tr.shelf_ids,
+                            track_id=tr.track_id,
+                            snapshot_jpeg=cur_jpeg,
+                            occurred_at=now_str,
+                            now_epoch=ts,
+                        )
+                        instant_alarms.append(al)
+                if tracker_res["staff_seen"] or tracker_res["new_entries"] or tracker_res["new_exits"]:
+                    self._save_events()
+
+        # Çalışan olmayan aktif kişi var mı? (yalnızca çalışan içerideyse gereksiz alarm/hareket kaydını bastır)
+        staff_only_active = (
+            self._config.get("staff_exclusion_enabled", True)
+            and bool(tracker_res["active_tracks"])
+            and all(tr.is_staff for tr in tracker_res["active_tracks"])
+        )
+
+        # 2) Potansiyel müşteri hareket oturumu takibi
+        if has_motion and self._config.get("motion_detection_enabled", True) and not staff_only_active:
+            with self._lock:
+                if self._active_motion_session is None or (ts - float(self._active_motion_session.get("last_motion_epoch") or 0)) > 45.0:
+                    snap_rel = self._save_snapshot_bytes(cur_jpeg, "musteri_hareket", now_str)
+                    sess = {
+                        "id": f"mot_{uuid.uuid4().hex[:10]}",
+                        "kind": "motion_customer",
+                        "camera_model": self._config.get("camera_model") or "Tapo TC71",
+                        "occurred_at": now_str,
+                        "epoch": ts,
+                        "last_motion_epoch": ts,
+                        "receipt_cut": False,
+                        "linked_sale_id": None,
+                        "receipt_no": None,
+                        "customer_name": None,
+                        "snapshot_rel": snap_rel,
+                        "clip_rel": None,
+                        "status": "customer_detected",
+                        "summary": "🚶 Potansiyel Müşteri Hareketi Algılandı — Fiş durumu takip ediliyor",
+                    }
+                    self._active_motion_session = sess
+                    self._events.append(sess)
+                    self._save_events()
+                else:
+                    self._active_motion_session["last_motion_epoch"] = ts
+
+        # 3) Raf Bölgeleri (Shelf ROI) Ürün Eksilmesi Takibi
+        new_pickups: List[Dict[str, Any]] = []
+        if self._config.get("shelf_guard_enabled", True) and not staff_only_active:
+            depletion_thr = float(self._config.get("shelf_depletion_threshold") or 14.0)
+            for zone, (zid, x1, y1, x2, y2) in zip(shelf_zones, shelf_zones_px):
+                zname = str(zone.get("name") or "Raf")
+                roi_cur = gray_blur[y1:y2, x1:x2]
+                roi_motion = float(np.mean(frame_diff[y1:y2, x1:x2] > motion_thresh))
+                st = self._shelf_states.setdefault(zid, {
+                    "baseline": roi_cur.copy(),
+                    "baseline_jpeg": cur_jpeg,
+                    "interacting": False,
+                    "quiet_frames": 0,
+                    "last_pickup_epoch": 0.0,
+                })
+                if st["baseline"].shape != roi_cur.shape:
+                    st["baseline"] = roi_cur.copy()
+                    st["baseline_jpeg"] = cur_jpeg
+                    st["interacting"] = False
+                    st["quiet_frames"] = 0
+                    continue
+
+                if roi_motion >= 0.025:
+                    st["interacting"] = True
+                    st["quiet_frames"] = 0
+                else:
+                    if st["interacting"]:
+                        st["quiet_frames"] += 1
+                        if st["quiet_frames"] >= 3:
+                            base_f = st["baseline"].astype("float32")
+                            cur_f = roi_cur.astype("float32")
+                            base_norm = base_f - float(np.mean(base_f))
+                            cur_norm = cur_f - float(np.mean(cur_f))
+                            structural_score = float(np.mean(np.abs(cur_norm - base_norm)))
+                            st["interacting"] = False
+                            st["quiet_frames"] = 0
+                            if structural_score >= depletion_thr and (ts - float(st["last_pickup_epoch"])) >= 10.0:
+                                st["last_pickup_epoch"] = ts
+                                pk_ev = self.register_shelf_depletion(
+                                    shelf_id=zid,
+                                    shelf_name=zname,
+                                    depletion_score=structural_score,
+                                    before_jpeg=st.get("baseline_jpeg"),
+                                    after_jpeg=cur_jpeg,
+                                    now_epoch=ts,
+                                )
+                                new_pickups.append(pk_ev)
+                            st["baseline"] = roi_cur.copy()
+                            st["baseline_jpeg"] = cur_jpeg
+                    else:
+                        st["baseline"] = cv2.addWeighted(st["baseline"], 0.92, roi_cur, 0.08, 0)
+                        if cur_jpeg:
+                            st["baseline_jpeg"] = cur_jpeg
+
+        # 4) Çıkış Kapısı Bölgesi (Exit ROI) Kontrolü
+        exits_triggered = 0
+        if self._pending_pickups and not staff_only_active:
+            ex1 = max(0, min(w_s - 4, int(float(exit_zone.get("x", 0.66)) * w_s)))
+            ey1 = max(0, min(h_s - 4, int(float(exit_zone.get("y", 0.08)) * h_s)))
+            ex2 = max(ex1 + 4, min(w_s, int((float(exit_zone.get("x", 0.66)) + float(exit_zone.get("w", 0.30))) * w_s)))
+            ey2 = max(ey1 + 4, min(h_s, int((float(exit_zone.get("y", 0.08)) + float(exit_zone.get("h", 0.82))) * h_s)))
+            exit_motion = float(np.mean(frame_diff[ey1:ey2, ex1:ex2] > motion_thresh))
+            if exit_motion >= 0.03:
+                ready_for_exit = any(
+                    p.get("status") == "waiting_customer_exit" and (ts - float(p.get("epoch") or 0)) >= 2.0
+                    for p in self._pending_pickups
+                )
+                if ready_for_exit:
+                    exits_triggered = self.register_customer_exit(now_epoch=ts, exit_jpeg=cur_jpeg)
+
+        alerts = self.evaluate_pending_pickups(now_epoch=ts)
+        return {
+            "motion": has_motion,
+            "pickups": new_pickups,
+            "exits": exits_triggered,
+            "alerts": alerts + instant_alarms,
+            "customer_entries": len(tracker_res["new_entries"]),
+            "customer_exits": len(tracker_res["new_exits"]),
+            "staff_seen": len(tracker_res["staff_seen"]),
+            "bags_count": int(tracker_res["bags_count"]),
+            "ptz_status": ptz_status,
+        }
+
+    def _init_shelf_baselines(self, gray_blur: Any, cur_jpeg: Optional[bytes]) -> None:
+        h_s, w_s = gray_blur.shape[:2]
+        for zone in (self._config.get("shelf_zones") or DEFAULT_SHELF_ZONES):
+            zid = str(zone.get("id") or "raf-1")
+            x1 = max(0, min(w_s - 4, int(float(zone.get("x", 0.06)) * w_s)))
+            y1 = max(0, min(h_s - 4, int(float(zone.get("y", 0.14)) * h_s)))
+            x2 = max(x1 + 4, min(w_s, int((float(zone.get("x", 0.06)) + float(zone.get("w", 0.54))) * w_s)))
+            y2 = max(y1 + 4, min(h_s, int((float(zone.get("y", 0.14)) + float(zone.get("h", 0.68))) * h_s)))
+            self._shelf_states[zid] = {
+                "baseline": gray_blur[y1:y2, x1:x2].copy(),
+                "baseline_jpeg": cur_jpeg,
+                "interacting": False,
+                "quiet_frames": 0,
+                "last_pickup_epoch": 0.0,
+            }
+
+    def start_worker(self) -> bool:
+        with self._lock:
+            if self._worker_thread and self._worker_thread.is_alive():
+                return True
+            if not self._config.get("enabled") or not self._config.get("host"):
+                return False
+            self._stop_event.clear()
+            self._worker_thread = threading.Thread(target=self._worker_loop, name="TapoTC71Guardian", daemon=True)
+            self._worker_thread.start()
+            return True
+
+    def stop_worker(self) -> None:
+        self._stop_event.set()
+        self._connected = False
+
+    def _worker_loop(self) -> None:
+        try:
+            import cv2
+        except ImportError:
+            self._last_error = "OpenCV (cv2) kurulu değil."
+            return
+
+        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;7000000"
+        pre_buffer: collections.deque = collections.deque(maxlen=25)  # ~5 sn (5 fps)
+        writer = None
+        writer_until = 0.0
+        target_fps = 5.0
+
+        while not self._stop_event.is_set():
+            cfg = dict(self._config)
+            if not cfg.get("enabled") or not cfg.get("host"):
+                break
+            try:
+                stream_path = cfg.get("record_stream") if cfg.get("record_to_pc") else cfg.get("analysis_stream")
+                rtsp_url = build_tapo_rtsp_url(
+                    host=cfg["host"],
+                    username=cfg.get("username", ""),
+                    password=cfg.get("password", ""),
+                    rtsp_port=int(cfg.get("rtsp_port") or 554),
+                    stream_path=stream_path or "/stream1",
+                )
+            except Exception as exc:
+                self._last_error = str(exc)
+                self._connected = False
+                self._stop_event.wait(10.0)
+                continue
+
+            cap = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG)
+            if not cap or not cap.isOpened():
+                self._connected = False
+                self._last_error = f"Tapo TC71 ({cfg['host']}) RTSP akışı bekleniyor..."
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+                self._stop_event.wait(8.0)
+                continue
+
+            self._connected = True
+            self._last_error = None
+            last_sample_ts = 0.0
+
+            try:
+                while not self._stop_event.is_set() and self._config.get("enabled"):
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        self._connected = False
+                        break
+                    now_ep = time.time()
+                    if (now_ep - last_sample_ts) < (1.0 / target_fps):
+                        continue
+                    last_sample_ts = now_ep
+                    self.cleanup_old_recordings(now_epoch=now_ep)
+
+                    rec_frame = cv2.resize(frame, (640, 360))
+                    pre_buffer.append(rec_frame)
+                    res = self.process_bgr_frame(rec_frame, now_epoch=now_ep)
+
+                    # Hareket veya raf olayı olduğunda bilgisayara yerel MP4 klip kaydet
+                    if self._config.get("record_to_pc", True) and (res["motion"] or res["pickups"]):
+                        writer_until = max(writer_until, now_ep + 12.0)
+                        if writer is None:
+                            now_s = get_turkey_now_str()
+                            hhmmss = now_s.split(" ")[1].replace(":", "")[:6] if " " in now_s else "000000"
+                            folder = self._day_folder(now_s)
+                            clip_name = f"tapo_tc71_{hhmmss}_{uuid.uuid4().hex[:5]}.mp4"
+                            clip_path = folder / clip_name
+                            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                            writer = cv2.VideoWriter(str(clip_path), fourcc, target_fps, (640, 360))
+                            for bf in pre_buffer:
+                                writer.write(bf)
+                            rel_clip = f"{folder.name}/{clip_name}"
+                            with self._lock:
+                                if self._active_motion_session:
+                                    self._active_motion_session["clip_rel"] = rel_clip
+                                for pk in res["pickups"]:
+                                    pk["clip_rel"] = rel_clip
+                                self._save_events()
+
+                    if writer is not None:
+                        writer.write(rec_frame)
+                        if now_ep >= writer_until:
+                            try:
+                                writer.release()
+                            except Exception:
+                                pass
+                            writer = None
+            finally:
+                if writer is not None:
+                    try:
+                        writer.release()
+                    except Exception:
+                        pass
+                    writer = None
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+
+            if not self._stop_event.is_set():
+                self._stop_event.wait(3.0)

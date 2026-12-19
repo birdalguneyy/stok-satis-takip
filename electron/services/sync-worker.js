@@ -119,6 +119,18 @@ class OfflineSyncWorker extends EventEmitter {
             continue;
           }
 
+          // Idempotent cash-day operations: if midday/open/close was already completed on server, mark synced!
+          const serverMsg = String(resJson.message || '').toLowerCase();
+          if (
+            (res.status === 400 || res.status === 409) &&
+            String(op.endpoint || '').startsWith('/api/cash-day/') &&
+            (serverMsg.includes('zaten tamamlan') || serverMsg.includes('zaten açıl') || serverMsg.includes('zaten kapatıl'))
+          ) {
+            this.store.markQueueSynced(op.id);
+            summary.synced += 1;
+            continue;
+          }
+
           // Detect conflicts or permission rejections without silent overwrite
           if (res.status === 409 || res.status === 400 || res.status === 403 || res.status === 422) {
             const msg = resJson.message || `Sunucu işlemi reddetti (HTTP ${res.status})`;

@@ -1483,6 +1483,22 @@ def record_sale():
                 )
             except Exception as e_prt:
                 logger.warning("80mm fiş yazdırma tetikleme uyarısı: %s", e_prt)
+            try:
+                if "_tapo_guardian" in globals() and _tapo_guardian is not None:
+                    items_txt = ", ".join(
+                        f"{it.get('product_name', 'Ürün')} x{it.get('quantity', 1)}" for it in (items or [])[:4]
+                    )
+                    _tapo_guardian.notify_sale(
+                        sale_id=created_sale_id,
+                        receipt_no=created_receipt_no,
+                        customer_name=customer_name,
+                        total_amount=float(total_override if total_override is not None else round(calc_tot, 2)),
+                        payment_method=str(payment_method or "nakit"),
+                        items_summary=items_txt,
+                        sold_at=(created_row["sold_at"] if created_row else None) or sold_at,
+                    )
+            except Exception as e_cam:
+                logger.debug("Tapo fiş etiketleme uyarısı: %s", e_cam)
         resp_data = {
             "ok": ok,
             "server_saved": bool(ok),
@@ -1651,6 +1667,14 @@ def printer_settings_route():
     if request.method == "POST":
         data = request.json or {}
         saved = save_printer_settings(data)
+        try:
+            cloud_db._sync_doc_to_cloud(
+                "system_settings",
+                "printer_settings",
+                {"settings": saved, "updated_at": get_turkey_now_str()},
+            )
+        except Exception:
+            pass
         return jsonify({
             "ok": True,
             "message": "Yazıcı ayarları kaydedildi.",
@@ -2281,6 +2305,12 @@ def get_cash_day_summary_route():
     summary = cloud_db.get_cash_summary(business_date=req_date, user_id=user_id)
     if actor["role"] != "patron" and isinstance(summary, dict):
         summary["midday"] = cloud_db.build_midday_status(summary.get("day"), blind_mode=True)
+        summary["upper_drawer_alert"] = cloud_db.build_upper_drawer_alert(
+            summary.get("day"),
+            current_upper_cash=float(summary.get("expected_cash") or 0.0),
+            limit_tl=float(summary.get("upper_drawer_limit") or 600.0),
+            blind_mode=True,
+        )
     return jsonify({"ok": True, "summary": summary, "role": actor["role"]})
 
 
@@ -3150,6 +3180,194 @@ def close_midday_cash_route():
         "summary": resp_summary if actor["role"] == "patron" else None,
         "patron_notification": patron_notification if actor["role"] == "patron" else None,
     }), (200 if ok else 400)
+
+
+@app.route("/api/cash-day/drawer-transfer/snooze", methods=["POST"])
+def snooze_drawer_limit_route():
+    """600 ₺ üst çekmece limit uyarısını müşteri yoğunluğunda kısa süreli (varsayılan 5 dk) erteler."""
+    denied = enforce_permission("cash_day:close", "DRAWER_LIMIT_SNOOZE")
+    if denied:
+        return denied
+    user_id = get_current_user_id()
+    actor = get_current_actor()
+    data = request.get_json(silent=True) or {}
+    b_date = str(data.get("business_date") or get_turkey_now_str("%Y-%m-%d")).strip()[:10]
+    try:
+        minutes = int(data.get("minutes", 5))
+    except (ValueError, TypeError):
+        minutes = 5
+    ok, msg, alert = cloud_db.snooze_drawer_limit_alert(
+        business_date=b_date,
+        minutes=minutes,
+        user_id=user_id,
+        actor=actor,
+    )
+    return jsonify({"ok": ok, "message": msg, "upper_drawer_alert": alert}), (200 if ok else 400)
+
+
+@app.route("/api/cash-day/drawer-transfer/check-blind", methods=["POST"])
+def check_blind_drawer_transfer_route():
+    """600 ₺ üst çekmece limit uyarısında bütün para + kalan bozuk para sayımını kör kontrol eder."""
+    denied = enforce_permission("cash_day:close", "DRAWER_TRANSFER_BLIND_CHECK")
+    if denied:
+        return denied
+    user_id = get_current_user_id()
+    actor = get_current_actor()
+    data = request.get_json(silent=True) or {}
+    b_date = str(data.get("business_date") or get_turkey_now_str("%Y-%m-%d")).strip()[:10]
+    try:
+        t_amt = float(data.get("transfer_amount") or 0.0)
+        rem_amt = float(data.get("remaining_upper_cash") or 0.0)
+    except (ValueError, TypeError):
+        return jsonify({"ok": False, "message": "Lütfen bütün para ve bozuk para tutarlarını sayısal giriniz!"}), 400
+
+    ok, msg, res = cloud_db.transfer_upper_to_lower_drawer(
+        transfer_amount=t_amt,
+        remaining_upper_cash=rem_amt,
+        denominations=data.get("denominations"),
+        business_date=b_date,
+        check_only=True,
+        user_id=user_id,
+        actor=actor,
+    )
+    if not ok:
+        return jsonify({"ok": False, "message": msg}), 400
+    # Çalışan kör modda kesin fark tutarını açık göstermeden uyarı mesajı döner
+    if actor["role"] != "patron" and isinstance(res, dict):
+        return jsonify({
+            "ok": True,
+            "has_difference": bool(res.get("has_difference")),
+            "cash_status": res.get("cash_status"),
+            "employee_message": (
+                "⚠️ Saydığınız toplam tutar (bütün + bozuk para) sistemdeki kasa bakiyesiyle uyuşmuyor! Lütfen bütün ve bozuk paraları tekrar sayınız."
+                if res.get("has_difference")
+                else "✅ Bütün para ve bozuk para sayımınız tam tutuyor! Bütün paraları alt çekmeceye aktarabilirsiniz."
+            ),
+        })
+    return jsonify({"ok": True, **(res or {}), "employee_message": msg})
+
+
+@app.route("/api/cash-day/drawer-transfer", methods=["POST"])
+def submit_drawer_transfer_route():
+    """600 ₺ limit aşımında bütün paraların sayımını ve alt çekmeceye aktarımını kaydeder."""
+    denied = enforce_permission("cash_day:close", "DRAWER_LIMIT_TRANSFER")
+    if denied:
+        return denied
+    user_id = get_current_user_id()
+    actor = get_current_actor()
+    data = request.get_json(silent=True) or {}
+    today_str = get_turkey_now_str("%Y-%m-%d")
+    b_date = str(data.get("business_date") or today_str).strip()[:10]
+    confirm_high = bool(data.get("confirm_high_amount", False))
+
+    tf_chk = validate_monetary_amount(
+        data.get("transfer_amount"),
+        field_label="Alt çekmeceye alınan bütün para",
+        allow_zero=False,
+        confirm_high_amount=confirm_high,
+    )
+    if not tf_chk["ok"]:
+        return jsonify({
+            "ok": False,
+            "message": tf_chk["message"],
+            "requires_confirmation": tf_chk["requires_confirmation"],
+        }), (409 if tf_chk["requires_confirmation"] else 400)
+
+    rem_chk = validate_monetary_amount(
+        data.get("remaining_upper_cash", 0),
+        field_label="Üst çekmecede kalan bozuk para",
+        allow_zero=True,
+        confirm_high_amount=confirm_high,
+    )
+    if not rem_chk["ok"]:
+        return jsonify({
+            "ok": False,
+            "message": rem_chk["message"],
+            "requires_confirmation": rem_chk["requires_confirmation"],
+        }), (409 if rem_chk["requires_confirmation"] else 400)
+
+    ok, msg, payload = cloud_db.transfer_upper_to_lower_drawer(
+        transfer_amount=tf_chk["value"],
+        remaining_upper_cash=rem_chk["value"],
+        denominations=data.get("denominations") if isinstance(data.get("denominations"), dict) else None,
+        business_date=b_date,
+        note=str(data.get("note") or "").strip(),
+        confirm_insist=bool(data.get("confirm_insist", False)),
+        check_only=False,
+        user_id=user_id,
+        actor=actor,
+    )
+    if ok and isinstance(payload, dict):
+        notify_data_change(user_id)
+        try:
+            tf = payload.get("transfer") or {}
+            den_map = tf.get("denominations") or {}
+            den_txt = ", ".join(f"{cnt}×{bk}₺" for bk, cnt in den_map.items() if cnt)
+            has_d = bool(payload.get("has_difference"))
+            c_diff = float(tf.get("cash_diff") or 0.0)
+            p_title = (
+                f"🚨 Alt Çekmece Aktarımı (Fark: {c_diff:+.2f} ₺) — {tf_chk['value']:.2f} ₺"
+                if has_d
+                else f"⬇️ Alt Çekmeceye Bütün Para Alındı — {tf_chk['value']:.2f} ₺"
+            )
+            p_body = (
+                f"{actor['name']} ({tf.get('hhmm', '')}): Alt çekmeceye {tf_chk['value']:.2f} ₺ bütün para koydu"
+                f"{f' ({den_txt})' if den_txt else ''}. Üst çekmecede kalan bozuk: {rem_chk['value']:.2f} ₺."
+                + (f" Sayım farkı: {c_diff:+.2f} ₺." if has_d else " Kasa sayımı tam denk.")
+            )
+            ops_svc = getattr(_desktop_bp, "ops_service", None) if "_desktop_bp" in globals() else None
+            if ops_svc is not None:
+                ops_svc.dispatch_event_notification(
+                    event_type="drawer_limit_transfer",
+                    title=p_title,
+                    body=p_body,
+                    url=f"/?open=shift-summary&date={b_date}",
+                    tag=f"drawer-tf-{b_date}",
+                    event_uuid=f"drawer_tf:{user_id}:{tf.get('id')}",
+                    user_id=user_id,
+                    async_send=True,
+                )
+        except Exception:
+            pass
+
+    resp_sum = payload.get("summary") if isinstance(payload, dict) else None
+    if actor["role"] != "patron" and isinstance(resp_sum, dict):
+        resp_sum = {
+            "business_date": resp_sum.get("business_date"),
+            "is_open": resp_sum.get("is_open"),
+            "is_closed": resp_sum.get("is_closed"),
+            "midday": cloud_db.build_midday_status(resp_sum.get("day"), blind_mode=True),
+            "upper_drawer_alert": cloud_db.build_upper_drawer_alert(
+                resp_sum.get("day"),
+                current_upper_cash=float(resp_sum.get("expected_cash") or 0.0),
+                limit_tl=float(resp_sum.get("upper_drawer_limit") or 600.0),
+                blind_mode=True,
+            ),
+        }
+    return jsonify({
+        "ok": ok,
+        "message": msg,
+        "transfer": payload.get("transfer") if (isinstance(payload, dict) and actor["role"] == "patron") else None,
+        "summary": resp_sum,
+    }), (200 if ok else 400)
+
+
+@app.route("/api/settings/cash-drawer-limit", methods=["GET", "POST"])
+def handle_cash_drawer_limit_setting():
+    user_id = get_current_user_id()
+    if request.method == "POST":
+        denied = enforce_permission("settings:manage", "CASH_DRAWER_LIMIT_UPDATE")
+        if denied:
+            return denied
+        data = request.get_json(silent=True) or {}
+        try:
+            new_lim = float(data.get("limit_tl") or 600.0)
+        except (ValueError, TypeError):
+            return jsonify({"ok": False, "message": "Geçerli bir limit tutarı giriniz!"}), 400
+        saved = cloud_db.save_cash_drawer_limit(new_lim, user_id=user_id)
+        notify_data_change(user_id)
+        return jsonify({"ok": True, "limit_tl": saved, "message": f"✅ Kasa üst çekmece uyarı limiti {saved:.0f} ₺ olarak güncellendi."})
+    return jsonify({"ok": True, "limit_tl": cloud_db.get_cash_drawer_limit(user_id=user_id)})
 
 
 @app.route("/api/day/reopen", methods=["POST"])
@@ -4156,6 +4374,18 @@ def get_hourly_operations_route():
     return jsonify({"ok": True, "report": report})
 
 
+@app.route("/api/reports/day-shifts-summary", methods=["GET"])
+def get_day_shifts_summary_route():
+    """Satış Raporları için yan yana 3 tablolu (Öğle Sonu | Gün Sonu | Tüm Günün Özeti & Ürün Satışları) raporu döner."""
+    denied = enforce_permission("report:view", "DAY_SHIFTS_SUMMARY_VIEW")
+    if denied:
+        return denied
+    user_id = get_current_user_id()
+    b_date = (request.args.get("date") or get_turkey_now_str("%Y-%m-%d")).strip()[:10]
+    report = cloud_db.get_day_shifts_report(business_date=b_date, user_id=user_id)
+    return jsonify({"ok": True, "report": report})
+
+
 @app.route("/api/camera/drive-config", methods=["GET", "POST"])
 def handle_camera_drive_config():
     """Tapo C200 Google Drive klasör linkini Firestore/yerel ayarlarda saklar (Render üzerinden video geçirmez)."""
@@ -4210,6 +4440,239 @@ _desktop_bp = create_desktop_blueprint(
     get_client_ip=get_client_ip,
 )
 app.register_blueprint(_desktop_bp)
+
+
+# ════════════════════════════════════════════════════════════════════
+# TAPO TC71 YEREL GÜVENLİK KAMERASI, FİŞ EŞLEŞTİRME & RAF HIRSIZLIK KORUMASI
+# ════════════════════════════════════════════════════════════════════
+from app.services.tapo_camera_service import TapoGuardianEngine
+
+
+def _handle_tapo_theft_alert(alert_ev: Dict[str, Any]) -> None:
+    try:
+        ops_svc = getattr(_desktop_bp, "ops_service", None)
+        if ops_svc is not None:
+            kind = str(alert_ev.get("kind") or "")
+            if kind == "system_started":
+                ops_svc.dispatch_event_notification(
+                    event_type="system_started",
+                    title="🟢 Sistem / Uygulama Açıldı",
+                    body=alert_ev.get("summary") or "Mağaza bilgisayarı ve uygulama açıldı.",
+                    url="/?open=camera-security",
+                    tag=f"sys-open-{alert_ev.get('id', 'boot')}",
+                    event_uuid=f"sys-open:{alert_ev.get('event_uuid') or alert_ev.get('id')}",
+                    async_send=True,
+                )
+                return
+
+            is_unpaid_exit = kind == "unpaid_exit_alarm"
+            if not is_unpaid_exit:
+                ops_svc.record_ai_product_movement(
+                    {
+                        "event_uuid": alert_ev.get("event_uuid"),
+                        "occurred_at": alert_ev.get("occurred_at"),
+                        "camera_id": alert_ev.get("camera_model") or "tapo-tc71",
+                        "shelf_zone_id": alert_ev.get("shelf_name") or alert_ev.get("shelf_id") or "raf-mama-ana",
+                        "movement_type": "product_taken_from_shelf",
+                        "confidence_score": float(alert_ev.get("confidence_score") or 0.85),
+                        "pre_event_video_ref": alert_ev.get("before_snapshot_rel"),
+                        "post_event_video_ref": alert_ev.get("clip_rel") or alert_ev.get("after_snapshot_rel"),
+                        "sale_match_status": "unmatched",
+                    }
+                )
+            ops_svc.dispatch_event_notification(
+                event_type="unpaid_exit_alarm" if is_unpaid_exit else "shelf_theft_alert",
+                title=(
+                    f"🚨 BİP BİP! Fişsiz / Ödemesiz Çıkış ({alert_ev.get('camera_model') or 'Tapo TC71'})"
+                    if is_unpaid_exit
+                    else f"🚨 Hırsızlık / Fişsiz Çıkış Uyarısı ({alert_ev.get('camera_model') or 'Tapo TC71'})"
+                ),
+                body=alert_ev.get("summary") or "Raftan ürün eksilmesi algılandı, müşteri çıkışından sonraki 5 dk içinde fiş kesilmedi!",
+                url="/?open=camera-security",
+                tag=f"tapo-theft-{alert_ev.get('id', 'alert')}",
+                event_uuid=f"tapo-theft:{alert_ev.get('event_uuid') or alert_ev.get('id')}",
+                async_send=True,
+            )
+    except Exception as exc:
+        logger.warning("Tapo hırsızlık bildirimi gönderme uyarısı: %s", exc)
+
+
+_tapo_guardian = TapoGuardianEngine(on_theft_alert=_handle_tapo_theft_alert)
+if os.environ.get("GALLUS_DISABLE_FIREBASE_AUTO_INIT") != "1":
+    try:
+        if _tapo_guardian.get_public_config().get("enabled") and _tapo_guardian.get_public_config().get("host"):
+            _tapo_guardian.start_worker()
+    except Exception:
+        pass
+
+
+@app.route("/api/camera/status", methods=["GET"])
+def api_tapo_camera_status():
+    denied = enforce_permission("report:view", "TAPO_CAMERA_STATUS")
+    if denied:
+        return denied
+    return jsonify(_tapo_guardian.get_status())
+
+
+@app.route("/api/camera/config", methods=["GET", "POST"])
+def api_tapo_camera_config():
+    denied = enforce_permission("report:view", "TAPO_CAMERA_CONFIG")
+    if denied:
+        return denied
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        ok, msg, cfg = _tapo_guardian.update_config(data)
+        return jsonify({"ok": ok, "message": msg, "config": cfg, "status": _tapo_guardian.get_status()}), (200 if ok else 400)
+    return jsonify({"ok": True, "config": _tapo_guardian.get_public_config(), "status": _tapo_guardian.get_status()})
+
+
+@app.route("/api/camera/test", methods=["POST"])
+def api_tapo_camera_test():
+    denied = enforce_permission("report:view", "TAPO_CAMERA_TEST")
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    ok, msg, jpg = _tapo_guardian.test_connection_and_snapshot(data)
+    return jsonify({"ok": ok, "message": msg, "has_snapshot": bool(jpg), "status": _tapo_guardian.get_status()}), (200 if ok else 400)
+
+
+@app.route("/api/camera/snapshot", methods=["GET"])
+def api_tapo_camera_snapshot():
+    denied = enforce_permission("report:view", "TAPO_CAMERA_SNAPSHOT")
+    if denied:
+        return denied
+    jpg = _tapo_guardian.get_latest_snapshot()
+    if not jpg:
+        return jsonify({"ok": False, "message": "Henüz kamera görüntüsü alınamadı."}), 404
+    return Response(jpg, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.route("/api/camera/events", methods=["GET"])
+def api_tapo_camera_events():
+    denied = enforce_permission("report:view", "TAPO_CAMERA_EVENTS")
+    if denied:
+        return denied
+    limit = request.args.get("limit", default=60, type=int)
+    dt = request.args.get("date")
+    return jsonify({
+        "ok": True,
+        "events": _tapo_guardian.list_events(limit=limit, date_filter=dt),
+        "status": _tapo_guardian.get_status(),
+    })
+
+
+@app.route("/api/camera/media/<path:rel_path>", methods=["GET"])
+def api_tapo_camera_media(rel_path: str):
+    denied = enforce_permission("report:view", "TAPO_CAMERA_MEDIA")
+    if denied:
+        return denied
+    base_dir = _tapo_guardian.storage_dir.resolve()
+    target = (base_dir / rel_path).resolve()
+    if not str(target).startswith(str(base_dir)) or not target.is_file():
+        return jsonify({"ok": False, "message": "Kayıt dosyası bulunamadı."}), 404
+    return send_from_directory(str(target.parent), target.name)
+
+
+@app.route("/api/camera/stats", methods=["GET"])
+def api_tapo_camera_stats():
+    denied = enforce_permission("report:view", "TAPO_CAMERA_STATS")
+    if denied:
+        return denied
+    dt = request.args.get("date")
+    return jsonify(_tapo_guardian.get_daily_stats(date_filter=dt))
+
+
+@app.route("/api/camera/staff", methods=["GET", "POST"])
+def api_tapo_camera_staff():
+    denied = enforce_permission("report:view", "TAPO_CAMERA_STAFF")
+    if denied:
+        return denied
+    if request.method == "POST":
+        import base64
+        data = request.get_json(silent=True) or {}
+        name = str(data.get("name") or "").strip()
+        role = str(data.get("role") or "personel").strip()
+        if not name:
+            return jsonify({"ok": False, "message": "Çalışan adı gerekli."}), 400
+        if data.get("track_id") is not None:
+            ok, msg, prof = _tapo_guardian.enroll_staff_from_track(name=name, track_id=int(data["track_id"]), role=role)
+            return jsonify({"ok": ok, "message": msg, "staff": prof}), (200 if ok else 400)
+        if data.get("image_base64"):
+            try:
+                raw_b = base64.b64decode(str(data["image_base64"]).split(",")[-1])
+                ok, msg, prof = _tapo_guardian.enroll_staff_from_jpeg(name=name, jpeg_bytes=raw_b, role=role)
+                return jsonify({"ok": ok, "message": msg, "staff": prof}), (200 if ok else 400)
+            except Exception as exc:
+                return jsonify({"ok": False, "message": f"Görsel okunamadı: {exc}"}), 400
+        jpg = _tapo_guardian.get_latest_snapshot()
+        if not jpg:
+            return jsonify({"ok": False, "message": "Kayıt için canlı kamera görüntüsü veya image_base64 gerekli."}), 400
+        ok, msg, prof = _tapo_guardian.enroll_staff_from_jpeg(name=name, jpeg_bytes=jpg, role=role)
+        return jsonify({"ok": ok, "message": msg, "staff": prof}), (200 if ok else 400)
+    return jsonify({"ok": True, "staff": _tapo_guardian.list_staff()})
+
+
+@app.route("/api/camera/staff/<staff_id>", methods=["DELETE"])
+def api_tapo_camera_staff_delete(staff_id: str):
+    denied = enforce_permission("report:view", "TAPO_CAMERA_STAFF_DELETE")
+    if denied:
+        return denied
+    deleted = _tapo_guardian.delete_staff(staff_id)
+    return jsonify({"ok": deleted}), (200 if deleted else 404)
+
+
+@app.route("/api/camera/recalibrate", methods=["POST"])
+def api_tapo_camera_recalibrate():
+    denied = enforce_permission("report:view", "TAPO_CAMERA_RECALIBRATE")
+    if denied:
+        return denied
+    return jsonify(_tapo_guardian.recalibrate_ptz())
+
+
+@app.route("/api/camera/beep-test", methods=["POST"])
+def api_tapo_camera_beep_test():
+    denied = enforce_permission("report:view", "TAPO_CAMERA_BEEP_TEST")
+    if denied:
+        return denied
+    from app.services.tapo_camera_service import trigger_bip_bip_alarm
+    ok = trigger_bip_bip_alarm(repeat=2)
+    return jsonify({"ok": ok, "message": "Bip-bip alarm testi tetiklendi."})
+
+
+@app.route("/api/camera/system-opened", methods=["POST"])
+def api_tapo_system_opened():
+    denied = enforce_permission("report:view", "TAPO_SYSTEM_OPENED")
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    ev = _tapo_guardian.record_system_opened(
+        opened_at=data.get("opened_at"),
+        device_name=str(data.get("device_name") or "Mağaza PC"),
+    )
+    return jsonify({"ok": True, "event": ev})
+
+
+@app.route("/api/camera/simulate-shelf-event", methods=["POST"])
+def api_tapo_simulate_shelf_event():
+    denied = enforce_permission("report:view", "TAPO_CAMERA_SIMULATE")
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    act = str(data.get("action") or "pickup")
+    if act == "pickup":
+        ev = _tapo_guardian.register_shelf_depletion(
+            shelf_id=str(data.get("shelf_id") or "raf-mama-ana"),
+            shelf_name=str(data.get("shelf_name") or "Ana Mama & Ürün Rafı"),
+            depletion_score=float(data.get("depletion_score") or 24.5),
+        )
+        return jsonify({"ok": True, "message": "📦 Raf ürün alımı kaydı oluşturuldu (müşteri çıkışı bekleniyor).", "event": ev})
+    if act == "exit":
+        cnt = _tapo_guardian.register_customer_exit()
+        return jsonify({"ok": True, "message": f"🚪 Müşteri çıkışı işlendi ({cnt} raf kaydı için 5 dk sayaç başladı).", "transitioned": cnt})
+    if act == "evaluate":
+        alerts = _tapo_guardian.evaluate_pending_pickups()
+        return jsonify({"ok": True, "alerts_triggered": len(alerts), "alerts": alerts})
+    return jsonify({"ok": False, "message": "Geçersiz aksiyon."}), 400
 
 
 _bg_sync_started = False

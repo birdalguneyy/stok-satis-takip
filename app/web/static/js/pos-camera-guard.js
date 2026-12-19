@@ -494,12 +494,17 @@
               🎥 Çalışan Kaydını Başlat (5 Sn Otomatik Kayıt)
             </button>
 
+            <label class="gm-guard-btn sale" style="text-align:center; padding:8px 12px; cursor:pointer;">
+              📁 Alternatif: Bilgisayardan Çalışan Fotoğrafı Seç
+              <input type="file" id="gm-staff-file-input" accept="image/*" style="display:none;">
+            </label>
+
             <div style="background:#1e293b; border-radius:8px; padding:10px; border:1px solid #334155;">
               <div style="height:8px; background:#0f172a; border-radius:99px; overflow:hidden; margin-bottom:7px;">
                 <div id="gm-staff-prog-bar" style="width:0%; height:100%; background:#10b981; transition:width 0.3s;"></div>
               </div>
               <div id="gm-staff-status-txt" style="font-size:0.79rem; color:#cbd5e1; font-weight:600;">
-                Hazır — Çalışan kamera önüne geçtiğinde butona basın.
+                Kamera bağlantısı kontrol ediliyor...
               </div>
             </div>
           </div>
@@ -520,6 +525,59 @@
     const startBtn = pm.querySelector('#gm-staff-start-btn');
     const progBar = pm.querySelector('#gm-staff-prog-bar');
     const statusTxt = pm.querySelector('#gm-staff-status-txt');
+    const fileInput = pm.querySelector('#gm-staff-file-input');
+
+    // Canlı kamera durumunu hemen kontrol edip göster
+    cameraFetch('/api/camera/status', { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((st) => {
+        if (!statusTxt) return;
+        if (st && (st.connected || st.last_frame_at)) {
+          statusTxt.innerHTML = '<span style="color:#34d399;">✅ Kamera canlı! Çalışan kamera önüne geçince butona basın.</span>';
+        } else if (st && st.configured) {
+          statusTxt.innerHTML = `<span style="color:#fbbf24;">⏳ Kamera (${escHtml(st.config?.host || '')}) bağlanıyor — butona basınca anlık kare çekmeyi dener.</span>`;
+        } else {
+          statusTxt.innerHTML = '<span style="color:#f87171;">⚠️ Kamera IP henüz kayıtlı değil (F8 ile kamera hesabını kaydedin veya aşağıdan fotoğraf seçin).</span>';
+        }
+      })
+      .catch(() => {
+        if (statusTxt) statusTxt.innerHTML = '<span style="color:#fbbf24;">ℹ️ Hazır — Kamera önünden veya fotoğraf seçerek kaydedebilirsiniz.</span>';
+      });
+
+    // Fotoğraf dosyasından çalışan kaydetme (kamera meşgul olsa bile %100 çalışır)
+    fileInput?.addEventListener('change', async () => {
+      const f = fileInput.files && fileInput.files[0];
+      if (!f) return;
+      const name = (pm.querySelector('#gm-staff-name-input')?.value || '').trim();
+      const role = pm.querySelector('#gm-staff-role-input')?.value || 'personel';
+      if (!name) {
+        if (statusTxt) statusTxt.innerHTML = '<span style="color:#f87171;">⚠️ Lütfen önce çalışanın adını yazın.</span>';
+        fileInput.value = '';
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = async () => {
+        try {
+          if (statusTxt) statusTxt.textContent = '⏳ Fotoğraftan çalışan kaydediliyor...';
+          const r = await cameraFetch('/api/camera/staff', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, role, image_base64: String(reader.result || '') })
+          });
+          const j = await r.json().catch(() => ({}));
+          if (j && j.ok) {
+            if (progBar) progBar.style.width = '100%';
+            if (statusTxt) statusTxt.innerHTML = `<span style="color:#34d399;">✅ "${escHtml(name)}" fotoğraftan hafızaya kaydedildi!</span>`;
+            if (typeof window.showToast === 'function') window.showToast(`✅ ${name} hafızaya kaydedildi!`);
+          } else if (statusTxt) {
+            statusTxt.innerHTML = `<span style="color:#f87171;">⚠️ ${escHtml((j && j.message) || 'Fotoğraf kaydedilemedi.')}</span>`;
+          }
+        } catch (_) {
+          if (statusTxt) statusTxt.innerHTML = '<span style="color:#f87171;">⚠️ Kamera servisine ulaşılamadı.</span>';
+        }
+      };
+      reader.readAsDataURL(f);
+    });
 
     startBtn?.addEventListener('click', async () => {
       if (staffEnrollRunning) return;

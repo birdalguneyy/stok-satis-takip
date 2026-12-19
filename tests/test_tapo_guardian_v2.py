@@ -235,7 +235,7 @@ class TapoGuardianV2Tests(unittest.TestCase):
         self.assertAlmostEqual(linked["total_spent"], 780.0)
 
     def test_three_tier_alarms_pos_prompts_and_employee_escalation(self) -> None:
-        # Tier 1: Pre-exit shelf reach -> 1x BIP + POS cashier warning
+        # Tier 1: Pre-exit shelf reach -> silent POS cashier warning (no false beep)
         warn_p = self.engine.trigger_pre_exit_shelf_beep(
             reason="Rafa el uzattı ve ürün almadı",
             customer_profile_id="CUST-0001",
@@ -244,7 +244,7 @@ class TapoGuardianV2Tests(unittest.TestCase):
             track_id=7,
             now_epoch=2000.0,
         )
-        self.assertEqual(warn_p["beep_count"], 1)
+        self.assertEqual(warn_p["beep_count"], 0)
         self.assertEqual(warn_p["kind"], "pos_cashier_warning")
         self.assertGreaterEqual(len(self.engine.get_pos_prompts()), 1)
 
@@ -362,15 +362,16 @@ class TapoGuardianV2Tests(unittest.TestCase):
         self.engine.stop_continuous_alarm(resolved_by="Test")
 
     def test_v131_unpaid_alarm_pushes_prompt_and_live_staff_capture(self) -> None:
-        # 1) Direct unpaid exit alarm MUST push a visible POS prompt AND stop_continuous_alarm MUST clear it
-        self.engine.trigger_unpaid_exit_alarm(reason="Direkt fişsiz çıkış testi", now_epoch=5000.0)
+        # 1) Missing receipt (eksik fiş) MUST push a silent screen-only warning (NO continuous beep!)
+        ev = self.engine.trigger_unpaid_exit_alarm(reason="Direkt fişsiz çıkış testi", now_epoch=5000.0)
+        self.assertEqual(ev["beep_count"], 0)
+        self.assertFalse(ev["continuous_alarm"])
+        self.assertFalse(self.engine.get_status()["continuous_alarm_active"])
         prompts = self.engine.get_pos_prompts()
         self.assertGreaterEqual(len(prompts), 1)
-        self.assertTrue(self.engine.get_status()["continuous_alarm_active"])
 
         self.engine.stop_continuous_alarm(resolved_by="Kasiyer")
         self.assertFalse(self.engine.get_status()["continuous_alarm_active"])
-        self.assertEqual(len(self.engine.get_pos_prompts()), 0)
 
         # 2) Live staff capture from camera frame
         f_live = np.full((360, 640, 3), 85, dtype=np.uint8)

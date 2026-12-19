@@ -60,7 +60,6 @@ module.exports.attach=function(main){
     if(k==='frame')image=v;
     if(k==='status'){status=v;image=''}
     if(k==='warning'||k==='alarm')warning=v;
-    if(k==='alarm'&&v.includes('POS'))shell.beep();
    }catch{}
   });
   child.once('close',()=>{

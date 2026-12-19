@@ -32,10 +32,7 @@ function watch(win,origin,dialog) {
       if(new URL(win.webContents.getURL()).origin!==origin) return;
       fs.mkdirSync(dir,{recursive:true});       for(const name of fs.readdirSync(dir).filter(n=>/^alert-\d+\.txt$/.test(n))){
         const file=path.join(dir,name);
-        const detail=fs.readFileSync(file,'utf8').slice(0,200);
         fs.renameSync(file,file+'.seen');
-        require('electron').shell.beep();
-        dialog.showMessageBox(win,{type:'warning',buttons:['Anladım'],title:'Mama Takip',message:'Poşetli çıkışı kontrol edin',detail});
       }
       if(Date.now()-fs.statSync(path.join(dir,'active')).mtimeMs<20000)
         await win.webContents.executeJavaScript("fetch('/api/sales/recent?limit=50',{cache:'no-store'}).then(r=>r.ok)");

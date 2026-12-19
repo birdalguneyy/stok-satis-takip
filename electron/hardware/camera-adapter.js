@@ -110,6 +110,7 @@ class CameraAdapter {
           username: creds.username || '',
           password: creds.password || '',
           record_stream: creds.streamPath || '/stream1',
+          analysis_stream: '/stream2',
           recording_dir: creds.recordingDir || undefined,
           motion_record_duration_seconds: 180,
           camera_model: 'Tapo TC71',
@@ -174,6 +175,23 @@ class CameraAdapter {
         this.sidecarReady = false;
         this.connected = false;
       });
+      // Stdout tamponlansa bile /health yoklayarak kamera bilgilerini mutlaka ilet
+      let tries = 0;
+      const syncTimer = setInterval(async () => {
+        tries += 1;
+        if (!this.sidecarProc || tries > 15) {
+          clearInterval(syncTimer);
+          return;
+        }
+        try {
+          const r = await fetch(`${this.sidecarOrigin}/health`);
+          if (r && r.ok) {
+            this.sidecarReady = true;
+            await this._pushVaultCredsToSidecar();
+            clearInterval(syncTimer);
+          }
+        } catch (_) {}
+      }, 2000);
     } catch (_) {
       this.sidecarProc = null;
       this.sidecarReady = false;
@@ -194,12 +212,11 @@ class CameraAdapter {
     const isUnpaidExit = kind === 'unpaid_exit_alarm';
     const isStolen = kind === 'product_stolen_alarm';
 
-    if (isStolen || isUnpaidExit) {
+    if (isStolen) {
       try {
         const { shell } = require('electron');
         if (shell && typeof shell.beep === 'function') {
-          const beeps = isStolen ? 3 : 2;
-          for (let i = 0; i < beeps; i++) {
+          for (let i = 0; i < 3; i++) {
             setTimeout(() => { try { shell.beep(); } catch (_) {} }, i * 250);
           }
         }

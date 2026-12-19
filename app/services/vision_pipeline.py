@@ -1246,6 +1246,7 @@ class TrackedPerson:
     broom_frames: int = 0
     reclassified_as_staff: bool = False
     carrying_bag: bool = False
+    entered_with_bag: bool = False
     bag_frames: int = 0
     touched_shelf: bool = False
     shelf_ids: List[str] = field(default_factory=list)
@@ -1445,14 +1446,14 @@ class PersonAndBagTracker:
                         new_exits.append(tr)
             tr.last_side = cur_side
 
-            # Dükkandan çıkmadan önce rafa el uzatıp alma/bırakma ve şüpheli hareket analizi
-            # Çalışan veya süpürge/paspas ile temizlik yapan kişide ASLA bip-bip alarmı üretme!
+            # Dükkandan çıkmadan önce usulsüz hareket analizi:
+            # Sadece yürüyüp geçen veya rafa dokunmayan kişide ASLA uyarı/bip üretme!
             if not tr.is_staff and not tr.holding_broom and cur_side == "inside":
-                if tr.touched_shelf and not tr.currently_reaching_shelf and not tr.pre_exit_beep_sent and not tr.has_receipt:
+                if tr.touched_shelf and tr.shelf_reach_frames >= 10 and not tr.currently_reaching_shelf and not tr.pre_exit_beep_sent and not tr.has_receipt:
                     tr.pre_exit_beep_sent = True
                     pre_exit_shelf_probes.append(tr)
 
-                if tr.suspicion_score >= 0.65 and not tr.suspicion_alert_sent and not tr.has_receipt:
+                if tr.suspicion_score >= 0.72 and not tr.suspicion_alert_sent and not tr.has_receipt:
                     tr.suspicion_alert_sent = True
                     suspicious_tracks.append(tr)
 
@@ -1510,13 +1511,16 @@ class PersonAndBagTracker:
                 tr.suspicion_score = 0.0
                 tr.suspicion_reasons.clear()
 
-        # Poşet taşıma kontrolü
+        # Poşet taşıma kontrolü — Dışarıdan elinde poşetle gelen müşteriyi ayırt et!
         had_bag = tr.carrying_bag
         if any(_boxes_overlap_or_near(box, b) for b in bags):
             tr.bag_frames += 1
             if tr.bag_frames >= 2:
                 tr.carrying_bag = True
-                if not had_bag and tr.touched_shelf and not tr.has_receipt:
+                # Dışarıdayken veya içeri girdikten ilk 4 saniye içinde zaten poşet varsa -> dışarıdan getirilmiş poşet!
+                if tr.last_side == "outside" or (now_epoch - tr.first_seen_epoch) <= 4.0 or not tr.ever_inside:
+                    tr.entered_with_bag = True
+                if not had_bag and not tr.entered_with_bag and tr.touched_shelf and tr.shelf_reach_frames >= 6 and not tr.has_receipt:
                     tr.suspicion_score = min(1.0, tr.suspicion_score + 0.55)
                     if "Raf teması sonrası poşet/gizleme hareketi" not in tr.suspicion_reasons:
                         tr.suspicion_reasons.append("Raf teması sonrası poşet/gizleme hareketi")

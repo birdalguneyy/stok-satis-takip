@@ -249,7 +249,7 @@ class TapoGuardianEngine:
             "outside_side": "right",
             "bag_hsv_low": [0, 0, 195],
             "bag_hsv_high": [179, 58, 255],
-            "shelf_depletion_threshold": 14.0,
+            "shelf_depletion_threshold": 22.0,
             "motion_pixel_threshold": 18.0,
             "max_storage_days": 14,
             "shelf_zones": list(DEFAULT_SHELF_ZONES),
@@ -628,15 +628,13 @@ class TapoGuardianEngine:
     def capture_staff_sample_from_live(self, *, name: str, role: str = "personel") -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """Kamera önündeki aktif kişiyi (veya merkez kişi kadrajını) yakalayıp çalışan hafızasına kaydeder."""
         import cv2
+        import numpy as np
         clean_name = str(name or "").strip()[:60]
         if not clean_name:
             return False, "Lütfen çalışan adını giriniz.", None
         with self._lock:
             src = self._latest_full_frame_bgr if self._latest_full_frame_bgr is not None else self._latest_frame_bgr
-            if src is None:
-                return False, "Henüz canlı kamera görüntüsü yok; kamera bağlanınca tekrar deneyin.", None
-            frame = src.copy()
-            # Kamera önünde aktif bir kişi izi varsa tam onun kutusunu kırp!
+            frame = src.copy() if src is not None else None
             best_tr = None
             best_area = 0
             for tr in self._person_tracker.tracks.values():
@@ -645,6 +643,22 @@ class TapoGuardianEngine:
                 if area > best_area:
                     best_area = area
                     best_tr = tr
+
+        # Eğer arka plan işçisi henüz kare almadıysa anında RTSP'den (/stream2 -> /stream1) kare çek!
+        if frame is None:
+            ok_snap, snap_msg, jpg_bytes = self.test_connection_and_snapshot()
+            if ok_snap and jpg_bytes:
+                arr = np.frombuffer(jpg_bytes, dtype=np.uint8)
+                frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if frame is not None:
+                    with self._lock:
+                        self._latest_full_frame_bgr = frame.copy()
+                        self._latest_frame_bgr = cv2.resize(frame, (320, 180))
+            else:
+                return False, f"Canlı kamera görüntüsü alınamadı: {snap_msg}", None
+
+        if frame is None:
+            return False, "Kamera karesi çözümlenemedi; bağlantıyı kontrol edin.", None
 
         fh, fw = frame.shape[:2]
         if best_tr is not None:
@@ -656,7 +670,6 @@ class TapoGuardianEngine:
             y2 = min(fh, int((py + ph) * sy))
             crop = frame[y1:y2, x1:x2] if (x2 > x1 + 16 and y2 > y1 + 24) else frame
         else:
-            # Kişi sabit duruyorsa (MOG2 arka plana almışsa) orta-merkez kişi kadrajını kırp
             x1, x2 = int(fw * 0.22), int(fw * 0.78)
             y1, y2 = int(fh * 0.08), int(fh * 0.94)
             crop = frame[y1:y2, x1:x2]
@@ -1477,7 +1490,7 @@ class TapoGuardianEngine:
                 "id": f"pos_warn_{uuid.uuid4().hex[:10]}",
                 "kind": "pos_cashier_warning",
                 "severity": "warning" if not is_suspicious else "danger",
-                "beep_count": 1,
+                "beep_count": 0,
                 "occurred_at": occ_str,
                 "epoch": ts,
                 "track_id": track_id,
@@ -1486,8 +1499,8 @@ class TapoGuardianEngine:
                 "shelf_ids": list(shelf_ids or []),
                 "snapshot_rel": snap_rel,
                 "resolved": False,
-                "title": "⚠️ Kasiyer Dikkat — Şüpheli Hareket" if is_suspicious else "🔔 Raf Teması Algılandı (1x BİP)",
-                "question": f"{cust_lbl}: {reason}. Müşteri dükkandan çıkmadan takip edin.",
+                "title": "⚠️ Kasiyer Dikkat — Şüpheli Hareket" if is_suspicious else "👀 Raf Teması (Sessiz Ekran Uyarısı)",
+                "question": f"{cust_lbl}: {reason}. (Sesli alarm çalmaz, yalnızca bilgi amaçlıdır.)",
             })
             self._events.append({
                 "id": prompt["id"],
@@ -1500,15 +1513,11 @@ class TapoGuardianEngine:
                 "customer_label": cust_lbl,
                 "shelf_ids": list(shelf_ids or []),
                 "snapshot_rel": snap_rel,
-                "beep_count": 1,
+                "beep_count": 0,
                 "status": "cashier_notified",
-                "summary": f"🔔 [1x BİP] {cust_lbl} — {reason}",
+                "summary": f"👀 {cust_lbl} — {reason}",
             })
             self._save_events()
-
-        if self._config.get("audible_alarm_enabled", True) and (ts - self._last_alarm_beep_epoch) >= 2.0:
-            self._last_alarm_beep_epoch = ts
-            trigger_bip_bip_alarm(repeat=1, freq_hz=1450, duration_ms=150, pause_ms=80)
         return prompt
 
     def trigger_product_stolen_alarm(
@@ -1634,21 +1643,22 @@ class TapoGuardianEngine:
                 "evidence_annotated_rel": ev_ss.get("annotated_rel"),
                 "person_crop_rel": ev_ss.get("person_crop_rel"),
                 "clip_rel": clip_ref,
-                "status": "unpaid_exit_alarm",
-                "continuous_alarm": bool(self._config.get("continuous_theft_alarm_enabled", True)),
-                "beep_triggered": bool(self._config.get("audible_alarm_enabled", True)),
+                "status": "unpaid_exit_warning",
+                "continuous_alarm": False,
+                "beep_count": 0,
+                "beep_triggered": False,
                 "summary": (
-                    f"🚨 SÜREKLİ BİP BİP ALARM — Fişsiz Çıkış! {reason}"
+                    f"⚠️ Eksik Fiş / Fişsiz Çıkış Uyarısı — {reason}"
                     + (" (Poşet tespit edildi)" if carrying_bag else "")
                 ),
             }
             self._events.append(ev)
             self._push_pos_prompt_locked({
                 "id": f"pos_unpaid_{uuid.uuid4().hex[:8]}",
-                "kind": "exit_intervention_prompt",
-                "severity": "critical",
-                "beep_count": 2,
-                "continuous_alarm": bool(self._config.get("continuous_theft_alarm_enabled", True)),
+                "kind": "no_purchase_exit_prompt",
+                "severity": "warning",
+                "beep_count": 0,
+                "continuous_alarm": False,
                 "occurred_at": occ_str,
                 "epoch": ts,
                 "track_id": track_id,
@@ -1657,23 +1667,16 @@ class TapoGuardianEngine:
                 "person_crop_rel": ev_ss.get("person_crop_rel"),
                 "clip_rel": clip_ref,
                 "resolved": False,
-                "title": "🚨 BİP BİP ALARM — FİŞSİZ ÇIKIŞ (SUSTURMAK İÇİN TIKLA)",
-                "question": f"{reason} — Kontrol ettiyseniz alarmı susturun veya hırsızlık bildirin.",
+                "title": "⚠️ Eksik Fiş / Çıkış Uyarısı (Sessiz)",
+                "question": f"{reason} — Müşteri bir şey almadan çıktı, doğru mu? (Hırsızlık varsa 'Ürün Aldı'ya basın.)",
             })
             self._save_events()
-
-        if self._config.get("continuous_theft_alarm_enabled", True):
-            # Çalışan fark etmese bile çıktığı anda alarm devamlı çalar!
-            self.start_continuous_alarm(reason=reason, alarm_id=ev["id"])
-        elif self._config.get("audible_alarm_enabled", True) and (ts - self._last_alarm_beep_epoch) >= 3.0:
-            self._last_alarm_beep_epoch = ts
-            trigger_bip_bip_alarm(repeat=2, freq_hz=1950, duration_ms=190, pause_ms=110)
 
         if callable(self.on_theft_alert):
             try:
                 self.on_theft_alert(ev)
             except Exception as exc:
-                logger.warning("Ödemesiz çıkış alarmı callback hatası: %s", exc)
+                logger.warning("Eksik fiş uyarısı callback hatası: %s", exc)
         return ev
 
     # ------------------------------------------------------------------
@@ -1706,35 +1709,54 @@ class TapoGuardianEngine:
             return False, "OpenCV (cv2) kütüphanesi bulunamadı.", None
 
         os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;5000000"
-        cap = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG)
-        try:
-            if not cap or not cap.isOpened():
-                return (
-                    False,
-                    f"Tapo TC71 ({host}:{cfg.get('rtsp_port', 554)}) RTSP akışına bağlanılamadı. "
-                    "Tapo uygulamasından 'Kamera Hesabı (Camera Account)' açtığınızdan ve IP/şifrenin doğru olduğundan emin olunuz.",
-                    None,
-                )
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                return False, "Tapo TC71 bağlantısı kuruldu ancak görüntü karesi okunamadı.", None
-            enc_ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-            if not enc_ok:
-                return False, "Görüntü JPEG formatına dönüştürülemedi.", None
-            jpeg_bytes = buf.tobytes()
-            with self._lock:
-                self._latest_jpeg = jpeg_bytes
-                self._last_frame_at = get_turkey_now_str()
-                self._last_error = None
-            h, w = frame.shape[:2]
-            return True, f"✅ Tapo TC71 bağlantısı başarılı ({w}x{h}). Canlı görüntü alındı!", jpeg_bytes
-        except Exception as exc:
-            return False, f"Kamera bağlantı hatası: {exc}", None
-        finally:
+        candidate_paths = []
+        for sp in (cfg.get("analysis_stream") or "/stream2", cfg.get("record_stream") or "/stream1", "/stream2", "/stream1"):
+            if sp not in candidate_paths:
+                candidate_paths.append(sp)
+
+        last_err_msg = ""
+        for sp in candidate_paths:
             try:
-                cap.release()
-            except Exception:
-                pass
+                rtsp_url = build_tapo_rtsp_url(
+                    host=host,
+                    username=str(cfg.get("username") or ""),
+                    password=str(cfg.get("password") or ""),
+                    rtsp_port=int(cfg.get("rtsp_port") or 554),
+                    stream_path=sp,
+                )
+            except ValueError as ve:
+                return False, str(ve), None
+
+            cap = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG)
+            try:
+                if not cap or not cap.isOpened():
+                    last_err_msg = f"Tapo ({host}:{cfg.get('rtsp_port', 554)}{sp}) RTSP akışına bağlanılamadı."
+                    continue
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    last_err_msg = f"Tapo ({sp}) bağlantısı kuruldu ancak kare okunamadı."
+                    continue
+                enc_ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+                if not enc_ok:
+                    last_err_msg = "Görüntü JPEG formatına dönüştürülemedi."
+                    continue
+                jpeg_bytes = buf.tobytes()
+                with self._lock:
+                    self._latest_jpeg = jpeg_bytes
+                    self._latest_full_frame_bgr = frame.copy()
+                    self._latest_frame_bgr = cv2.resize(frame, (320, 180))
+                    self._last_frame_at = get_turkey_now_str()
+                    self._last_error = None
+                h, w = frame.shape[:2]
+                return True, f"✅ Tapo bağlantısı başarılı ({w}x{h} · {sp}). Canlı görüntü alındı!", jpeg_bytes
+            except Exception as exc:
+                last_err_msg = f"Kamera bağlantı hatası: {exc}"
+            finally:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+        return False, last_err_msg or "Tapo RTSP akışına bağlanılamadı.", None
 
     def get_latest_snapshot(self) -> Optional[bytes]:
         with self._lock:
@@ -2027,8 +2049,9 @@ class TapoGuardianEngine:
 
                 if not has_paid:
                     has_product_missing = bool(self._pending_pickups)
+                    store_bag_acquired = bool(tr.carrying_bag and not tr.entered_with_bag)
                     if has_product_missing and self._config.get("unpaid_exit_instant_alarm", True):
-                        # Raftan ürün eksildiği tespit edilmiş ve fişsiz çıkılmış -> 3x BİP BİP BİP!
+                        # Gerçekten raftan ürün eksildiği tespit edilmiş ve fişsiz çıkılmış -> hırsızlık alarmı!
                         al = self.trigger_product_stolen_alarm(
                             reason=f"{cust_lbl} raftan alınan ürünle fişsiz çıkış yaptı!",
                             shelf_name=str(self._pending_pickups[-1].get("shelf_name") or "Mağaza Rafı"),
@@ -2039,11 +2062,14 @@ class TapoGuardianEngine:
                             now_epoch=ts,
                         )
                         instant_alarms.append(al)
-                    elif (tr.touched_shelf or tr.carrying_bag) and self._config.get("unpaid_exit_instant_alarm", True):
-                        # Rafa el gitmişti, çıktıktan sonra 2x BİP BİP çal + çalışan durdurmazsa hırsızlık olarak bildir!
+                    elif tr.entered_with_bag and not has_product_missing:
+                        # Müşteri dışarıdan zaten elinde poşetle gelmişti ve raftan ürün eksilmedi -> Hırsızlık / eksik fiş DEME!
+                        pass
+                    elif (store_bag_acquired or (tr.touched_shelf and tr.shelf_reach_frames >= 8)) and self._config.get("ask_on_no_purchase_exit", True):
+                        # Eksik fiş şüphesi -> SADECE EKRANA SESSİZ UYARI gönder (bip ötmez!)
                         al = self.trigger_unpaid_exit_alarm(
-                            reason=f"{cust_lbl} raf teması sonrası bir şey almadan/fişsiz çıktı",
-                            carrying_bag=tr.carrying_bag,
+                            reason=f"{cust_lbl} fişsiz çıkış yaptı",
+                            carrying_bag=store_bag_acquired,
                             shelf_ids=tr.shelf_ids,
                             track_id=tr.track_id,
                             snapshot_jpeg=cur_jpeg,
@@ -2051,43 +2077,8 @@ class TapoGuardianEngine:
                             now_epoch=ts,
                         )
                         instant_alarms.append(al)
-                        wait_emp = float(self._config.get("employee_intervention_seconds") or 25.0)
-                        iv_id = f"iv_{uuid.uuid4().hex[:8]}"
-                        with self._lock:
-                            self._pending_interventions.append({
-                                "id": iv_id,
-                                "epoch": ts,
-                                "deadline_epoch": ts + wait_emp,
-                                "customer_profile_id": tr.customer_profile_id,
-                                "customer_label": cust_lbl,
-                                "shelf_name": ", ".join(tr.shelf_ids) or "Mağaza Rafı",
-                                "snapshot_rel": snap_rel,
-                                "status": "waiting_employee",
-                            })
-                            self._push_pos_prompt_locked({
-                                "id": f"pos_iv_{uuid.uuid4().hex[:8]}",
-                                "kind": "exit_intervention_prompt",
-                                "severity": "danger",
-                                "beep_count": 2,
-                                "intervention_id": iv_id,
-                                "deadline_epoch": ts + wait_emp,
-                                "occurred_at": occ_str if "occ_str" in locals() else now_str,
-                                "epoch": ts,
-                                "customer_profile_id": tr.customer_profile_id,
-                                "customer_label": cust_lbl,
-                                "shelf_name": ", ".join(tr.shelf_ids) or "Mağaza Rafı",
-                                "snapshot_rel": al.get("snapshot_rel") or snap_rel,
-                                "person_crop_rel": al.get("person_crop_rel"),
-                                "clip_rel": al.get("clip_rel"),
-                                "resolved": False,
-                                "title": "🚨 BİP BİP — Müşteri Raf Teması Sonrası Çıktı!",
-                                "question": (
-                                    f"Müşteri ({cust_lbl}) bir şey almadan çıktı, doğru mu? "
-                                    f"({int(wait_emp)} sn içinde onaylanmazsa hırsızlık olayı olarak bildirilecek!)"
-                                ),
-                            })
                     elif self._config.get("ask_on_no_purchase_exit", True):
-                        # Normal fişsiz çıkış -> POS ekranına "Müşteri bir şey almadan çıktı, doğru mu?" diye sor
+                        # Normal almadan çıkış -> SADECE ekrana sessiz onay sorusu sor (bip ötmez!)
                         with self._lock:
                             self._push_pos_prompt_locked({
                                 "id": f"pos_ask_{uuid.uuid4().hex[:8]}",
@@ -2301,29 +2292,39 @@ class TapoGuardianEngine:
             cfg = dict(self._config)
             if not cfg.get("enabled") or not cfg.get("host"):
                 break
-            try:
-                stream_path = cfg.get("record_stream") if cfg.get("record_to_pc") else cfg.get("analysis_stream")
-                rtsp_url = build_tapo_rtsp_url(
-                    host=cfg["host"],
-                    username=cfg.get("username", ""),
-                    password=cfg.get("password", ""),
-                    rtsp_port=int(cfg.get("rtsp_port") or 554),
-                    stream_path=stream_path or "/stream1",
-                )
-            except Exception as exc:
-                self._last_error = str(exc)
-                self._connected = False
-                self._stop_event.wait(10.0)
-                continue
+            # Alt akış (/stream2) öncelikli: GallusVideo veya telefon uygulaması /stream1'i tutsa bile çakışmaz!
+            stream_candidates = []
+            for sp in (cfg.get("analysis_stream") or "/stream2", cfg.get("record_stream") or "/stream1"):
+                if sp not in stream_candidates:
+                    stream_candidates.append(sp)
+            cap = None
+            opened_stream = None
+            for sp in stream_candidates:
+                try:
+                    rtsp_url = build_tapo_rtsp_url(
+                        host=cfg["host"],
+                        username=cfg.get("username", ""),
+                        password=cfg.get("password", ""),
+                        rtsp_port=int(cfg.get("rtsp_port") or 554),
+                        stream_path=sp,
+                    )
+                except Exception as exc:
+                    self._last_error = str(exc)
+                    continue
+                c_try = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG)
+                if c_try and c_try.isOpened():
+                    cap = c_try
+                    opened_stream = sp
+                    break
+                if c_try:
+                    try:
+                        c_try.release()
+                    except Exception:
+                        pass
 
-            cap = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG)
             if not cap or not cap.isOpened():
                 self._connected = False
-                self._last_error = f"Tapo TC71 ({cfg['host']}) RTSP akışı bekleniyor..."
-                try:
-                    cap.release()
-                except Exception:
-                    pass
+                self._last_error = f"Tapo ({cfg['host']}) RTSP akışı bekleniyor..."
                 self._stop_event.wait(8.0)
                 continue
 

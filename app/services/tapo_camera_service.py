@@ -135,6 +135,21 @@ def build_tapo_rtsp_url(
     return f"rtsp://{auth_part}{clean_host}:{port}{path}"
 
 
+def recording_person_tracks(tracks, detected_people, ts):
+    """Confirm fresh foreground tracks with an independent person detector."""
+    matched = []
+    for track in tracks:
+        if track.last_side != "inside" or ts - track.last_seen_epoch > 0.6 or ts - track.first_seen_epoch < 0.6:
+            continue
+        x, y, w, h = track.box
+        for px, py, pw, ph in detected_people:
+            overlap = max(0, min(x + w, px + pw) - max(x, px)) * max(0, min(y + h, py + ph) - max(y, py))
+            if overlap >= 0.35 * min(w * h, pw * ph):
+                matched.append(track)
+                break
+    return matched
+
+
 class MotionRecordingPolicy:
     """Debounce movement, distinguish active cleaning, and bound each clip."""
 
@@ -191,6 +206,8 @@ class TapoGuardianEngine:
             e for e in self._events
             if e.get("kind") == "shelf_pickup" and e.get("status") in ("waiting_customer_exit", "waiting_receipt")
         ]
+        if self.desktop_recording:
+            self._pending_pickups.clear()
         self._recent_sales: List[Dict[str, Any]] = []
         self._pos_prompts: List[Dict[str, Any]] = []
         self._pending_interventions: List[Dict[str, Any]] = []
@@ -222,6 +239,9 @@ class TapoGuardianEngine:
         self._recent_frames_ring: collections.deque = collections.deque(maxlen=50)
         self._broom_detected_until: float = 0.0
         self._active_motion_session: Optional[Dict[str, Any]] = None
+        self._recording_person_detector = None
+        self._recording_people = []
+        self._recording_people_checked = None
         self._last_alarm_beep_epoch: float = 0.0
         self._last_cleanup_epoch: float = 0.0
 
@@ -345,7 +365,8 @@ class TapoGuardianEngine:
         config.update(
             recording_dir=str(self.storage_dir), motion_record_duration_seconds=4,
             audible_alarm_enabled=False, continuous_theft_alarm_enabled=False,
-            unpaid_exit_instant_alarm=False, max_storage_days=min(3, int(config.get("max_storage_days") or 3)),
+            unpaid_exit_instant_alarm=False, ask_on_no_purchase_exit=False, shelf_guard_enabled=False,
+            max_storage_days=min(3, int(config.get("max_storage_days") or 3)),
         )
 
     def update_config(self, patch: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
@@ -613,6 +634,8 @@ class TapoGuardianEngine:
     # SÜREKLİ HIRSIZLIK ALARMI (ÇALIŞAN DURDURANA KADAR DEVAMLI ÇALAR)
     # ------------------------------------------------------------------
     def start_continuous_alarm(self, *, reason: str, alarm_id: Optional[str] = None, max_duration_sec: float = 300.0) -> Dict[str, Any]:
+        if self.desktop_recording:
+            return {"ok": False, "message": "Otomatik kamera sireni kapalı."}
         with self._lock:
             self._continuous_alarm_active = True
             self._continuous_alarm_reason = str(reason or "Hırsızlık / Fişsiz Çıkış Alarmı")
@@ -1599,6 +1622,7 @@ class TapoGuardianEngine:
                 "id": f"stolen_{uuid.uuid4().hex[:10]}",
                 "event_uuid": str(uuid.uuid4()),
                 "kind": "product_stolen_alarm",
+                "confirmed_by_staff": confirmed_by_staff,
                 "camera_model": self._config.get("camera_model") or "Tapo TC71",
                 "shelf_name": shelf_name,
                 "product_slot_id": product_slot_id,
@@ -1884,10 +1908,9 @@ class TapoGuardianEngine:
             }
 
         # 0.5) Otomatik Kapı, Zemin, Masa, Raf Reyonları, Ürün Yuvaları ve Gelişmiş Ortam Temizliği Keşfi
-        cleaning_activity = {}
         if self._config.get("auto_scene_discovery_enabled", True):
             auto_layout = self._scene_detector.discover_layout(small, now_epoch=ts)
-            cleaning_activity = self._scene_detector.update_cleaning_activity(
+            self._scene_detector.update_cleaning_activity(
                 gray_blur, frame_bgr=small, timestamp_str=now_str,
             )
         else:
@@ -2038,34 +2061,36 @@ class TapoGuardianEngine:
                         "summary": f"🟢 Müşteri Dükkana Girdi ({tr.customer_label or f'İz #{tr.track_id}'})",
                     })
 
-            # Dükkandan çıkmadan ÖNCE rafa el uzatma -> 1x BİP + Kasiyer POS uyarısı
-            for tr in tracker_res["pre_exit_shelf_probes"]:
-                self.trigger_pre_exit_shelf_beep(
-                    reason="Rafa el uzattı ve henüz ödeme/fiş yapmadı",
-                    customer_profile_id=tr.customer_profile_id,
-                    customer_label=tr.customer_label,
-                    shelf_ids=tr.shelf_ids,
-                    track_id=tr.track_id,
-                    is_suspicious=False,
-                    snapshot_jpeg=cur_jpeg,
-                    occurred_at=now_str,
-                    now_epoch=ts,
-                )
+            # A track touching a shelf is not an incident on the desktop.
+            if not self.desktop_recording:
+                # Dükkandan çıkmadan ÖNCE rafa el uzatma -> 1x BİP + Kasiyer POS uyarısı
+                for tr in tracker_res["pre_exit_shelf_probes"]:
+                    self.trigger_pre_exit_shelf_beep(
+                        reason="Rafa el uzattı ve henüz ödeme/fiş yapmadı",
+                        customer_profile_id=tr.customer_profile_id,
+                        customer_label=tr.customer_label,
+                        shelf_ids=tr.shelf_ids,
+                        track_id=tr.track_id,
+                        is_suspicious=False,
+                        snapshot_jpeg=cur_jpeg,
+                        occurred_at=now_str,
+                        now_epoch=ts,
+                    )
 
-            # İçeride şüpheli/usulsüz hareket -> 1x BİP + Kasiyer POS kırmızı uyarı yazısı
-            for tr in tracker_res["suspicious_tracks"]:
-                reasons_txt = ", ".join(tr.suspicion_reasons) or "Şüpheli raf ve poşet hareketi"
-                self.trigger_pre_exit_shelf_beep(
-                    reason=f"Usulsüz/şüpheli hareket ({reasons_txt})",
-                    customer_profile_id=tr.customer_profile_id,
-                    customer_label=tr.customer_label,
-                    shelf_ids=tr.shelf_ids,
-                    track_id=tr.track_id,
-                    is_suspicious=True,
-                    snapshot_jpeg=cur_jpeg,
-                    occurred_at=now_str,
-                    now_epoch=ts,
-                )
+                # İçeride şüpheli/usulsüz hareket -> 1x BİP + Kasiyer POS kırmızı uyarı yazısı
+                for tr in tracker_res["suspicious_tracks"]:
+                    reasons_txt = ", ".join(tr.suspicion_reasons) or "Şüpheli raf ve poşet hareketi"
+                    self.trigger_pre_exit_shelf_beep(
+                        reason=f"Usulsüz/şüpheli hareket ({reasons_txt})",
+                        customer_profile_id=tr.customer_profile_id,
+                        customer_label=tr.customer_label,
+                        shelf_ids=tr.shelf_ids,
+                        track_id=tr.track_id,
+                        is_suspicious=True,
+                        snapshot_jpeg=cur_jpeg,
+                        occurred_at=now_str,
+                        now_epoch=ts,
+                    )
 
             # Dükkandan Çıkış: 1) Bir şey almadan çıktıysa POS'ta sor, 2) Raf teması varsa 2x BİP BİP + çalışan müdahale sayacı, 3) Ürün eksildiyse 3x BİP BİP BİP!
             for tr in tracker_res["new_exits"]:
@@ -2270,7 +2295,7 @@ class TapoGuardianEngine:
 
         # 4) Çıkış Kapısı Bölgesi (Exit ROI) Kontrolü
         exits_triggered = 0
-        if self._pending_pickups and not staff_only_active:
+        if not self.desktop_recording and self._pending_pickups and not staff_only_active:
             ex1 = max(0, min(w_s - 4, int(float(exit_zone.get("x", 0.66)) * w_s)))
             ey1 = max(0, min(h_s - 4, int(float(exit_zone.get("y", 0.08)) * h_s)))
             ex2 = max(ex1 + 4, min(w_s, int((float(exit_zone.get("x", 0.66)) + float(exit_zone.get("w", 0.30))) * w_s)))
@@ -2285,27 +2310,40 @@ class TapoGuardianEngine:
                     exits_triggered = self.register_customer_exit(now_epoch=ts, exit_jpeg=cur_jpeg)
 
         alerts = self.evaluate_pending_pickups(now_epoch=ts)
-        cleaning_tools = any(
-            track.holding_broom and track.last_side == "inside"
-            for track in tracker_res["active_tracks"]
-        )
-        staff_table_activity = False
-        tables = auto_layout.get("table_zones") or []
-        if tables and "tables" in cleaning_activity.get("active_zones", []):
-            table = tables[0]
-            left, top = table["x"] * w_s, table["y"] * h_s
-            right, bottom = left + table["w"] * w_s, top + table["h"] * h_s
-            staff_table_activity = any(
-                track.is_staff and track.last_side == "inside"
-                and track.box[0] < right and track.box[0] + track.box[2] > left
-                and track.box[1] < bottom and track.box[1] + track.box[3] > top
-                for track in tracker_res["active_tracks"]
-            )
+        recording_tracks = tracker_res["active_tracks"]
+        if self.desktop_recording:
+            if 0.008 <= global_motion_ratio <= 0.45 and (
+                self._recording_people_checked is None or ts - self._recording_people_checked >= 0.65
+            ):
+                if self._recording_person_detector is None:
+                    self._recording_person_detector = cv2.HOGDescriptor()
+                    self._recording_person_detector.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+                sample = cv2.resize(small, (480, 270))
+                boxes, weights = self._recording_person_detector.detectMultiScale(
+                    sample, winStride=(8, 8), padding=(8, 8), scale=1.08,
+                )
+                self._recording_people = [
+                    tuple(round(int(coordinate) / 1.5) for coordinate in box)
+                    for box, confidence in zip(boxes, weights) if float(confidence) >= 0.55
+                ]
+                self._recording_people_checked = ts
+            if self._recording_people_checked is None or ts - self._recording_people_checked > 1.25:
+                self._recording_people = []
+            recording_tracks = recording_person_tracks(recording_tracks, self._recording_people, ts)
+
+        person_motion = False
+        for track in recording_tracks:
+            x, y, width, height = track.box
+            region = frame_diff[y:y + height, x:x + width]
+            if region.size and np.mean(region > motion_thresh) >= 0.035:
+                person_motion = True
+                break
+        cleaning_tools = any(track.holding_broom for track in recording_tracks)
         return {
             "motion": has_motion,
-            "motion_for_recording": 0.018 <= global_motion_ratio <= 0.55
+            "motion_for_recording": person_motion and 0.008 <= global_motion_ratio <= 0.45
                                     and self._config.get("motion_detection_enabled", True),
-            "cleaning_detected": cleaning_tools or staff_table_activity,
+            "cleaning_detected": cleaning_tools,
             "pickups": new_pickups,
             "exits": exits_triggered,
             "alerts": alerts + instant_alarms,

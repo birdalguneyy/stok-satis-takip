@@ -23,6 +23,31 @@ if str(ROOT_DIR) not in sys.path:
 from app.services.tapo_camera_service import TapoGuardianEngine  # noqa: E402
 
 
+def machine_seal(data: bytes, *, decrypt: bool = False) -> bytes:
+    """Protect the camera login at Windows machine scope using DPAPI."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("length", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_ubyte))]
+
+    source = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+    incoming, outgoing = Blob(len(data), source), Blob()
+    crypt32 = ctypes.WinDLL("Crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("Kernel32", use_last_error=True)
+    kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    operation = crypt32.CryptUnprotectData if decrypt else crypt32.CryptProtectData
+    success = operation(ctypes.byref(incoming), None, None, None, None,
+                        1 if decrypt else 5, ctypes.byref(outgoing))
+    if not success:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.string_at(outgoing.data, outgoing.length)
+    finally:
+        kernel32.LocalFree(outgoing.data)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=18429)
@@ -41,6 +66,8 @@ def main() -> None:
             pass
 
     engine = TapoGuardianEngine(storage_dir=storage_dir, on_theft_alert=_emit_alert, desktop_recording=True)
+    access_path = storage_dir / "camera_access.dpapi"
+    access_keys = ("host", "rtsp_port", "username", "password", "record_stream", "analysis_stream")
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *log_args) -> None:
@@ -69,7 +96,7 @@ def main() -> None:
             p = parsed.path
             qs = parse_qs(parsed.query)
             if p == "/health":
-                self._send_json(200, {"ok": True, **engine.get_status()})
+                self._send_json(200, {"ok": True, **engine.get_status(), "shared_camera_ready": access_path.is_file()})
                 return
             if p == "/api/camera/status":
                 self._send_json(200, engine.get_status())
@@ -143,7 +170,24 @@ def main() -> None:
             p = parsed.path
             body = self._read_json()
             if p == "/api/camera/config":
+                if body.pop("forget_shared_credentials", False) is True:
+                    try:
+                        access_path.unlink(missing_ok=True)
+                    except OSError:
+                        self._send_json(500, {"ok": False, "message": "Paylaşılan kamera hesabı kaldırılamadı."})
+                        return
+                    body.update(enabled=False)
                 ok, msg, cfg = engine.update_config(body)
+                if ok and body.get("password") and body.get("host"):
+                    try:
+                        with engine._lock:
+                            credentials = {key: engine._config.get(key) for key in access_keys}
+                            pending = access_path.with_suffix(".tmp")
+                            pending.write_bytes(machine_seal(json.dumps(credentials).encode("utf-8")))
+                            pending.replace(access_path)
+                    except OSError:
+                        self._send_json(500, {"ok": False, "message": "Paylaşılan Windows kamera ayarı kaydedilemedi."})
+                        return
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "config": cfg, "status": engine.get_status()})
                 return
             if p == "/api/camera/test":
@@ -279,6 +323,13 @@ def main() -> None:
             self._send_json(404, {"ok": False, "message": "Not Found"})
 
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    if access_path.is_file():
+        try:
+            access = json.loads(machine_seal(access_path.read_bytes(), decrypt=True))
+            if engine.get_public_config().get("enabled") and access.get("host") and access.get("password"):
+                engine.update_config({key: access[key] for key in access_keys if key in access})
+        except (OSError, ValueError):
+            engine._last_error = "Paylaşılan kamera hesabı açılamadı. Kamera ayarlarını yeniden kaydedin."
     sys.stdout.write(f"TAPO_WORKER_READY:{args.port}\n")
     sys.stdout.flush()
     srv.serve_forever()

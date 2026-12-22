@@ -342,3 +342,65 @@ test('SqliteOfflineStore blocks test/heartbeat notifications, coalesces repeated
   store.close();
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('Gallus login switches to its trusted backup on outage and preserves PIN rejection', async () => {
+  const primary = 'https://stok-satis-takip-3g6s.onrender.com';
+  const backup = 'https://stok-satis-takip.onrender.com';
+  const calls = [];
+  const updates = [];
+  let primaryStatus = 503;
+  const server = new LocalDesktopServer({
+    settingsStore: {update: patch => updates.push(patch)},
+    fetchImpl: async (url, options) => {
+      calls.push({url, options});
+      if (url.startsWith(primary)) return new Response('{}', {status: primaryStatus});
+      return Response.json({ok: true, token: 'fixture-token'});
+    }
+  });
+  const loginRequest = {method: 'POST', body: '{"pin":"fixture"}'};
+  const first = await server._fetchLogin(primary, '/api/gate/verify', loginRequest);
+  assert.equal(first.status, 200);
+  assert.deepEqual(updates, [{renderUrl: backup}]);
+  assert.equal(calls[1].url, backup + '/api/gate/verify');
+  assert.equal(calls[1].options.redirect, 'error');
+  calls.length = 0;
+  primaryStatus = 429;
+  const rejected = await server._fetchLogin(primary, '/api/gate/verify', loginRequest);
+  assert.equal(rejected.status, 429);
+  assert.equal(calls.length, 1);
+  calls.length = 0;
+  await server._fetchLogin('https://custom.example', '/api/gate/verify', loginRequest);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /^https:\/\/custom\.example\//);
+});
+
+test('desktop daily archive saves current days locally without downloading an existing copy again', async () => {
+  const os = require('os');
+  const fs = require('fs');
+  const path = require('path');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gallus-archive-'));
+  try {
+    const calls = [];
+    const server = new LocalDesktopServer({
+      settingsStore: {userDataDir: root, getSecret: () => JSON.stringify({
+        admin: {token: 'archive-test', role: 'patron', expiresAt: Date.now() + 60000}
+      })},
+      fetchImpl: async url => {
+        calls.push(url);
+        const date = new URL(url).searchParams.get('date');
+        return Response.json({ok: true, date, metrics: {revenue: 42}, rows: []});
+      }
+    });
+    const scope = server._dailyArchiveDirectory({headers: {'x-gate-token': 'archive-test'}});
+    assert.ok(scope);
+    assert.equal(server._dailyArchiveDirectory({headers: {'x-gate-token': 'different'}}), null);
+    await server._saveDailyArchives(scope, 'https://example.test', {});
+    assert.equal(calls.length, 2);
+    assert.equal(fs.readdirSync(scope).length, 2);
+    server._archiveAttempts.clear();
+    await server._saveDailyArchives(scope, 'https://example.test', {});
+    assert.equal(calls.length, 2);
+  } finally {
+    fs.rmSync(root, {recursive: true, force: true});
+  }
+});

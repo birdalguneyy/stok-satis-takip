@@ -738,7 +738,7 @@ class FinanceControlService:
         direction = "up" if diff > 0.005 else ("down" if diff < -0.005 else "flat")
         return {"pct": pct, "abs": diff, "dir": direction}
 
-    def overview(self, user_id, *, preset="today", start=None, end=None, filters=None) -> Dict[str, Any]:
+    def overview(self, user_id, *, preset="today", start=None, end=None, filters=None, hydrate_comparisons=True) -> Dict[str, Any]:
         uid = self._uid(user_id)
         start, end, label = resolve_date_preset(preset, start, end)
         self._hydrate(start, end, uid)
@@ -754,8 +754,12 @@ class FinanceControlService:
         def prior(lo, hi):
             if not lo or not hi:
                 return {}
-            self._hydrate(lo, hi, uid)
-            return self.compute_metrics(self._fetch_filtered(uid, lo, hi, filters))
+            if hydrate_comparisons:
+                self._hydrate(lo, hi, uid)
+            previous = self._fetch_filtered(uid, lo, hi, filters)
+            if not hydrate_comparisons and not any(previous[key] for key in ("sales", "expenses", "movements", "cash_days")):
+                return {}
+            return self.compute_metrics(previous)
 
         prev_m = prior(p_start, p_end)
         week_m = prior(w_start, w_end)
@@ -831,11 +835,12 @@ class FinanceControlService:
         return {"staff": staff, "brands": brands, "categories": cats, "customers": customers}
 
     def unified_ledger(
-        self, user_id, *, preset="today", start=None, end=None, filters=None, page=1, page_size=80, sort="ts", direction="desc", export_all=False
+        self, user_id, *, preset="today", start=None, end=None, filters=None, page=1, page_size=80, sort="ts", direction="desc", export_all=False, hydrate=True
     ) -> Dict[str, Any]:
         uid = self._uid(user_id)
         start, end, label = resolve_date_preset(preset, start, end)
-        self._hydrate(start, end, uid)
+        if hydrate:
+            self._hydrate(start, end, uid)
         bundle = self._fetch_filtered(uid, start, end, filters)
         tx_filter = str((filters or {}).get("tx_type") or "").strip().lower()
         rows: List[Dict[str, Any]] = []

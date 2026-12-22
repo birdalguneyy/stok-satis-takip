@@ -164,6 +164,17 @@ class ReportingCenterTests(unittest.TestCase):
         self.assertEqual(json.loads(audit["old_value"])["amount"], 40)
         self.assertEqual(json.loads(audit["new_value"])["cash_effect_delta"], 15)
 
+    def test_daily_pc_archive_does_not_hydrate_or_allow_staff(self):
+        path = f"/api/reporting/daily-pc-archive?date={self.today}"
+        with patch.object(cloud_db, "firestore_db", None), patch.object(
+            cloud_db, "ensure_sales_range_hydrated"
+        ) as cloud_read:
+            self.assertEqual(self.client.get(path, headers=self.staff).status_code, 403)
+            data = self.get(path.replace("/api/reporting/", "")).get_json()
+            cloud_read.assert_not_called()
+        self.assertEqual(data["date"], self.today)
+        self.assertFalse(any(row["type"] == "sale" for row in data["rows"]))
+
     def test_report_endpoints_check_role_and_return_valid_formats(self):
         for endpoint in ("overview", "charts", "ledger", "cash", "products", "eggs", "staff", "shifts",
                          "detail/sale/1", "export/sales/csv", "export/sales/xlsx", "export/sales/print"):

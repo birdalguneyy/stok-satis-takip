@@ -668,7 +668,6 @@
         body: JSON.stringify({ prompt_id: promptId, decision })
       });
       const json = await res.json();
-      if (decision === 'report_theft') playGuardBeeps(3);
       if (typeof window.showToast === 'function' && json && json.message) {
         window.showToast(json.message);
       }

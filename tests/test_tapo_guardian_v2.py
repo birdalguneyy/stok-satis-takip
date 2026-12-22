@@ -333,7 +333,9 @@ class TapoGuardianV2Tests(unittest.TestCase):
         import cv2
         # 1) Broom handle detection (diagonal stick extending to floor)
         frame = np.full((180, 320, 3), 50, dtype=np.uint8)
-        cv2.line(frame, (120, 45), (165, 165), (240, 240, 240), 3)
+        cv2.line(frame, (125, 85), (168, 165), (240, 240, 240), 3)
+        self.assertFalse(detect_broom_or_mop_near_person(frame, None, (95, 45, 50, 110)))
+        cv2.line(frame, (150, 165), (184, 165), (240, 240, 240), 3)
         self.assertTrue(detect_broom_or_mop_near_person(frame, None, (95, 45, 50, 110)))
         blank = np.full((180, 320, 3), 50, dtype=np.uint8)
         self.assertFalse(detect_broom_or_mop_near_person(blank, None, (95, 45, 50, 110)))
@@ -403,3 +405,16 @@ class DesktopMotionRecordingTests(unittest.TestCase):
         self.assertEqual(policy.mode(3.8, motion=True, cleaning=True), "cleaning")
         self.assertEqual(policy.mode(6, motion=False, cleaning=True), "cleaning")
         self.assertIsNone(policy.mode(8, motion=False, cleaning=True))
+
+
+    def test_recording_requires_independent_person_and_fresh_inside_track(self):
+        from types import SimpleNamespace
+        from app.services.tapo_camera_service import recording_person_tracks
+
+        track = SimpleNamespace(last_side="inside", last_seen_epoch=10, first_seen_epoch=8,
+                                box=(10, 10, 30, 80))
+        self.assertEqual(recording_person_tracks([track], [], 10), [])
+        self.assertEqual(recording_person_tracks([track], [(11, 12, 33, 80)], 10), [track])
+        self.assertEqual(recording_person_tracks([track], [(11, 12, 33, 80)], 11), [])
+        track.last_side = "outside"
+        self.assertEqual(recording_person_tracks([track], [(11, 12, 33, 80)], 10), [])

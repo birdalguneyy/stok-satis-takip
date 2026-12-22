@@ -7,7 +7,11 @@
     cash: "Kasa & Finans", products: "Ürün & Yumurta Analizi", staff: "Çalışan & Denetim",
     forecast: "AI & Tahminler",
   };
-  if (window.gallusDesktop?.isDesktop === true) tabs.cleaning = "Temizlik Raporları";
+  const desktop = window.gallusDesktop?.isDesktop === true;
+  if (desktop) {
+    tabs.cleaning = "Temizlik Raporları";
+    tabs.pcArchive = "PC Satış Arşivi";
+  }
   const types = {
     "": "Tüm türler", sale: "Satış", collection: "Tahsilat", expense: "Gider",
     patron: "Patron nakit alımı", cash: "Kasa hareketi", report: "Öğle / gün sonu",
@@ -32,7 +36,7 @@
   const tl = new Intl.NumberFormat("tr-TR", {style: "currency", currency: "TRY"});
   const dateFmt = new Intl.DateTimeFormat("sv-SE", {timeZone: "Europe/Istanbul"});
   const dayNow = () => dateFmt.format(new Date());
-  const state = {tab: "overview", preset: "last_30_days", page: 1, sort: "ts", direction: "desc", group: "", sequence: 0};
+  const state = {tab: "overview", preset: desktop ? "today" : "last_30_days", page: 1, sort: "ts", direction: "desc", group: "", sequence: 0};
   const field = {};
   const cache = new Map();
   const num = (value) => value == null ? "—" : tr.format(value);
@@ -625,6 +629,43 @@
       panel("Çalışanın tamamladığı hatırlatmalar", confirmations)];
   }
 
+  async function pcArchive() {
+    async function archiveRequest(date) {
+      const url = '/api/desktop/daily-sales-archive' + (date ? '?date=' + encodeURIComponent(date) : '');
+      const response = await fetchWithAuth(url, {cache: "no-store"});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "PC arşivi okunamadı.");
+      return data;
+    }
+    const index = await archiveRequest();
+    if (!index.dates.length) {
+      return [panel("PC Satış Arşivi", el("p",
+        "Henüz yerel arşiv kaydı yok. Patron oturumu açıkken güncel günler otomatik kaydedilir."))];
+    }
+    const dates = select(Object.fromEntries(index.dates.map(day => [day, day])), index.dates[0]);
+    dates.setAttribute("aria-label", "Arşiv tarihi");
+    const content = el("div");
+    async function showDay() {
+      try {
+        const data = await archiveRequest(dates.value);
+        content.replaceChildren(defs([
+          ["Ciro", money(data.metrics.revenue)], ["Gider", money(data.metrics.total_expenses)],
+          ["Yumurta", eggSummary(data.metrics.egg)],
+          ["PC’ye kaydedilme", new Date(data.saved_at).toLocaleString("tr-TR", {timeZone: "Europe/Istanbul"})],
+        ]), table([
+          ["Tarih / saat", row => row.ts], ["Tür", row => row.type_label],
+          ["Açıklama", row => row.product_summary], ["Ödeme", row => methods[row.payment_method] || row.payment_method],
+          ["Tutar", row => money(row.amount)], ["Kasa etkisi", row => money(row.cash_effect)],
+        ], data.rows));
+      } catch (error) {
+        content.replaceChildren(el("p", error.message, "report-alert"));
+      }
+    }
+    dates.addEventListener("change", showDay);
+    await showDay();
+    return [panel("PC Satış Arşivi", dates, content)];
+  }
+
   function shiftDetails(data) {
     const report = data.report;
     const changes = table([
@@ -761,7 +802,7 @@
   }
 
   let detailSequence = 0;
-  const loaders = {overview, ledger, shifts, cash, products, staff, forecast, cleaning};
+  const loaders = {overview, ledger, shifts, cash, products, staff, forecast, cleaning, pcArchive};
   async function load({quiet = false} = {}) {
     const sequence = ++state.sequence;
     if (!quiet) body.replaceChildren(el("p", "Rapor yükleniyor…", "report-muted"));
@@ -782,7 +823,7 @@
       else node.removeAttribute("aria-current");
     });
     exports.replaceChildren();
-    if (tab !== "forecast" && tab !== "cleaning") for (const [format, label] of [["xlsx", "Excel"], ["csv", "CSV"], ["print", "PDF / A4"]]) {
+    if (tab !== "forecast" && tab !== "cleaning" && tab !== "pcArchive") for (const [format, label] of [["xlsx", "Excel"], ["csv", "CSV"], ["print", "PDF / A4"]]) {
       exports.append(button(label, () => exportReport(format)));
     }
     load();
@@ -793,7 +834,7 @@
     if (root.offsetParent && state.tab !== "forecast") load({quiet: true});
   }};
   setInterval(() => {
-    if (root.offsetParent && !document.hidden && !dialog.open && state.tab !== "forecast" && state.tab !== "cleaning" && !root.contains(document.activeElement)) {
+    if (root.offsetParent && !document.hidden && !dialog.open && state.tab !== "forecast" && state.tab !== "cleaning" && state.tab !== "pcArchive" && !root.contains(document.activeElement)) {
       load({quiet: true});
     }
   }, 30000);

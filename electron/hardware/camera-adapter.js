@@ -22,6 +22,7 @@ class CameraAdapter {
     this.sidecarOrigin = `http://127.0.0.1:${this.sidecarPort}`;
     this.sidecarProc = null;
     this.sidecarReady = false;
+    this.sidecarStarting = false;
     this.storageDir = path.win32.resolve('E:/MamaVideo/GallusCamera');
     this.sidecarError = '';
   }
@@ -46,7 +47,16 @@ class CameraAdapter {
     return { ok: true, message: 'Tapo TC71 kamera erişim bilgileri işletim sistemi güvenli kasasına (DPAPI) şifrelenerek kaydedildi.' };
   }
 
-  clearCredentials() {
+  async clearCredentials() {
+    try {
+      const response = await fetch(`${this.sidecarOrigin}/api/camera/config`, {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, signal: AbortSignal.timeout(3000),
+        body: JSON.stringify({forget_shared_credentials: true})
+      });
+      if (!response.ok) return {ok: false, message: 'Paylaşılan kamera hesabı kaldırılamadı.'};
+    } catch (_) {
+      return {ok: false, message: 'Paylaşılan kamera hesabını kaldırmak için yerel işçi çalışmalıdır.'};
+    }
     if (this.settingsStore) {
       this.settingsStore.deleteSecret('tapo_camera_credentials');
       this.settingsStore.update({ cameraHost: '', cameraEnabled: false });
@@ -120,6 +130,11 @@ class CameraAdapter {
     } catch (_) {}
   }
 
+  async _primeSharedCredentials() {
+    const response = await fetch(`${this.sidecarOrigin}/health`, {signal: AbortSignal.timeout(2000)});
+    if (response.ok && !(await response.json()).shared_camera_ready) await this._pushVaultCredsToSidecar();
+  }
+
   _resolveSidecarLaunch(recDir) {
     const args = ['--port', String(this.sidecarPort), '--storage-dir', recDir];
     const packagedExe = process.resourcesPath
@@ -140,8 +155,23 @@ class CameraAdapter {
     return null;
   }
 
-  startSidecar() {
-    if (this.sidecarProc) return;
+  async startSidecar() {
+    if (this.sidecarProc || this.sidecarStarting || this.sidecarReady) return;
+    this.sidecarStarting = true;
+    try {
+      const existing = await fetch(`${this.sidecarOrigin}/health`, {signal: AbortSignal.timeout(700)});
+      const state = await existing.json();
+      if (existing.ok && state.ok && state.recording_dir === this.storageDir) {
+        this.sidecarReady = true;
+        this.connected = Boolean(state.connected);
+        if (!state.shared_camera_ready) await this._pushVaultCredsToSidecar();
+        return;
+      }
+    } catch (_) {
+      // No reusable worker was reachable in this Windows session.
+    } finally {
+      this.sidecarStarting = false;
+    }
     try {
       if (!fs.existsSync('E:/')) throw new Error('E: diski bağlı değil. Kamera kaydı başlatılmadı.');
       fs.mkdirSync(this.storageDir, {recursive: true});
@@ -173,7 +203,7 @@ class CameraAdapter {
         for (const line of lines) {
           if (line.startsWith('TAPO_WORKER_READY:')) {
             this.sidecarReady = true;
-            this._pushVaultCredsToSidecar().catch(() => {});
+            this._primeSharedCredentials().catch(() => {});
           } else if (line.startsWith('TAPO_ALERT_JSON:')) {
             try {
               const ev = JSON.parse(line.slice('TAPO_ALERT_JSON:'.length));
@@ -181,6 +211,10 @@ class CameraAdapter {
             } catch (_) {}
           }
         }
+      });
+      proc.on('error', () => {
+        this.sidecarProc = null;
+        this.sidecarReady = false;
       });
       proc.on('exit', () => {
         this.sidecarProc = null;
@@ -199,7 +233,7 @@ class CameraAdapter {
           const r = await fetch(`${this.sidecarOrigin}/health`);
           if (r && r.ok) {
             this.sidecarReady = true;
-            await this._pushVaultCredsToSidecar();
+            if (!(await r.json()).shared_camera_ready) await this._pushVaultCredsToSidecar();
             clearInterval(syncTimer);
           }
         } catch (_) {}
@@ -221,25 +255,15 @@ class CameraAdapter {
   _handleSidecarTheftAlert(ev) {
     const kind = String((ev && ev.kind) || '');
     const isSystemOpened = kind === 'system_started';
-    const isUnpaidExit = kind === 'unpaid_exit_alarm';
-    const isStolen = kind === 'product_stolen_alarm';
-
+    if (!isSystemOpened && ev?.confirmed_by_staff !== true) return;
     if (this.store && typeof this.store.enqueueNotification === 'function') {
-      const eventType = isSystemOpened
-        ? 'system_started'
-        : (isStolen ? 'product_stolen_alarm' : (isUnpaidExit ? 'unpaid_exit_alarm' : 'shelf_theft_alert'));
-      const title = isSystemOpened
-        ? '🟢 Sistem / Uygulama Açıldı'
-        : (isStolen
-            ? `🚨 BİP BİP BİP! Ürün Çalındı / Hırsızlık Alarmı (${ev.camera_model || 'Tapo TC71'})`
-            : (isUnpaidExit
-                ? `🚨 BİP BİP! Fişsiz / Ödemesiz Çıkış (${ev.camera_model || 'Tapo TC71'})`
-                : `🚨 Hırsızlık / Fişsiz Çıkış Uyarısı (${ev.camera_model || 'Tapo TC71'})`));
+      const eventType = isSystemOpened ? 'system_started' : 'product_stolen_alarm';
+      const title = isSystemOpened ? 'Kamera sistemi açıldı' : 'Çalışan tarafından bildirilen güvenlik olayı';
       this.store.enqueueNotification({
         eventUuid: `tapo-${kind || 'theft'}-${ev.event_uuid || ev.id || Date.now()}`,
         eventType,
         title,
-        body: ev.summary || 'Raftan ürün eksilmesi algılandı, müşteri çıkışından sonraki 5 dk içinde fiş kesilmedi!',
+        body: ev.summary || title,
         url: '/?open=camera-security',
         tag: `tapo-${kind || 'theft'}-${ev.id || 'alert'}`,
         metadata: ev

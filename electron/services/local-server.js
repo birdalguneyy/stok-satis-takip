@@ -6,6 +6,12 @@ const path = require('path');
 const crypto = require('crypto');
 const { Readable } = require('stream');
 
+const GALLUS_BACKENDS = new Set([
+  'https://stok-satis-takip-3g6s.onrender.com',
+  'https://stok-satis-takip.onrender.com'
+]);
+const UNAVAILABLE = new Set([502, 503, 504]);
+
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -68,6 +74,8 @@ class LocalDesktopServer {
     this.port = null;
     this.origin = null;
     this._lastAuthHeaders = {};
+    this._archiveAttempts = new Map();
+    this._archiveRunning = new Set();
   }
 
   getAuthHeaders() {
@@ -354,7 +362,7 @@ class LocalDesktopServer {
       this._sendJson(res, 503, {
         ok: false,
         offline_auth_unavailable: true,
-        message: '⚠️ Sunucuya ulaşılamıyor ve geçerli süreli çevrimdışı oturum bulunamadı. İlk giriş için internet bağlantısı gerekir.'
+        message: 'Gallus giriş sunucularına ulaşılamadı. Bu cihazda kullanılabilecek çevrimdışı oturum da bulunamadı.'
       });
       return true;
     }
@@ -618,6 +626,112 @@ class LocalDesktopServer {
     }
   }
 
+  _dailyArchiveDirectory(req) {
+    const token = req.headers['x-gate-token'] || this._extractCookie(req.headers.cookie, 'stok_gate_token');
+    if (!token || !this.settingsStore.userDataDir) return null;
+    let sessions;
+    try {
+      sessions = JSON.parse(this.settingsStore.getSecret('offline_pin_sessions') || '{}');
+    } catch (_) { return null; }
+    const authorized = Object.values(sessions).some(entry =>
+      entry.token === token && entry.role === 'patron' && entry.expiresAt > Date.now());
+    if (!authorized) return null;
+    const account = crypto.createHash('sha256').update(JSON.stringify([
+      token, req.headers.authorization || ''
+    ])).digest('hex');
+    return path.join(this.settingsStore.userDataDir, 'daily-sales-archive', account);
+  }
+
+  async _saveDailyArchives(directory, renderBase, headers) {
+    if (this._archiveRunning.has(directory)) return;
+    const now = Date.now();
+    const lastAttempt = this._archiveAttempts.get(directory) || 0;
+    if (now - lastAttempt < 15 * 60000) return;
+    this._archiveRunning.add(directory);
+    this._archiveAttempts.set(directory, now);
+    const dayFormat = new Intl.DateTimeFormat('sv-SE', {timeZone: 'Europe/Istanbul'});
+    const today = dayFormat.format(now);
+    const yesterday = dayFormat.format(now - 86400000);
+    try {
+      await fs.promises.mkdir(directory, {recursive: true});
+      for (const day of [yesterday, today]) {
+        const filename = path.join(directory, day + '.json');
+        const existing = await fs.promises.stat(filename).catch(() => null);
+        const midnight = Date.parse(today + 'T00:00:00+03:00');
+        if (existing && (day === yesterday ? existing.mtimeMs >= midnight : now - existing.mtimeMs < 30 * 60000)) continue;
+        const response = await this.fetchImpl(renderBase + '/api/reporting/daily-pc-archive?date=' + day, {
+          headers, redirect: 'error', signal: AbortSignal.timeout(12000)
+        });
+        if (!response.ok) continue;
+        const report = await response.json();
+        if (!report.ok || report.date !== day || !report.metrics || !Array.isArray(report.rows)) continue;
+        const temporary = filename + '.tmp';
+        await fs.promises.writeFile(temporary, JSON.stringify(report), {encoding: 'utf8', mode: 0o600});
+        await fs.promises.rename(temporary, filename);
+      }
+    } catch (_) {
+      // Keep the previous archive intact when the network or disk is unavailable.
+    } finally {
+      this._archiveRunning.delete(directory);
+    }
+  }
+
+  async _readDailyArchive(req, res, query) {
+    const directory = this._dailyArchiveDirectory(req);
+    if (!directory) {
+      this._sendJson(res, 403, {ok: false, message: 'PC satış arşivi patron oturumu gerektirir.'});
+      return;
+    }
+    const date = query.get('date');
+    try {
+      if (!date) {
+        const names = await fs.promises.readdir(directory).catch(() => []);
+        this._sendJson(res, 200, {ok: true, dates: names.filter(name => /^\d{4}-\d{2}-\d{2}\.json$/.test(name))
+          .map(name => name.slice(0, 10)).sort().reverse()});
+        return;
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        this._sendJson(res, 400, {ok: false, message: 'Geçersiz tarih.'});
+        return;
+      }
+      const report = JSON.parse(await fs.promises.readFile(path.join(directory, date + '.json'), 'utf8'));
+      this._sendJson(res, 200, report);
+    } catch (_) {
+      this._sendJson(res, 404, {ok: false, message: 'Bu güne ait yerel arşiv bulunamadı.'});
+    }
+  }
+
+  async _fetchLogin(renderBase, pathAndQuery, options) {
+    const request = (origin, timeout) => this.fetchImpl(origin + pathAndQuery, {
+      ...options, redirect: 'error', signal: AbortSignal.timeout(timeout)
+    });
+    const backup = GALLUS_BACKENDS.has(renderBase)
+      ? [...GALLUS_BACKENDS].find(origin => origin !== renderBase)
+      : null;
+    if (!backup) return request(renderBase, 25000);
+
+    let primary;
+    try {
+      primary = await request(renderBase, 6500);
+      if (!UNAVAILABLE.has(primary.status)) return primary;
+    } catch (_) {
+      // Only a network failure or upstream outage permits a second login attempt.
+    }
+    try {
+      const response = await request(backup, 18000);
+      if (response.ok) {
+        const login = await response.clone().json().catch(() => null);
+        if (login?.ok && (login.token || login.user?.auth_token)) {
+          this.settingsStore.update({renderUrl: backup});
+        }
+      }
+      return response;
+    } catch (error) {
+      if (primary) return primary;
+      throw error;
+    }
+  }
+
   async _handleApiProxy(req, res, parsedUrl) {
     this._captureAuthHeaders(req);
     const method = (req.method || 'GET').toUpperCase();
@@ -626,7 +740,9 @@ class LocalDesktopServer {
     const bodyBuf = isBodyMethod ? await readRequestBody(req) : Buffer.alloc(0);
 
     const renderBase = String(this.settingsStore.get('renderUrl') || '').replace(/\/+$/, '');
-    const targetUrl = `${renderBase}${pathname}${parsedUrl.search || ''}`;
+    const pathAndQuery = pathname + (parsedUrl.search || '');
+    const targetUrl = renderBase + pathAndQuery;
+    const isLogin = method === 'POST' && ['/api/gate/verify', '/api/auth/login'].includes(pathname);
 
     // Build clean upstream headers
     const fwdHeaders = {
@@ -653,15 +769,9 @@ class LocalDesktopServer {
           if (renderBase) {
             Promise.resolve().then(async () => {
               try {
-                const bgCtrl = new AbortController();
-                const bgT = setTimeout(() => bgCtrl.abort(), 10000);
-                const bgRes = await this.fetchImpl(targetUrl, {
-                  method: 'POST',
-                  headers: fwdHeaders,
-                  body: bodyBuf,
-                  signal: bgCtrl.signal
+                const bgRes = await this._fetchLogin(renderBase, pathAndQuery, {
+                  method, headers: fwdHeaders, body: bodyBuf
                 });
-                clearTimeout(bgT);
                 if (bgRes.ok) {
                   const bgParsed = await bgRes.json().catch(() => null);
                   if (bgParsed && bgParsed.ok) {
@@ -692,13 +802,16 @@ class LocalDesktopServer {
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      const upstream = await this.fetchImpl(targetUrl, {
-        method,
-        headers: fwdHeaders,
-        body: isBodyMethod && bodyBuf.length > 0 ? bodyBuf : undefined,
-        signal: controller.signal
-      });
+      const options = {method, headers: fwdHeaders, body: isBodyMethod && bodyBuf.length ? bodyBuf : undefined};
+      const upstream = await (isLogin
+        ? this._fetchLogin(renderBase, pathAndQuery, options)
+        : this.fetchImpl(targetUrl, {...options, signal: controller.signal}));
       clearTimeout(timer);
+
+      if (upstream.ok && method === 'GET' && ['/api/events/poll', '/api/reporting/overview'].includes(pathname)) {
+        const target = this._dailyArchiveDirectory(req);
+        if (target) this._saveDailyArchives(target, renderBase, fwdHeaders).catch(() => {});
+      }
 
       // If Render is cold-starting (502/503/504), trigger background wake-up & use offline cache/queue!
       if ([502, 503, 504].includes(upstream.status)) {
@@ -877,6 +990,11 @@ class LocalDesktopServer {
           }
         }
 
+        if (pathname === '/api/desktop/daily-sales-archive' && req.method === 'GET') {
+          await this._readDailyArchive(req, res, parsedUrl.searchParams);
+          return;
+        }
+
         if (pathname === '/api/camera/cleaning-confirmations' && req.method === 'GET') {
           const directory = path.join(process.env.LOCALAPPDATA || '.', 'MamaTakip');
           const date = parsedUrl.searchParams.get('date') || '';
@@ -891,7 +1009,7 @@ class LocalDesktopServer {
           this.hardwareManager &&
           this.hardwareManager.camera
         ) {
-          if (!this.hardwareManager.camera.sidecarProc && pathname === '/api/camera/status') {
+          if (!this.hardwareManager.camera.sidecarReady && !this.hardwareManager.camera.sidecarProc) {
             this.hardwareManager.camera.startSidecar();
           }
           const camOrigin = this.hardwareManager.camera.sidecarOrigin || 'http://127.0.0.1:18429';
@@ -948,6 +1066,7 @@ class LocalDesktopServer {
             res.end(buf);
             return;
           } catch (_) {
+            this.hardwareManager.camera.sidecarReady = false;
             const message = this.hardwareManager.camera.sidecarError || 'Yerel kamera servisine ulaşılamadı.';
             sendJson(res, 503, {ok: false, message});
             return;

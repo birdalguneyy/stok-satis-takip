@@ -1210,17 +1210,26 @@ def detect_broom_or_mop_near_person(
     if lines is None:
         return False
 
-    roi_h = y2 - y1
-    for ln in np.reshape(lines, (-1, 4)):
-        lx1, ly1, lx2, ly2 = [int(v) for v in ln]
-        dx = abs(lx2 - lx1)
-        dy = abs(ly2 - ly1)
-        length = math.hypot(dx, dy)
-        if length < max(30, int(ph * 0.42)):
+    segments = np.reshape(lines, (-1, 4))
+    for lx1, ly1, lx2, ly2 in segments:
+        upper, lower = sorted(((int(lx1), int(ly1)), (int(lx2), int(ly2))), key=lambda xy: xy[1])
+        dx, dy = abs(lower[0] - upper[0]), lower[1] - upper[1]
+        angle = math.degrees(math.atan2(dy, max(1, dx)))
+        if math.hypot(dx, dy) < max(30, ph * 0.5) or not 25 <= angle <= 78:
             continue
-        angle_deg = math.degrees(math.atan2(dy, max(1, dx)))
-        # Süpürge/paspas sapı genelde 22°-84° eğimli ve zemine (alt yarıya) doğru uzanır
-        if 22.0 <= angle_deg <= 84.0 and max(ly1, ly2) >= int(roi_h * 0.58):
+        grip_x, grip_y = x1 + upper[0], y1 + upper[1]
+        tip_x, tip_y = x1 + lower[0], y1 + lower[1]
+        if not (px - pw * 0.2 <= grip_x <= px + pw * 1.2 and py + ph * 0.22 <= grip_y <= py + ph * 0.76):
+            continue
+        if tip_y < py + ph * 0.75 or px + pw * 0.22 <= tip_x <= px + pw * 0.78:
+            continue
+        # The short horizontal head may be too small for the handle's Hough filter.
+        radius = max(8, round(pw * 0.32))
+        head_edges = edges[
+            max(0, lower[1] - 5):lower[1] + 9,
+            max(0, lower[0] - radius):lower[0] + radius + 1,
+        ]
+        if head_edges.size and int(np.count_nonzero(head_edges, axis=1).max()) >= max(8, round(pw * 0.24)):
             return True
     return False
 
@@ -1508,7 +1517,7 @@ class PersonAndBagTracker:
             tr.broom_frames = min(5, tr.broom_frames + 1)
         else:
             tr.broom_frames = max(0, tr.broom_frames - 1)
-        tr.holding_broom = tr.broom_frames >= 2
+        tr.holding_broom = tr.broom_frames >= 4
         if tr.holding_broom:
             tr.suspicion_score = 0.0
             tr.suspicion_reasons.clear()

@@ -1,4 +1,6 @@
-from datetime import date, time
+from datetime import date, time, timedelta
+
+from app.config import get_turkey_now
 
 from flask import Blueprint, Response, jsonify, request
 
@@ -46,12 +48,33 @@ def create_reporting_blueprint(cloud_db, get_user_id, enforce_permission, foreca
     def bad_value(_error):
         return jsonify(ok=False, message="Geçersiz rapor filtresi."), 400
 
+    @bp.get("/daily-pc-archive")
+    def daily_pc_archive():
+        business_day = date.fromisoformat(request.args.get("date", ""))
+        today = get_turkey_now().date()
+        if business_day not in (today, today - timedelta(days=1)):
+            return jsonify(ok=False, message="Otomatik arşiv yalnızca güncel iki günü kapsar."), 400
+        day = business_day.isoformat()
+        if cloud_db.firestore_db is not None:
+            coverage = (cloud_db._hydrated_sales_since, cloud_db._hydrated_expenses_since,
+                        cloud_db._hydrated_cash_movements_since)
+            if not cloud_db._hydration_completed or any(not first or first > day for first in coverage):
+                return jsonify(ok=False, message="Sunucuda günün verileri henüz hazır değil."), 503
+        data = service.unified_ledger(
+            get_user_id(), preset="custom", start=day, end=day, filters={"include_cancelled": "1"},
+            export_all=True, hydrate=False,
+        )
+        return jsonify(**data, date=day, saved_at=get_turkey_now().isoformat())
+
     @bp.get("/<view>")
     def report(view):
         uid = get_user_id()
         opts = options()
+        if view == "overview":
+            hydrate_comparisons = request.headers.get("X-Platform") != "electron-desktop"
+            return jsonify(service.overview(uid, **opts, hydrate_comparisons=hydrate_comparisons))
         views = {
-            "overview": service.overview, "charts": service.charts, "shifts": service.shift_archive,
+            "charts": service.charts, "shifts": service.shift_archive,
             "cash": service.cash_ledger, "products": service.product_analysis, "eggs": service.egg_analysis,
             "staff": service.staff_performance,
         }

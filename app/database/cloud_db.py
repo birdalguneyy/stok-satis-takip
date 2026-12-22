@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import gzip
 import logging
 import os
 import re
@@ -704,9 +705,11 @@ class CloudDatabase:
                         INSERT OR REPLACE INTO sales (
                             id, user_id, total_amount, item_count, sold_at, note, channel,
                             payment_method, customer_id, crm_customer_id, customer_name, customer_phone,
-                            paid_cash_amount, paid_pos_amount, credit_amount, overpayment_mode,
-                            status, created_by, created_by_role, idempotency_key, receipt_no, synced_to_cloud
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                            paid_cash_amount, paid_pos_amount, paid_iban_amount, credit_amount, overpayment_mode,
+                            status, created_by, created_by_role, idempotency_key, receipt_no,
+                            edited_at, edited_by, edit_count, cancelled_at, cancelled_by, cancelled_by_role,
+                            cancel_reason, cancel_note, synced_to_cloud
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                         """,
                         (
                             sid,
@@ -723,6 +726,7 @@ class CloudDatabase:
                             d.get("customer_phone"),
                             float(d.get("paid_cash_amount") or 0.0),
                             float(d.get("paid_pos_amount") or 0.0),
+                            float(d.get("paid_iban_amount") or 0.0),
                             float(d.get("credit_amount") or 0.0),
                             d.get("overpayment_mode"),
                             d.get("status") or "active",
@@ -730,6 +734,9 @@ class CloudDatabase:
                             d.get("created_by_role"),
                             d.get("idempotency_key"),
                             (str(d.get("receipt_no")).strip() if d.get("receipt_no") else None),
+                            d.get("edited_at"), d.get("edited_by"), int(d.get("edit_count") or 0),
+                            d.get("cancelled_at"), d.get("cancelled_by"), d.get("cancelled_by_role"),
+                            d.get("cancel_reason"), d.get("cancel_note"),
                         ),
                     )
                     items = d.get("items", [])
@@ -750,8 +757,8 @@ class CloudDatabase:
                             it_pid = int(fb_row[0]) if fb_row else 1
                         conn.execute(
                             """
-                            INSERT INTO sale_items (sale_id, product_id, product_name, barcode, unit_price, quantity, subtotal, unit)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            INSERT INTO sale_items (sale_id, product_id, product_name, barcode, unit_price, quantity, subtotal, unit, unit_cost, egg_pack_count_snapshot)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 sid,
@@ -762,6 +769,8 @@ class CloudDatabase:
                                 float(it.get("quantity") or it.get("qty") or 1),
                                 float(it.get("subtotal") or it.get("totalPrice") or 0),
                                 str(it.get("unit", "adet")),
+                                it.get("unit_cost"),
+                                it.get("egg_pack_count_snapshot"),
                             ),
                         )
                     pulled += 1
@@ -818,8 +827,10 @@ class CloudDatabase:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO expenses (
-                        id, user_id, title, amount, category, expense_date, note, status, synced_to_cloud, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                        id, user_id, title, amount, category, expense_date, note, status, synced_to_cloud, created_at,
+                        payment_method, created_by, created_by_role, cancelled_at, cancelled_by, cancelled_by_role,
+                        cancel_reason, cancel_note
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         eid,
@@ -831,6 +842,9 @@ class CloudDatabase:
                         d.get("note", ""),
                         d.get("status") or "active",
                         normalize_datetime_str(d.get("created_at")),
+                        d.get("payment_method") or "nakit", d.get("created_by"), d.get("created_by_role"),
+                        d.get("cancelled_at"), d.get("cancelled_by"), d.get("cancelled_by_role"),
+                        d.get("cancel_reason"), d.get("cancel_note"),
                     ),
                 )
                 pulled += 1
@@ -1608,8 +1622,9 @@ class CloudDatabase:
                                         """
                                         INSERT OR REPLACE INTO products (
                                             id, user_id, category_id, name, barcode, purchase_price, sale_price,
-                                            stock_quantity, critical_stock_level, unit, image_path, is_active, synced_to_cloud, created_at, updated_at
-                                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                                            stock_quantity, critical_stock_level, unit, image_path, is_active, synced_to_cloud, created_at, updated_at,
+                                            brand, is_egg_product, egg_pack_count
+                                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
                                         """,
                                         (
                                             pid,
@@ -1626,6 +1641,7 @@ class CloudDatabase:
                                             int(d.get("is_active", 1)),
                                             normalize_datetime_str(d.get("created_at")),
                                             normalize_datetime_str(d.get("updated_at")),
+                                            d.get("brand") or "", d.get("is_egg_product"), d.get("egg_pack_count"),
                                         ),
                                     )
                                     pulled_count += 1
@@ -1762,6 +1778,53 @@ class CloudDatabase:
                     except Exception as e:
                         quota_hit = self._record_quota_if_needed(e)
                         logger.warning(f"Kasa günlerini buluttan çekme hatası: {e}")
+
+                    try:
+                        query = self.firestore_db.collection("shift_reports")
+                        if recent_only and self._hydration_completed:
+                            query = query.where("business_date", ">=", ops_cutoff)
+                        allowed = {r["name"] for r in conn.execute("PRAGMA table_info(shift_reports)")} - {"id"}
+                        for doc in query.stream():
+                            report = doc.to_dict()
+                            if user_id is not None and report.get("user_id") != user_id:
+                                continue
+                            packed = report.get("snapshot_gzip")
+                            if packed is not None:
+                                report["snapshot_json"] = gzip.decompress(packed).decode("utf-8")
+                            values = {k: v for k, v in report.items() if k in allowed}
+                            values["synced_to_cloud"] = 1
+                            fields = ", ".join(values)
+                            placeholders = ", ".join("?" for _ in values)
+                            cursor = conn.execute(
+                                f"INSERT OR IGNORE INTO shift_reports ({fields}) VALUES ({placeholders})",
+                                list(values.values()),
+                            )
+                            pulled_count += max(0, cursor.rowcount)
+                    except Exception as exc:
+                        logger.warning("Shift report sync: %s", exc)
+
+                    try:
+                        query = self.firestore_db.collection("audit_logs")
+                        if recent_only:
+                            query = query.where("created_at", ">=", ops_cutoff)
+                        allowed = {r["name"] for r in conn.execute("PRAGMA table_info(audit_logs)")} - {"id"}
+                        for doc in query.stream():
+                            event = doc.to_dict()
+                            if user_id is not None and event.get("user_id") != user_id:
+                                continue
+                            event_uuid = event.get("event_uuid")
+                            if not event_uuid:
+                                continue
+                            if not conn.execute("SELECT 1 FROM audit_logs WHERE event_uuid = ?", (event_uuid,)).fetchone():
+                                values = {k: v for k, v in event.items() if k in allowed}
+                                fields = ", ".join(values)
+                                bind = ", ".join("?" for _ in values)
+                                conn.execute(f"INSERT INTO audit_logs ({fields}) VALUES ({bind})", list(values.values()))
+                                pulled_count += 1
+                            conn.execute("INSERT OR IGNORE INTO audit_cloud_receipts VALUES (?)", (event_uuid,))
+                    except Exception as exc:
+                        logger.warning("Audit log sync: %s", exc)
+
 
                 # 3d. PRELOAD PUSH SUBSCRIPTIONS & VAPID (İlk satıştan itibaren bildirimlerin aksamaması için)
                 if not quota_hit:
@@ -2215,7 +2278,7 @@ class CloudDatabase:
             to_push: List[tuple[str, str, str, int, Dict[str, Any]]] = []
             with self.db.get_connection() as conn:
                 unsynced_exists = False
-                for tbl in ["users", "categories", "products", "sales", "expenses", "farm_customers", "farm_egg_sales", "farm_feed_purchases"]:
+                for tbl in ["shift_reports", "users", "categories", "products", "sales", "expenses", "farm_customers", "farm_egg_sales", "farm_feed_purchases"]:
                     try:
                         q = f"SELECT 1 FROM {tbl} WHERE synced_to_cloud = 0"
                         params = []
@@ -2229,6 +2292,16 @@ class CloudDatabase:
                     except Exception:
                         pass
 
+                audit_sql = """
+                    SELECT a.* FROM audit_logs a
+                    LEFT JOIN audit_cloud_receipts r ON r.event_uuid = a.event_uuid
+                    WHERE a.event_uuid IS NOT NULL AND r.event_uuid IS NULL
+                """
+                audit_args = [user_id] if user_id is not None else []
+                if audit_args:
+                    audit_sql += " AND a.user_id = ?"
+                audit_events = conn.execute(audit_sql + " ORDER BY a.id LIMIT 500", audit_args).fetchall()
+                unsynced_exists = unsynced_exists or bool(audit_events)
                 if not unsynced_exists and not allow_pull:
                     return {
                         "synced": True,
@@ -2272,6 +2345,20 @@ class CloudDatabase:
                     p_uid = p_dict.get("user_id") or 1
                     p_dict["synced_to_cloud"] = 1
                     to_push.append(("products", "products", f"u{p_uid}_p{p_id}", p_id, p_dict))
+
+                shift_sql = "SELECT * FROM shift_reports WHERE synced_to_cloud = 0"
+                if user_id is not None:
+                    shift_sql += " AND user_id = ?"
+                for report in conn.execute(shift_sql, [user_id] if user_id is not None else []):
+                    payload = dict(report)
+                    local_id = payload.pop("id")
+                    payload["synced_to_cloud"] = 1
+                    payload["snapshot_gzip"] = gzip.compress(payload.pop("snapshot_json").encode("utf-8"))
+                    to_push.append(("shift_reports", "shift_reports", payload["report_no"], local_id, payload))
+                for event in audit_events:
+                    payload = dict(event)
+                    local_id = payload.pop("id")
+                    to_push.append(("audit_logs", "audit_logs", payload["event_uuid"], local_id, payload))
 
                 # 4. SALES
                 sales_query = "SELECT * FROM sales WHERE synced_to_cloud = 0"
@@ -2363,7 +2450,13 @@ class CloudDatabase:
             if synced_rows:
                 with self.db.get_connection() as conn:
                     for table_name, row_id in synced_rows:
-                        conn.execute(f"UPDATE {table_name} SET synced_to_cloud = 1 WHERE id = ?", (row_id,))
+                        if table_name == "audit_logs":
+                            conn.execute(
+                                """INSERT OR IGNORE INTO audit_cloud_receipts
+                                   SELECT event_uuid FROM audit_logs WHERE id = ?""", (row_id,),
+                            )
+                        else:
+                            conn.execute(f"UPDATE {table_name} SET synced_to_cloud = 1 WHERE id = ?", (row_id,))
 
             # 6. PUSH GEMINI API KEY IF LOCAL EXISTS AND RECORDS CHANGED
             key_file = DATA_DIR / "gemini_key.txt"
@@ -2881,6 +2974,9 @@ class CloudDatabase:
         product_id: Optional[int] = None,
         user_id: Optional[int] = None,
         unit: str = "adet",
+        brand: Optional[str] = None,
+        is_egg_product: Optional[int] = None,
+        egg_pack_count: Optional[int] = None,
     ) -> tuple[bool, str, Optional[Dict[str, Any]]]:
 
         raw_uid = user_id or 1
@@ -2920,12 +3016,23 @@ class CloudDatabase:
                 else:
                     final_image_path = existing["image_path"] or ""
 
+                egg_flag = None if is_egg_product is None else (1 if int(is_egg_product) else 0)
+                pack = None
+                if egg_pack_count is not None and str(egg_pack_count).strip() != "":
+                    try:
+                        pack = max(1, int(egg_pack_count))
+                    except (TypeError, ValueError):
+                        pack = None
+                brand_val = (brand if brand is not None else None)
                 conn.execute(
                     """
                     UPDATE products
                     SET category_id = ?, name = ?, barcode = ?, purchase_price = ?,
                         sale_price = ?, stock_quantity = ?, critical_stock_level = ?,
-                        unit = ?, image_path = ?, updated_at = ?, is_active = 1
+                        unit = ?, image_path = ?, updated_at = ?, is_active = 1,
+                        brand = COALESCE(?, brand),
+                        is_egg_product = COALESCE(?, is_egg_product),
+                        egg_pack_count = COALESCE(?, egg_pack_count)
                     WHERE id = ? AND (user_id = ? OR user_id IS NULL)
                     """,
                     (
@@ -2939,6 +3046,9 @@ class CloudDatabase:
                         unit_clean,
                         final_image_path,
                         now,
+                        brand_val,
+                        egg_flag,
+                        pack,
                         product_id,
                         raw_uid,
                     ),
@@ -2956,12 +3066,20 @@ class CloudDatabase:
                 if existing:
                     return False, f"'{barcode}' barkodlu bir ürününüz zaten mevcut!", None
 
+                egg_flag = None if is_egg_product is None else (1 if int(is_egg_product) else 0)
+                pack = None
+                if egg_pack_count is not None and str(egg_pack_count).strip() != "":
+                    try:
+                        pack = max(1, int(egg_pack_count))
+                    except (TypeError, ValueError):
+                        pack = None
                 cursor = conn.execute(
                     """
                     INSERT INTO products (
                         user_id, category_id, name, barcode, purchase_price, sale_price,
-                        stock_quantity, critical_stock_level, unit, image_path, is_active, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                        stock_quantity, critical_stock_level, unit, image_path, is_active, created_at, updated_at,
+                        brand, is_egg_product, egg_pack_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
                     """,
                     (
                         uid,
@@ -2976,6 +3094,9 @@ class CloudDatabase:
                         "",
                         now,
                         now,
+                        (brand or ""),
+                        egg_flag,
+                        pack,
                     ),
                 )
                 pid = cursor.lastrowid
@@ -3001,6 +3122,11 @@ class CloudDatabase:
             "created_at": now,
             "updated_at": now,
         }
+        with self.db.get_connection() as conn:
+            metadata = conn.execute(
+                "SELECT brand, is_egg_product, egg_pack_count FROM products WHERE id = ?", (pid,)
+            ).fetchone()
+        prod_data.update(dict(metadata))
         if self.firestore_db:
             def _async_save():
                 try:
@@ -3183,6 +3309,7 @@ class CloudDatabase:
         paid_pos_amount: Optional[float] = None,
         overpayment_mode: Optional[str] = None,
         idempotency_key: Optional[str] = None,
+        paid_iban_amount: Optional[float] = None,
     ) -> tuple[bool, str]:
         if not cart_items:
             return False, "Sepet boş!"
@@ -3202,6 +3329,8 @@ class CloudDatabase:
         pm_raw = str(payment_method or ("kart" if ch == "internet" else "nakit")).strip().lower()
         if pm_raw == "pos":
             pm_raw = "kart"
+        if pm_raw in ("iban", "eft"):
+            pm_raw = "havale"
         pm = pm_raw if pm_raw in ("nakit", "kart", "veresiye", "karma", "havale") else "nakit"
 
         cust_name = customer_name.strip() if customer_name and str(customer_name).strip() else None
@@ -3237,21 +3366,32 @@ class CloudDatabase:
             return False, "Ödenen nakit tutarı negatif olamaz!"
         if paid_pos_amount is not None and float(paid_pos_amount) < 0:
             return False, "Ödenen POS tutarı negatif olamaz!"
+        if paid_iban_amount is not None and float(paid_iban_amount) < 0:
+            return False, "Ödenen IBAN tutarı negatif olamaz!"
 
+        paid_iban_k = 0
         if pm == "veresiye":
             paid_cash_k = 0
             paid_pos_k = 0
+            paid_iban_k = 0
         elif pm == "karma":
             paid_cash_k = to_kurus(paid_cash_amount or 0)
             paid_pos_k = to_kurus(paid_pos_amount or 0)
+            paid_iban_k = to_kurus(paid_iban_amount or 0)
         elif pm == "nakit":
             paid_cash_k = to_kurus(paid_cash_amount) if paid_cash_amount is not None else total_k
             paid_pos_k = to_kurus(paid_pos_amount or 0)
+            paid_iban_k = to_kurus(paid_iban_amount or 0)
+        elif pm == "havale":
+            paid_cash_k = to_kurus(paid_cash_amount or 0)
+            paid_pos_k = to_kurus(paid_pos_amount or 0)
+            paid_iban_k = to_kurus(paid_iban_amount) if paid_iban_amount is not None else total_k
         else:
             paid_cash_k = to_kurus(paid_cash_amount or 0)
             paid_pos_k = to_kurus(paid_pos_amount) if paid_pos_amount is not None else total_k
+            paid_iban_k = to_kurus(paid_iban_amount or 0)
 
-        paid_total_k = paid_cash_k + paid_pos_k
+        paid_total_k = paid_cash_k + paid_pos_k + paid_iban_k
         diff_k = total_k - paid_total_k  # >0: veresiye borç, <0: fazla ödeme
         ov_mode: Optional[str] = None
         overpay_k = 0
@@ -3359,24 +3499,32 @@ class CloudDatabase:
                 INSERT INTO sales (
                     user_id, total_amount, item_count, sold_at, note, channel, payment_method,
                     customer_id, crm_customer_id, customer_name, customer_phone,
-                    paid_cash_amount, paid_pos_amount, credit_amount, overpayment_mode,
+                    paid_cash_amount, paid_pos_amount, paid_iban_amount, credit_amount, overpayment_mode,
                     status, created_by, created_by_role, idempotency_key, receipt_no, synced_to_cloud
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 0)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 0)
                 """,
                 (
                     uid, total_amount, item_count, now, note, ch, pm,
                     resolved_cust_id, resolved_crm_id, cust_name, cust_phone,
-                    from_kurus(paid_cash_k), from_kurus(paid_pos_k), from_kurus(credit_net_k), ov_mode,
+                    from_kurus(paid_cash_k), from_kurus(paid_pos_k), from_kurus(paid_iban_k), from_kurus(credit_net_k), ov_mode,
                     created_by, created_by_role, clean_idem, receipt_no,
                 ),
             )
             sale_id = cursor.lastrowid
 
+            from app.services.egg_utils import infer_egg_pack_count
+
             for item in cart_items:
                 raw_pid = item.get("product_id")
+                product = None
                 if raw_pid is not None:
-                    p_exists = conn.execute("SELECT id FROM products WHERE id = ?", (raw_pid,)).fetchone()
-                    if not p_exists:
+                    product = conn.execute(
+                        """SELECT p.*, c.name AS category_name FROM products p
+                           LEFT JOIN categories c ON c.id = p.category_id
+                           WHERE p.id = ? AND (p.user_id = ? OR p.user_id IS NULL)""",
+                        (raw_pid, uid),
+                    ).fetchone()
+                    if not product:
                         p_name = item.get("product_name", "Ürün")
                         p_barcode = item.get("barcode", f"AUTO{raw_pid}")
                         p_price = float(item.get("unit_price", 0))
@@ -3394,10 +3542,16 @@ class CloudDatabase:
                 item_unit_price = float(item["unit_price"])
                 item_qty = float(item["quantity"])
                 item_subtotal = round(float(item.get("subtotal", item_unit_price * item_qty)), 2)
+                egg = infer_egg_pack_count(
+                    name=item["product_name"], unit=item.get("unit") or "adet",
+                    category_name=product["category_name"] if product else "",
+                    is_egg_product=product["is_egg_product"] if product else None,
+                    egg_pack_count=product["egg_pack_count"] if product else None,
+                )
                 conn.execute(
                     """
-                    INSERT INTO sale_items (sale_id, product_id, product_name, barcode, unit_price, quantity, subtotal, unit)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO sale_items (sale_id, product_id, product_name, barcode, unit_price, quantity, subtotal, unit, unit_cost, egg_pack_count_snapshot)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         sale_id,
@@ -3408,6 +3562,8 @@ class CloudDatabase:
                         item_qty,
                         item_subtotal,
                         str(item.get("unit", "adet")),
+                        product["purchase_price"] if product else None,
+                        egg[1],
                     ),
                 )
                 # Deduct stock ONLY for active products of this user (mark synced_to_cloud = 0 until cloud sync)
@@ -3539,6 +3695,7 @@ class CloudDatabase:
                     "customer_phone": cust_phone,
                     "paid_cash_amount": from_kurus(paid_cash_k),
                     "paid_pos_amount": from_kurus(paid_pos_k),
+                    "paid_iban_amount": from_kurus(paid_iban_k),
                     "credit_amount": from_kurus(credit_net_k),
                     "overpayment_mode": ov_mode,
                     "sold_at": now,
@@ -3593,6 +3750,10 @@ class CloudDatabase:
                 return
             try:
                 doc_id = f"u{uid}_s{sale_id}"
+                with self.db.get_connection() as conn:
+                    saved_items = [dict(row) for row in conn.execute(
+                        "SELECT * FROM sale_items WHERE sale_id = ?", (sale_id,)
+                    )]
                 sale_payload = {
                     "id": sale_id,
                     "receipt_no": receipt_no,
@@ -3609,13 +3770,14 @@ class CloudDatabase:
                     "customer_phone": cust_phone,
                     "paid_cash_amount": from_kurus(paid_cash_k),
                     "paid_pos_amount": from_kurus(paid_pos_k),
+                    "paid_iban_amount": from_kurus(paid_iban_k),
                     "credit_amount": from_kurus(credit_net_k),
                     "overpayment_mode": ov_mode,
                     "status": "active",
                     "created_by": created_by,
                     "created_by_role": created_by_role,
                     "idempotency_key": clean_idem,
-                    "items": cart_items,
+                    "items": saved_items,
                     "synced_to_cloud": 1,
                     "created_at": now,
                 }
@@ -4596,14 +4758,18 @@ class CloudDatabase:
                     total_amount = ?,
                     paid_cash_amount = ?,
                     paid_pos_amount = ?,
+                    paid_iban_amount = 0,
                     credit_amount = ?,
                     customer_id = ?,
                     customer_name = ?,
                     note = ?,
+                    edited_at = ?,
+                    edited_by = ?,
+                    edit_count = COALESCE(edit_count, 0) + 1,
                     synced_to_cloud = 0
                 WHERE id = ?
                 """,
-                (new_pm, new_total, paid_cash, paid_pos, credit_amt, eff_cust_id, eff_cust_name or None, new_note, int(sale_id)),
+                (new_pm, new_total, paid_cash, paid_pos, credit_amt, eff_cust_id, eff_cust_name or None, new_note, now, act.get("name"), int(sale_id)),
             )
 
             sale_disp_no = (
@@ -4660,6 +4826,9 @@ class CloudDatabase:
                 "customer_name": eff_cust_name,
                 "note": new_note,
                 "updated_at": now,
+                "revenue_effect": round(new_total - old_total, 2),
+                "cash_effect": round(paid_cash - (old_total if old_pm == "nakit" else 0), 2),
+                "stock_effect": 0,
             }
             log_audit(
                 action="SALE_POS_UPDATE",
@@ -4684,6 +4853,10 @@ class CloudDatabase:
                             "total_amount": new_total,
                             "paid_cash_amount": paid_cash,
                             "paid_pos_amount": paid_pos,
+                            "paid_iban_amount": 0,
+                            "edited_at": now,
+                            "edited_by": act.get("name"),
+                            "edit_count": int(sale["edit_count"] or 0) + 1,
                             "credit_amount": credit_amt,
                             "customer_id": eff_cust_id,
                             "customer_name": eff_cust_name or None,
@@ -5838,7 +6011,7 @@ class CloudDatabase:
                 SELECT id, total_amount, sold_at, channel, COALESCE(payment_method, 'nakit') as payment_method,
                        COALESCE(paid_cash_amount, 0) as paid_cash_amount,
                        COALESCE(paid_pos_amount, 0) as paid_pos_amount,
-                       overpayment_mode,
+                       paid_iban_amount, credit_amount, overpayment_mode,
                        customer_name, note, created_by
                 FROM sales
                 WHERE (user_id = ? OR user_id IS NULL)
@@ -5859,53 +6032,23 @@ class CloudDatabase:
             internet_sales = 0.0
             internet_sales_count = 0
             total_sales_count = len(sales_rows)
-            for sr in sales_rows:
-                # Düzenlenmiş/nihai satış tutarı (total_amount) esas alınır; fazla ödeme (change/credit) modunda fiili alınan nakit/POS korunur
-                amt = round(float(sr["total_amount"] or 0.0), 2)
-                pm = str(sr["payment_method"] or "nakit").strip().lower()
-                ch = str(sr["channel"] or "magaza").strip().lower()
-                p_cash = round(float(sr["paid_cash_amount"] or 0.0), 2)
-                p_pos = round(float(sr["paid_pos_amount"] or 0.0), 2)
-                ov_mode = str(sr["overpayment_mode"] or "").strip().lower()
-                is_intentional_overpay = ov_mode in ("change", "credit")
-                if ch == "internet":
-                    internet_sales += amt
+            from app.services.finance_control_service import split_sale_payments
+
+            iban_sales = 0.0
+            for sale_row in sales_rows:
+                sale = dict(sale_row)
+                split = split_sale_payments(sale)
+                if str(sale.get("channel") or "").lower() == "internet":
+                    internet_sales += from_kurus(split["revenue_k"])
                     internet_sales_count += 1
-                elif pm == "veresiye":
-                    # Tamamı veresiye: kasaya veya POS'a girmez, cari hesaba borç yazılır
-                    credit_sales += amt
-                    credit_sales_count += 1
-                elif pm == "nakit":
-                    # Fazla ödeme modunda fiili alınan nakit (örn. 300 TL); aksi halde düzenlenmiş total_amount esas alınır
-                    eff_cash = p_cash if (is_intentional_overpay and p_cash > amt + 0.005) else amt
-                    cash_sales += eff_cash
-                    cash_sales_count += 1
-                elif pm in ("kart", "pos"):
-                    # POS/Kart satışta düzenlenmiş total_amount her zaman esas alınır
-                    pos_sales += amt
-                    pos_sales_count += 1
-                elif pm == "karma":
-                    eff_cash = max(0.0, p_cash)
-                    eff_pos = max(0.0, p_pos)
-                    paid_sum = round(eff_cash + eff_pos, 2)
-                    if not is_intentional_overpay and paid_sum > amt + 0.005 and paid_sum > 0:
-                        # Tutar sonradan aşağı düzenlendiyse nakit/POS dağılımını yeni tutara oranla
-                        ratio = amt / paid_sum
-                        eff_cash = round(eff_cash * ratio, 2)
-                        eff_pos = round(amt - eff_cash, 2)
-                    if eff_cash > 0:
-                        cash_sales += eff_cash
-                        cash_sales_count += 1
-                    if eff_pos > 0:
-                        pos_sales += eff_pos
-                        pos_sales_count += 1
-                    rem_credit = round(amt - (eff_cash + eff_pos), 2)
-                    if rem_credit > 0.005:
-                        credit_sales += rem_credit
-                        credit_sales_count += 1
-                else:
-                    pos_sales += amt
-                    pos_sales_count += 1
+                    continue
+                cash_sales += from_kurus(split["cash_k"])
+                pos_sales += from_kurus(split["pos_k"])
+                credit_sales += from_kurus(split["credit_k"])
+                iban_sales += from_kurus(split["iban_k"])
+                cash_sales_count += int(split["cash_k"] > 0)
+                pos_sales_count += int(split["pos_k"] > 0)
+                credit_sales_count += int(split["credit_k"] > 0)
 
             # 2. Gün içi kasa hareketleri
             mov_rows = conn.execute(
@@ -6058,7 +6201,7 @@ class CloudDatabase:
         cash_out = round(patron_withdrawals + other_cash_out, 2)
         card_sales = round(pos_sales + internet_sales, 2)
         credit_sales_r = round(credit_sales, 2)
-        total_revenue = round(rec["cash_sales"] + rec["pos_sales"] + credit_sales_r + rec["internet_sales"], 2)
+        total_revenue = round(rec["cash_sales"] + rec["pos_sales"] + credit_sales_r + rec["internet_sales"] + iban_sales, 2)
         evening_lower = day.get("lower_drawer_cash") if day else None
         total_lower_drawer = round(
             midday_lower_drawer
@@ -6239,7 +6382,7 @@ class CloudDatabase:
             clean_lower = None
 
         with self.db.get_connection() as conn:
-            conn.execute(
+            update = conn.execute(
                 """
                 UPDATE cash_days
                 SET status = 'closed',
@@ -6259,7 +6402,7 @@ class CloudDatabase:
                     closing_note = ?,
                     upper_drawer_cash = ?,
                     lower_drawer_cash = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'open'
                 """,
                 (
                     now,
@@ -6283,6 +6426,15 @@ class CloudDatabase:
             )
             final_summary["upper_drawer_cash"] = clean_upper
             final_summary["lower_drawer_cash"] = clean_lower
+            if not update.rowcount:
+                return False, "Kasa durumu değişti. Ekranı yenileyin.", None
+            from app.services.finance_control_service import FinanceControlService
+            FinanceControlService(self).capture_shift_report(
+                user_id=uid, report_type="day_close", business_date=b_date, actor=act,
+                cash_day={**day, "lower_drawer_cash": clean_lower, "upper_drawer_cash": clean_upper},
+                counted_cash=clean_counted, entered_pos=comp["pos"]["entered"], staff_note=clean_note,
+                period_end=now, conn=conn,
+            )
             log_audit(
                 action="CASH_DAY_CLOSE",
                 entity_type="cash_day",
@@ -6501,7 +6653,7 @@ class CloudDatabase:
 
         now = get_turkey_now_str()
         with self.db.get_connection() as conn:
-            conn.execute(
+            update = conn.execute(
                 """
                 UPDATE cash_days
                 SET midday_status = 'completed',
@@ -6518,7 +6670,7 @@ class CloudDatabase:
                     midday_upper_drawer_cash = ?,
                     midday_closing_note = ?,
                     midday_snoozed_until = NULL
-                WHERE id = ?
+                WHERE id = ? AND status = 'open' AND COALESCE(midday_status, 'pending') != 'completed'
                 """,
                 (
                     now,
@@ -6535,6 +6687,15 @@ class CloudDatabase:
                     clean_note,
                     day["id"],
                 ),
+            )
+            if not update.rowcount:
+                return False, "Kasa durumu değişti. Ekranı yenileyin.", None
+            from app.services.finance_control_service import FinanceControlService
+            FinanceControlService(self).capture_shift_report(
+                user_id=uid, report_type="midday", business_date=b_date, actor=act,
+                cash_day={**day, "midday_lower_drawer_cash": clean_lower, "midday_upper_drawer_cash": clean_upper},
+                counted_cash=clean_counted, entered_pos=clean_pos, staff_note=clean_note,
+                period_end=now, conn=conn,
             )
             log_audit(
                 action="MIDDAY_CASH_CLOSE",

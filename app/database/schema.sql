@@ -43,6 +43,9 @@ CREATE TABLE IF NOT EXISTS products (
     stock_quantity       REAL NOT NULL DEFAULT 0 CHECK (stock_quantity >= 0),
     critical_stock_level REAL NOT NULL DEFAULT 5,
     unit                 TEXT NOT NULL DEFAULT 'adet',
+    brand                TEXT NOT NULL DEFAULT '',
+    is_egg_product       INTEGER DEFAULT NULL,
+    egg_pack_count       INTEGER DEFAULT NULL,
     image_path           TEXT,
     is_active            INTEGER NOT NULL DEFAULT 1,
     synced_to_cloud      INTEGER NOT NULL DEFAULT 0,
@@ -70,7 +73,10 @@ CREATE TABLE IF NOT EXISTS sales (
     customer_phone    TEXT,
     paid_cash_amount  REAL NOT NULL DEFAULT 0,
     paid_pos_amount   REAL NOT NULL DEFAULT 0,
+    paid_iban_amount  REAL NOT NULL DEFAULT 0,
     credit_amount     REAL NOT NULL DEFAULT 0,
+    refunded_amount   REAL NOT NULL DEFAULT 0,
+    refund_status     TEXT NOT NULL DEFAULT 'none',
     overpayment_mode  TEXT,
     status            TEXT NOT NULL DEFAULT 'active',
     cancelled_at      TEXT,
@@ -78,9 +84,13 @@ CREATE TABLE IF NOT EXISTS sales (
     cancelled_by_role TEXT,
     cancel_reason     TEXT,
     cancel_note       TEXT,
+    edited_at         TEXT,
+    edited_by         TEXT,
+    edit_count        INTEGER NOT NULL DEFAULT 0,
     created_by        TEXT,
     created_by_role   TEXT,
     idempotency_key   TEXT,
+    receipt_no        TEXT,
     synced_to_cloud   INTEGER NOT NULL DEFAULT 0
 );
 
@@ -99,7 +109,10 @@ CREATE TABLE IF NOT EXISTS sale_items (
     unit_price   REAL NOT NULL,
     quantity     REAL NOT NULL CHECK (quantity > 0),
     unit         TEXT NOT NULL DEFAULT 'adet',
-    subtotal     REAL NOT NULL
+    subtotal     REAL NOT NULL,
+    unit_cost    REAL DEFAULT NULL,
+    returned_qty REAL NOT NULL DEFAULT 0,
+    egg_pack_count_snapshot INTEGER DEFAULT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_sale_items_sale_id ON sale_items(sale_id);
@@ -374,6 +387,85 @@ CREATE TABLE IF NOT EXISTS crm_customers (
 
 CREATE INDEX IF NOT EXISTS idx_crm_customers_user_name ON crm_customers(user_id, full_name);
 CREATE INDEX IF NOT EXISTS idx_crm_customers_user_phone ON crm_customers(user_id, phone);
+
+CREATE TABLE IF NOT EXISTS shift_reports (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    report_no               TEXT NOT NULL UNIQUE,
+    user_id                 INTEGER,
+    cash_day_id             INTEGER,
+    business_date           TEXT NOT NULL,
+    report_type             TEXT NOT NULL CHECK (report_type IN ('midday', 'day_close')),
+    period_start            TEXT NOT NULL,
+    period_end              TEXT NOT NULL,
+    created_at              TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    created_by              TEXT NOT NULL,
+    created_by_role         TEXT NOT NULL DEFAULT 'calisan',
+    opening_cash            REAL NOT NULL DEFAULT 0,
+    midday_cash             REAL,
+    cash_sales              REAL NOT NULL DEFAULT 0,
+    pos_sales               REAL NOT NULL DEFAULT 0,
+    iban_sales              REAL NOT NULL DEFAULT 0,
+    credit_sales            REAL NOT NULL DEFAULT 0,
+    credit_collections_cash REAL NOT NULL DEFAULT 0,
+    credit_collections_pos  REAL NOT NULL DEFAULT 0,
+    credit_collections_iban REAL NOT NULL DEFAULT 0,
+    other_cash_in           REAL NOT NULL DEFAULT 0,
+    other_cash_out          REAL NOT NULL DEFAULT 0,
+    patron_withdrawals      REAL NOT NULL DEFAULT 0,
+    cash_expenses           REAL NOT NULL DEFAULT 0,
+    card_expenses           REAL NOT NULL DEFAULT 0,
+    total_expenses          REAL NOT NULL DEFAULT 0,
+    cash_refunds            REAL NOT NULL DEFAULT 0,
+    total_refunds           REAL NOT NULL DEFAULT 0,
+    expected_cash           REAL NOT NULL DEFAULT 0,
+    counted_cash            REAL,
+    cash_diff               REAL,
+    expected_pos            REAL NOT NULL DEFAULT 0,
+    entered_pos             REAL,
+    pos_diff                REAL,
+    lower_drawer_cash       REAL,
+    upper_drawer_cash       REAL,
+    staff_note              TEXT,
+    total_revenue           REAL NOT NULL DEFAULT 0,
+    total_cost              REAL,
+    gross_profit            REAL,
+    unknown_cost_count      INTEGER NOT NULL DEFAULT 0,
+    sales_count             INTEGER NOT NULL DEFAULT 0,
+    egg_total_pieces        INTEGER NOT NULL DEFAULT 0,
+    egg_total_koli          REAL NOT NULL DEFAULT 0,
+    cancelled_count         INTEGER NOT NULL DEFAULT 0,
+    cancelled_amount        REAL NOT NULL DEFAULT 0,
+    edited_count            INTEGER NOT NULL DEFAULT 0,
+    snapshot_json           TEXT NOT NULL DEFAULT '{}',
+    is_legacy_backfill      INTEGER NOT NULL DEFAULT 0,
+    synced_to_cloud         INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_shift_reports_user_date ON shift_reports(user_id, business_date);
+CREATE INDEX IF NOT EXISTS idx_shift_reports_type_date ON shift_reports(report_type, business_date);
+
+CREATE TABLE IF NOT EXISTS sale_refunds (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    refund_no           TEXT NOT NULL UNIQUE,
+    user_id             INTEGER REFERENCES users(id),
+    sale_id             INTEGER NOT NULL REFERENCES sales(id),
+    receipt_no          TEXT,
+    refund_type         TEXT NOT NULL CHECK (refund_type IN ('partial', 'full')),
+    refund_method       TEXT NOT NULL DEFAULT 'nakit',
+    total_refund_amount REAL NOT NULL CHECK (total_refund_amount >= 0),
+    egg_refund_pieces   INTEGER NOT NULL DEFAULT 0,
+    items_json          TEXT NOT NULL DEFAULT '[]',
+    reason              TEXT NOT NULL,
+    note                TEXT,
+    refunded_at         TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    refunded_by         TEXT NOT NULL,
+    refunded_by_role    TEXT NOT NULL DEFAULT 'patron',
+    status              TEXT NOT NULL DEFAULT 'active',
+    synced_to_cloud     INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_sale_refunds_sale ON sale_refunds(sale_id);
+CREATE INDEX IF NOT EXISTS idx_sale_refunds_date ON sale_refunds(user_id, refunded_at);
 
 
 

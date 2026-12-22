@@ -656,6 +656,7 @@
     }
   </style>
   <link rel="stylesheet" href="/static/css/gallus-pro-ui.css?v=7">
+  <link rel="stylesheet" href="/static/css/reporting.css">
 </head>
 <body>
 
@@ -1742,6 +1743,9 @@
             <option value="kg">⚖️ Kilogram - kg (Açık Mama / Tartılı Ürün)</option>
           </select>
         </div>
+        <label for="edit-prod-egg-pack" style="display:block">Paketteki yumurta adedi
+          <input id="edit-prod-egg-pack" type="number" min="1" max="10000" step="1">
+        </label>
 
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:16px;">
           <div class="form-group">
@@ -2678,6 +2682,8 @@
 
     <!-- TAB 3: PROFESYONEL SATIŞ RAPORLARI, DÖNEMSEL CİRO VE AI ALT MENÜLERİ -->
     <div id="tab-reports" class="tab-content">
+      <section id="reporting-center" aria-label="Satış raporları"></section>
+      <div id="legacy-reports" style="display:none">
       <div class="card">
         <h2>📊 Satış Raporları & Analiz Merkezi</h2>
 
@@ -3193,6 +3199,7 @@
           </div>
         </div>
 
+      </div>
       </div>
     </div>
 
@@ -3952,7 +3959,7 @@
         if (tabId === 'stock') loadProducts();
         if (tabId === 'reports') {
           setDatePreset('today', null, false);
-          switchReportsSubTab(currentReportsSubTab || 'sales-list');
+          window.ReportingCenter.open();
         }
         if (tabId === 'web-orders') {
           loadWebOrdersAndSubscribers(false);
@@ -6113,8 +6120,8 @@
       await completePOSSale(pm);
     }
 
-    function openEditRecentSaleModal(saleId) {
-      const sale = (_recentPOSSalesCache || []).find(s => Number(s.id) === Number(saleId) && s.entry_type !== 'collection')
+    function openEditRecentSaleModal(saleId, reportSale) {
+      const sale = reportSale || (_recentPOSSalesCache || []).find(s => Number(s.id) === Number(saleId) && s.entry_type !== 'collection')
         || (_allSalesData || []).find(s => Number(s.id) === Number(saleId));
       if (!sale) {
         showToast("⚠️ Düzenlenecek satış bulunamadı.");
@@ -7021,6 +7028,7 @@
     function populateAndShowEditModal(prod) {
       document.getElementById('edit-prod-id').value = prod.id;
       document.getElementById('edit-prod-name').value = prod.name || '';
+      document.getElementById('edit-prod-egg-pack').value = prod.egg_pack_count ?? '';
       document.getElementById('edit-prod-barcode').value = prod.barcode || '';
       document.getElementById('edit-prod-category').value = prod.category_name || 'Genel';
       document.getElementById('edit-prod-purchase').value = prod.purchase_price !== undefined ? prod.purchase_price : 0;
@@ -7119,6 +7127,7 @@
         barcode: document.getElementById('edit-prod-barcode').value.trim(),
         category: document.getElementById('edit-prod-category').value.trim() || 'Genel',
         purchase_price: parseFloat(document.getElementById('edit-prod-purchase').value) || 0,
+        egg_pack_count: document.getElementById('edit-prod-egg-pack').valueAsNumber || null,
         sale_price: parseFloat(document.getElementById('edit-prod-sale').value) || 0,
         stock_quantity: parseFloat(document.getElementById('edit-prod-stock').value) || 0,
         critical_stock_level: parseFloat(document.getElementById('edit-prod-critical').value) || 5,
@@ -7332,6 +7341,12 @@
 
     function switchReportsSubTab(subTabName, btnEl) {
       currentReportsSubTab = subTabName;
+      if (window.ReportingCenter) {
+        window.ReportingCenter.open(({ 'sales-list': 'ledger', 'daily-summary': 'overview',
+          'revenue-periodic': 'cash', forecasts: 'forecast', 'ai-insights': 'forecast',
+          'security-audit': 'staff' })[subTabName]);
+        return;
+      }
       document.querySelectorAll('.reports-subnav-btn').forEach(b => b.classList.remove('active'));
       if (btnEl) {
         btnEl.classList.add('active');
@@ -7673,6 +7688,7 @@
 
           renderSalesHistoryView();
           closeEditSaleDatetimeModal();
+          window.ReportingCenter?.refresh();
           triggerManualSync();
           if (document.getElementById('tab-forecast')?.classList.contains('active')) {
             loadForecastData();
@@ -7799,6 +7815,7 @@
           _selectedSaleIds.clear();
           updateBulkDeleteButton();
           closeDeleteSaleModal();
+          window.ReportingCenter?.refresh();
           loadSalesHistory();
           loadSalesAnalytics();
           loadExpenses();
@@ -7849,7 +7866,7 @@
                   } else if (tabId === 'tab-stock') {
                     loadProducts();
                   } else if (tabId === 'tab-reports') {
-                    loadSalesHistory();
+                    window.ReportingCenter.refresh();
                   } else if (tabId === 'tab-web-orders') {
                     loadWebOrdersAndSubscribers(false);
                   }
@@ -15566,6 +15583,7 @@
     })();
   </script>
 
+  <script src="/static/js/reporting.js"></script>
   <script src="/static/js/platform-bridge.js"></script>
   <script src="/static/js/desktop-modules.js"></script>
   <script src="/static/js/pos-camera-guard.js"></script>

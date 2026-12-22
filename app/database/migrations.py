@@ -3,9 +3,9 @@ from pathlib import Path
 from app.database.connection import Database
 from app.database.seed_data import seed_demo_products
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
-DEFAULT_CATEGORIES = ("Genel", "Gıda", "İçecek", "Temizlik", "Elektronik")
+DEFAULT_CATEGORIES = ("Genel", "Yumurta", "Kedi Maması", "Köpek Maması", "Kuş & Kanatlı Yemi", "Gıda", "İçecek", "Temizlik", "Elektronik")
 
 
 def _ensure_column(conn, table: str, column: str, definition: str) -> None:
@@ -81,10 +81,19 @@ def _ensure_security_infrastructure(conn) -> None:
     _ensure_column(conn, "sales", "customer_phone", "TEXT")
     _ensure_column(conn, "sales", "paid_cash_amount", "REAL NOT NULL DEFAULT 0")
     _ensure_column(conn, "sales", "paid_pos_amount", "REAL NOT NULL DEFAULT 0")
+    _ensure_column(conn, "sales", "paid_iban_amount", "REAL NOT NULL DEFAULT 0")
     _ensure_column(conn, "sales", "credit_amount", "REAL NOT NULL DEFAULT 0")
+    _ensure_column(conn, "sales", "refunded_amount", "REAL NOT NULL DEFAULT 0")
+    _ensure_column(conn, "sales", "refund_status", "TEXT NOT NULL DEFAULT 'none'")
+    _ensure_column(conn, "sales", "edited_at", "TEXT")
+    _ensure_column(conn, "sales", "edited_by", "TEXT")
+    _ensure_column(conn, "sales", "edit_count", "INTEGER NOT NULL DEFAULT 0")
     _ensure_column(conn, "sales", "overpayment_mode", "TEXT")
     _ensure_column(conn, "sales", "idempotency_key", "TEXT")
     _ensure_column(conn, "sales", "receipt_no", "TEXT")
+    _ensure_column(conn, "sale_items", "unit_cost", "REAL DEFAULT NULL")
+    _ensure_column(conn, "sale_items", "returned_qty", "REAL NOT NULL DEFAULT 0")
+    _ensure_column(conn, "sale_items", "egg_pack_count_snapshot", "INTEGER DEFAULT NULL")
     try:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sales_idempotency_key ON sales(idempotency_key)")
     except Exception:
@@ -317,6 +326,13 @@ def _ensure_gallus_desktop_schema(conn) -> None:
     ):
         _ensure_column(conn, "audit_logs", col, col_def)
 
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS audit_cloud_receipts (
+            event_uuid TEXT PRIMARY KEY
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_uuid ON audit_logs(event_uuid)")
+
     for col, col_def in (
         ("device_id", "TEXT"),
         ("device_timestamp", "TEXT"),
@@ -328,8 +344,114 @@ def _ensure_gallus_desktop_schema(conn) -> None:
         ("bag_weight_kg", "REAL NOT NULL DEFAULT 0"),
         ("parent_product_id", "INTEGER"),
         ("shelf_zone", "TEXT"),
+        ("brand", "TEXT NOT NULL DEFAULT ''"),
+        ("is_egg_product", "INTEGER DEFAULT NULL"),
+        ("egg_pack_count", "INTEGER DEFAULT NULL"),
     ):
         _ensure_column(conn, "products", col, col_def)
+
+    # Kalıcı Öğle & Gün Sonu Raporları Arşivi (v11 - dondurulmuş snapshot + sonradan düzenleme fark tespiti)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS shift_reports (
+            id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+            report_no               TEXT NOT NULL UNIQUE,
+            user_id                 INTEGER,
+            cash_day_id             INTEGER,
+            business_date           TEXT NOT NULL,
+            report_type             TEXT NOT NULL CHECK (report_type IN ('midday', 'day_close')),
+            period_start            TEXT NOT NULL,
+            period_end              TEXT NOT NULL,
+            created_at              TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            created_by              TEXT NOT NULL,
+            created_by_role         TEXT NOT NULL DEFAULT 'calisan',
+            opening_cash            REAL NOT NULL DEFAULT 0,
+            midday_cash             REAL,
+            cash_sales              REAL NOT NULL DEFAULT 0,
+            pos_sales               REAL NOT NULL DEFAULT 0,
+            iban_sales              REAL NOT NULL DEFAULT 0,
+            credit_sales            REAL NOT NULL DEFAULT 0,
+            credit_collections_cash REAL NOT NULL DEFAULT 0,
+            credit_collections_pos  REAL NOT NULL DEFAULT 0,
+            credit_collections_iban REAL NOT NULL DEFAULT 0,
+            other_cash_in           REAL NOT NULL DEFAULT 0,
+            other_cash_out          REAL NOT NULL DEFAULT 0,
+            patron_withdrawals      REAL NOT NULL DEFAULT 0,
+            cash_expenses           REAL NOT NULL DEFAULT 0,
+            card_expenses           REAL NOT NULL DEFAULT 0,
+            total_expenses          REAL NOT NULL DEFAULT 0,
+            cash_refunds            REAL NOT NULL DEFAULT 0,
+            total_refunds           REAL NOT NULL DEFAULT 0,
+            expected_cash           REAL NOT NULL DEFAULT 0,
+            counted_cash            REAL,
+            cash_diff               REAL,
+            expected_pos            REAL NOT NULL DEFAULT 0,
+            entered_pos             REAL,
+            pos_diff                REAL,
+            lower_drawer_cash       REAL,
+            upper_drawer_cash       REAL,
+            staff_note              TEXT,
+            total_revenue           REAL NOT NULL DEFAULT 0,
+            total_cost              REAL,
+            gross_profit            REAL,
+            unknown_cost_count      INTEGER NOT NULL DEFAULT 0,
+            sales_count             INTEGER NOT NULL DEFAULT 0,
+            egg_total_pieces        INTEGER NOT NULL DEFAULT 0,
+            egg_total_koli          REAL NOT NULL DEFAULT 0,
+            cancelled_count         INTEGER NOT NULL DEFAULT 0,
+            cancelled_amount        REAL NOT NULL DEFAULT 0,
+            edited_count            INTEGER NOT NULL DEFAULT 0,
+            snapshot_json           TEXT NOT NULL DEFAULT '{}',
+            is_legacy_backfill      INTEGER NOT NULL DEFAULT 0,
+            synced_to_cloud         INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_shift_reports_user_date ON shift_reports(user_id, business_date)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_shift_reports_type_date ON shift_reports(report_type, business_date)")
+
+    archive_fields = [row[1] for row in conn.execute("PRAGMA table_info(shift_reports)") if row[1] != "synced_to_cloud"]
+    conn.execute(f"""
+        CREATE TRIGGER IF NOT EXISTS trg_shift_reports_immutable
+        BEFORE UPDATE OF {', '.join(archive_fields)} ON shift_reports
+        BEGIN SELECT RAISE(ABORT, 'Shift report is immutable'); END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS trg_shift_reports_no_delete
+        BEFORE DELETE ON shift_reports
+        BEGIN SELECT RAISE(ABORT, 'Shift report is immutable'); END
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_reporting_sales_user_date ON sales(user_id, sold_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_reporting_audit_user_date ON audit_logs(user_id, created_at)")
+
+    # Kısmi ve Tam İade Kayıtları Tablosu (v11)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sale_refunds (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            refund_no           TEXT NOT NULL UNIQUE,
+            user_id             INTEGER REFERENCES users(id),
+            sale_id             INTEGER NOT NULL REFERENCES sales(id),
+            receipt_no          TEXT,
+            refund_type         TEXT NOT NULL CHECK (refund_type IN ('partial', 'full')),
+            refund_method       TEXT NOT NULL DEFAULT 'nakit',
+            total_refund_amount REAL NOT NULL CHECK (total_refund_amount >= 0),
+            egg_refund_pieces   INTEGER NOT NULL DEFAULT 0,
+            items_json          TEXT NOT NULL DEFAULT '[]',
+            reason              TEXT NOT NULL,
+            note                TEXT,
+            refunded_at         TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            refunded_by         TEXT NOT NULL,
+            refunded_by_role    TEXT NOT NULL DEFAULT 'patron',
+            status              TEXT NOT NULL DEFAULT 'active',
+            synced_to_cloud     INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sale_refunds_sale ON sale_refunds(sale_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sale_refunds_date ON sale_refunds(user_id, refunded_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sales_payment_method ON sales(payment_method)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sales_created_by ON sales(created_by)")
 
     # Personel bireysel hesapları (ortak hesap kullanımını önlemek için)
     conn.execute(
@@ -593,19 +715,57 @@ def _seed_categories(conn) -> None:
         )
 
 
-def run_migrations(_retried: bool = False) -> None:
+def _create_pre_migration_backup_if_needed(db: Database) -> None:
+    """Şema sürümü yükseltilmeden önce mevcut veritabanının güvenli yedeğini oluşturur."""
+    import sqlite3
+    from app.config import is_test_environment
+
+    if is_test_environment():
+        return
+    try:
+        db_file = Path(db.db_path)
+        if not db_file.exists() or db_file.stat().st_size == 0:
+            return
+        with sqlite3.connect(db_file, timeout=10.0) as src_conn:
+            has_ver = src_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'"
+            ).fetchone()
+            if not has_ver:
+                return
+            v_row = src_conn.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
+            cur_ver = int(v_row[0]) if v_row else 0
+            if cur_ver >= SCHEMA_VERSION:
+                return
+            backup_dir = db_file.parent / "backups"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            backup_path = backup_dir / f"{db_file.stem}_pre_v{SCHEMA_VERSION}_from_v{cur_ver}.db"
+            if not backup_path.exists():
+                with sqlite3.connect(backup_path) as dst_conn:
+                    src_conn.backup(dst_conn)
+    except Exception:
+        pass
+
+
+def run_migrations(db_or_retried=False, _retried: bool = False) -> None:
     import sqlite3
     schema_path = Path(__file__).parent / "schema.sql"
     schema_sql = schema_path.read_text(encoding="utf-8")
 
-    db = Database()
+    if isinstance(db_or_retried, Database):
+        db = db_or_retried
+        retried = bool(_retried)
+    else:
+        db = Database()
+        retried = bool(db_or_retried or _retried)
+
+    _create_pre_migration_backup_if_needed(db)
     try:
         _run_migrations_inner(db, schema_sql)
     except sqlite3.DatabaseError as exc:
         msg = str(exc).lower()
-        if not _retried and ("malformed" in msg or "not a database" in msg or "corrupt" in msg):
+        if not retried and ("malformed" in msg or "not a database" in msg or "corrupt" in msg):
             db.quarantine_corrupt_db()
-            return run_migrations(_retried=True)
+            return run_migrations(db, _retried=True)
         raise
 
 

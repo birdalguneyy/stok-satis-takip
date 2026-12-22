@@ -317,6 +317,11 @@ class TestFirebaseSyncResilience(unittest.TestCase):
                 except Exception:
                     pass
 
+            conn.execute("""
+                INSERT OR IGNORE INTO audit_cloud_receipts
+                SELECT event_uuid FROM audit_logs WHERE event_uuid IS NOT NULL
+            """)
+
         self.mock_firestore.reset_mock()
         res = self.cloud_db.push_offline_data_to_firebase(user_id=1)
         self.assertTrue(res["synced"])

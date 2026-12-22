@@ -264,6 +264,7 @@ class AIPackageService:
         Sen Türkiye'de süpermarket, şarküteri ve perakende mağaza danışmanı profesyonel bir Yapay Zeka Uzmanısın.
         Aşağıda işletmenin güncel satış verileri, stok durumu ve çalışma saatleri verilmiştir:
 
+        - Finans ve yumurta özeti: {analytics.get('reporting_context', {})}
         - Toplam Ciro: {analytics.get('total_revenue', 0)} TL
         - Toplam Satılan Ürün Adedi: {analytics.get('total_items_sold', 0)} adet
         - Toplam Satış İşlem Sayısı: {analytics.get('total_transactions', 0)}

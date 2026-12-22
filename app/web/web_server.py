@@ -1028,6 +1028,9 @@ def save_product():
     if not name or not barcode:
         return jsonify({"ok": False, "message": "Ürün adı ve barkod zorunludur!"}), 400
 
+    pack = data.get("egg_pack_count")
+    if pack is not None and (type(pack) is not int or pack < 1 or pack > 10000):
+        return jsonify(ok=False, message="Paket içeriği 1 ile 10000 arasında tam sayı olmalıdır."), 400
     ok, msg, prod = cloud_db.save_product(
         name=name,
         barcode=barcode,
@@ -1040,6 +1043,7 @@ def save_product():
         product_id=product_id,
         user_id=user_id,
         unit=unit,
+        egg_pack_count=pack,
     )
     if ok:
         notify_data_change(user_id)
@@ -1076,6 +1080,9 @@ def update_product_route(product_id: int):
     unit = str(data.get("unit") if data.get("unit") is not None else curr.get("unit", "adet")).strip().lower()
     image_path = data.get("image_path")  # None ise mevcut korunur, '__REMOVE__' ise silinir
 
+    pack = data.get("egg_pack_count")
+    if pack is not None and (type(pack) is not int or pack < 1 or pack > 10000):
+        return jsonify(ok=False, message="Paket içeriği 1 ile 10000 arasında tam sayı olmalıdır."), 400
     ok, msg, prod = cloud_db.save_product(
         name=name,
         barcode=barcode,
@@ -1088,6 +1095,7 @@ def update_product_route(product_id: int):
         product_id=product_id,
         user_id=user_id,
         unit=unit,
+        egg_pack_count=pack,
     )
     if ok:
         notify_data_change(user_id)
@@ -1300,6 +1308,7 @@ def record_sale():
     customer_phone = data.get("customer_phone")
     paid_cash_amount = data.get("paid_cash_amount")
     paid_pos_amount = data.get("paid_pos_amount")
+    paid_iban_amount = data.get("paid_iban_amount")
     overpayment_mode = data.get("overpayment_mode")
     idempotency_key = data.get("idempotency_key")
     sold_at = data.get("sold_at")
@@ -1422,6 +1431,7 @@ def record_sale():
             customer_phone=customer_phone,
             paid_cash_amount=paid_cash_amount,
             paid_pos_amount=paid_pos_amount,
+            paid_iban_amount=paid_iban_amount,
             overpayment_mode=overpayment_mode,
             idempotency_key=idempotency_key,
         )
@@ -4440,6 +4450,11 @@ _desktop_bp = create_desktop_blueprint(
     get_client_ip=get_client_ip,
 )
 app.register_blueprint(_desktop_bp)
+from app.web.reporting_api import create_reporting_blueprint
+
+app.register_blueprint(create_reporting_blueprint(
+    cloud_db, get_current_user_id, enforce_permission, forecast_service, ai_service,
+))
 
 
 # ════════════════════════════════════════════════════════════════════

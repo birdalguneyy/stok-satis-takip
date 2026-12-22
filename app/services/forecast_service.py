@@ -21,53 +21,63 @@ class ForecastService:
         self.cloud_db = cloud_db or CloudDatabase()
         self.cpu_cores = os.cpu_count() or 4
 
-    def generate_comprehensive_forecast(self, user_id: Optional[int] = None) -> Dict[str, Any]:
+    def generate_comprehensive_forecast(self, user_id: Optional[int] = None, *, reporting_bundle=None) -> Dict[str, Any]:
         """Tüm tahminleme ve analiz modellerini cihazın CPU çekirdeklerini kullanarak
         paralel iş parçacıklarıyla hesaplar.
         """
         start_time = time.perf_counter()
         uid = self.cloud_db._resolve_user_id(user_id)
 
-        with self.cloud_db.db.get_connection() as conn:
-            # 1. Ham Satış ve Satış Kalemleri Verilerini Çek (iptal edilenler hariç)
-            sales_rows = conn.execute(
-                """
-                SELECT id, total_amount, item_count, sold_at, COALESCE(channel, 'magaza') as channel
-                FROM sales
-                WHERE (user_id = ? OR user_id IS NULL)
-                  AND COALESCE(status, 'active') != 'cancelled'
-                ORDER BY sold_at ASC
-                """,
-                (uid,),
-            ).fetchall()
+        if reporting_bundle is None:
+            with self.cloud_db.db.get_connection() as conn:
+                # 1. Ham Satış ve Satış Kalemleri Verilerini Çek (iptal edilenler hariç)
+                sales_rows = conn.execute(
+                    """
+                    SELECT id, total_amount, item_count, sold_at, COALESCE(channel, 'magaza') as channel
+                    FROM sales
+                    WHERE (user_id = ? OR user_id IS NULL)
+                      AND COALESCE(status, 'active') != 'cancelled'
+                    ORDER BY sold_at ASC
+                    """,
+                    (uid,),
+                ).fetchall()
 
-            items_rows = conn.execute(
-                """
-                SELECT si.product_id, si.product_name, si.barcode, si.unit_price, si.quantity, si.subtotal,
-                       s.sold_at, COALESCE(s.channel, 'magaza') as channel
-                FROM sale_items si
-                JOIN sales s ON si.sale_id = s.id
-                WHERE (s.user_id = ? OR s.user_id IS NULL)
-                  AND COALESCE(s.status, 'active') != 'cancelled'
-                ORDER BY s.sold_at ASC
-                """,
-                (uid,),
-            ).fetchall()
+                items_rows = conn.execute(
+                    """
+                    SELECT si.product_id, si.product_name, si.barcode, si.unit_price, si.quantity, si.subtotal,
+                           s.sold_at, COALESCE(s.channel, 'magaza') as channel
+                    FROM sale_items si
+                    JOIN sales s ON si.sale_id = s.id
+                    WHERE (s.user_id = ? OR s.user_id IS NULL)
+                      AND COALESCE(s.status, 'active') != 'cancelled'
+                    ORDER BY s.sold_at ASC
+                    """,
+                    (uid,),
+                ).fetchall()
 
-            products_rows = conn.execute(
-                """
-                SELECT p.id, p.name, p.barcode, p.purchase_price, p.sale_price,
-                       p.stock_quantity, p.critical_stock_level, c.name as category_name
-                FROM products p
-                LEFT JOIN categories c ON p.category_id = c.id
-                WHERE (p.user_id = ? OR p.user_id IS NULL) AND p.is_active = 1
-                """,
-                (uid,),
-            ).fetchall()
+                products_rows = conn.execute(
+                    """
+                    SELECT p.id, p.name, p.barcode, p.purchase_price, p.sale_price,
+                           p.stock_quantity, p.critical_stock_level, c.name as category_name
+                    FROM products p
+                    LEFT JOIN categories c ON p.category_id = c.id
+                    WHERE (p.user_id = ? OR p.user_id IS NULL) AND p.is_active = 1
+                    """,
+                    (uid,),
+                ).fetchall()
 
-        sales = [dict(r) for r in sales_rows]
-        items = [dict(r) for r in items_rows]
-        products = [dict(r) for r in products_rows]
+            sales = [dict(r) for r in sales_rows]
+            items = [dict(r) for r in items_rows]
+            products = [dict(r) for r in products_rows]
+        else:
+            sales = [s for s in reporting_bundle["sales"] if s.get("status") != "cancelled"]
+            items = [
+                {**item, "sold_at": sale["sold_at"], "channel": sale.get("channel")}
+                for sale in sales for item in sale["items"]
+            ]
+            products = [p for p in reporting_bundle["products"].values() if p["is_active"]]
+            if not sales:
+                return {"ok": False, "message": "Bu filtrelerle tahmin üretmek için satış verisi bulunamadı."}
 
         # Çok çekirdekli paralel Monte Carlo ve Analiz İşlemleri
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.cpu_cores) as executor:

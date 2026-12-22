@@ -7,6 +7,7 @@
     cash: "Kasa & Finans", products: "Ürün & Yumurta Analizi", staff: "Çalışan & Denetim",
     forecast: "AI & Tahminler",
   };
+  if (window.gallusDesktop?.isDesktop === true) tabs.cleaning = "Temizlik Raporları";
   const types = {
     "": "Tüm türler", sale: "Satış", collection: "Tahsilat", expense: "Gider",
     patron: "Patron nakit alımı", cash: "Kasa hareketi", report: "Öğle / gün sonu",
@@ -31,7 +32,7 @@
   const tl = new Intl.NumberFormat("tr-TR", {style: "currency", currency: "TRY"});
   const dateFmt = new Intl.DateTimeFormat("sv-SE", {timeZone: "Europe/Istanbul"});
   const dayNow = () => dateFmt.format(new Date());
-  const state = {tab: "overview", preset: "today", page: 1, sort: "ts", direction: "desc", group: "", sequence: 0};
+  const state = {tab: "overview", preset: "last_30_days", page: 1, sort: "ts", direction: "desc", group: "", sequence: 0};
   const field = {};
   const cache = new Map();
   const num = (value) => value == null ? "—" : tr.format(value);
@@ -365,7 +366,10 @@
 
   let weekday = "";
   async function ledger() {
-    const data = await request("ledger", {page: state.page, sort: state.sort, direction: state.direction, weekday});
+    const [data, charts] = await Promise.all([
+      request("ledger", {page: state.page, sort: state.sort, direction: state.direction, weekday}),
+      request("charts", {weekday}),
+    ]);
     const activeRows = data.rows.filter(row => row.entity === "sale" && row.status !== "cancelled");
     const selected = el("span");
     const cancel = button("Seçilenleri iptal et", () => {
@@ -431,7 +435,17 @@
     const next = button("Sonraki", () => { state.page++; load(); });
     previous.disabled = data.page <= 1;
     next.disabled = data.page * data.page_size >= data.total;
-    return [optionsRow(group, selected, cancel, button("İnternet satışı gir", () => openOnlineSaleModal()), ...(weekday ? [button("Gün filtresini kaldır", () => { weekday = ""; load(); })] : [])),
+    const chartGrid = el("div", null, "report-grid");
+    chartGrid.append(
+      bars("Günlük ciro", charts.daily, "date", "revenue", money, days),
+      bars("Günlük yumurta koli", charts.daily, "date", "egg_koli", num, days),
+      bars("Günlük gider", charts.daily, "date", "expense", money, days),
+    );
+    return [defs([
+      ["Seçili dönem cirosu", money(data.metrics.revenue)],
+      ["Yumurta", eggSummary(data.metrics.egg)],
+      ["Gider", money(data.metrics.total_expenses)],
+    ]), chartGrid,optionsRow(group, selected, cancel, button("İnternet satışı gir", () => openOnlineSaleModal()), ...(weekday ? [button("Gün filtresini kaldır", () => { weekday = ""; load(); })] : [])),
       listing, optionsRow(previous, el("span", `${data.page} / ${Math.max(1, Math.ceil(data.total / data.page_size))} · ${data.total} işlem`), next)];
   }
   async function shifts() {
@@ -482,7 +496,8 @@
   async function cash() {
     const data = await request("cash");
     const timeline = table([
-      ["Tarih / saat", row => row.ts], ["Açıklama", row => row.label],
+      ["Tarih / saat", row => row.ts], ["Açıklama", row => row.key.startsWith("movement-")
+        ? button(row.label, () => detail("cash_movement", row.key.slice(9)), "report-link") : row.label],
       ["Hareket", row => row.opening ? money(row.amount) : money((row.sign === "-" ? -1 : 1) * row.amount)],
       ["Kasa etkisi", row => row.opening ? "—" : money(row.cash_effect)],
       ["İşlem sonrası bakiye", row => money(row.balance)],
@@ -567,6 +582,49 @@
     }
   }
 
+  async function cleaning() {
+    const date = el("input");
+    date.type = "date";
+    date.setAttribute("aria-label", "Temizlik raporu tarihi");
+    const clips = el("div");
+    const confirmations = el("div");
+    async function readLocal(path) {
+      const response = await fetchWithAuth(`/api/camera/${path}?date=${encodeURIComponent(date.value)}`, {cache: "no-store"});
+      const data = await response.json();
+      if (!response.ok || !data.ok) throw new Error(data.message || "Temizlik kaydı yüklenemedi.");
+      return data;
+    }
+    const update = async () => {
+      clips.replaceChildren(el("p", "Kamera kayıtları yükleniyor…", "report-muted"));
+      const loaded = await Promise.allSettled([readLocal("cleaning"), readLocal("cleaning-confirmations")]);
+      const [videos, reports] = loaded;
+      if (videos.status === "fulfilled") {
+        clips.replaceChildren(table([
+          ["Saat", row => row.occurred_at],
+          ["Algılama", row => row.summary],
+          ["Kayıt", row => row.available ? button("İzle", () => {
+            const player = el("video");
+            player.controls = true;
+            player.style.maxWidth = "100%";
+            player.src = '/api/camera/media/' + row.clip_rel.split('/').map(encodeURIComponent).join('/');
+            if (!dialog.open) dialog.showModal();
+            detailBody.replaceChildren(panel(row.occurred_at, player));
+          }, "report-link") : "Saklama süresi dolmuş"],
+        ], videos.value.clips));
+      } else clips.replaceChildren(el("p", videos.reason.message, "report-alert"));
+      if (reports.status === "fulfilled") {
+        const clock = new Intl.DateTimeFormat("tr-TR", {timeZone: "Europe/Istanbul", dateStyle: "short", timeStyle: "short"});
+        confirmations.replaceChildren(table([
+          ["Tur", row => row.name], ["Tamamlandı", row => clock.format(row.acceptedAt)],
+        ], reports.value.confirmations));
+      } else confirmations.replaceChildren(el("p", reports.reason.message, "report-alert"));
+    };
+    date.addEventListener("change", update);
+    update();
+    return [optionsRow(date, button("Yenile", update)), panel("Kamera tarafından algılanan temizlik", clips),
+      panel("Çalışanın tamamladığı hatırlatmalar", confirmations)];
+  }
+
   function shiftDetails(data) {
     const report = data.report;
     const changes = table([
@@ -636,6 +694,9 @@
           payment_method: "Ödeme", status: "Durum", title: "Başlık", description: "Açıklama", customer_name: "Müşteri"};
         const info = defs(Object.entries(keyLabels).filter(([key]) => row[key] != null).map(([key, label]) => [label, row[key]]));
         detailBody.replaceChildren(panel("İşlem detayı", info));
+        if (entity === "cash_movement" && row.category === "patron_cekis" && row.status === "active") {
+          detailBody.append(withdrawalEditor(row));
+        }
         for (const [key, label] of [["old_value", "Önceki değer"], ["new_value", "Yeni değer"], ["items_json", "Kalemler"]]) {
           if (row[key]) {
             let readable = row[key];
@@ -649,8 +710,58 @@
     }
   }
 
+  function withdrawalEditor(row) {
+    const form = el("form");
+    const fields = el("div", null, "report-filter-grid");
+    const amount = el("input");
+    amount.type = "number";
+    amount.min = "0.01";
+    amount.step = "0.01";
+    amount.value = row.amount;
+    const description = el("input");
+    description.value = row.description;
+    const reason = el("input");
+    for (const [label, input] of [["Tutar", amount], ["Açıklama", description], ["Düzenleme gerekçesi", reason]]) {
+      const wrap = el("label", label);
+      input.required = true;
+      wrap.append(input);
+      fields.append(wrap);
+    }
+    const submit = button("Değişikliği kaydet", () => {}, "report-primary");
+    submit.type = "submit";
+    const status = el("p", null, "report-alert");
+    form.append(fields, submit, status);
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      submit.disabled = true;
+      const payload = {amount: amount.valueAsNumber, description: description.value, reason: reason.value};
+      try {
+        const send = async () => {
+          const response = await fetchWithAuth(`/api/cash-movements/${row.id}`, {
+            method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload),
+          });
+          return response.json();
+        };
+        let result = await send();
+        if (result.requires_confirmation && window.confirm(result.message)) {
+          payload.confirm_high_amount = true;
+          result = await send();
+        }
+        if (!result.ok) throw new Error(result.message);
+        dialog.close();
+        window.ReportingCenter.refresh();
+        showToast(result.message);
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        submit.disabled = false;
+      }
+    });
+    return panel("Patron nakit alımını düzenle", form);
+  }
+
   let detailSequence = 0;
-  const loaders = {overview, ledger, shifts, cash, products, staff, forecast};
+  const loaders = {overview, ledger, shifts, cash, products, staff, forecast, cleaning};
   async function load({quiet = false} = {}) {
     const sequence = ++state.sequence;
     if (!quiet) body.replaceChildren(el("p", "Rapor yükleniyor…", "report-muted"));
@@ -671,7 +782,7 @@
       else node.removeAttribute("aria-current");
     });
     exports.replaceChildren();
-    if (tab !== "forecast") for (const [format, label] of [["xlsx", "Excel"], ["csv", "CSV"], ["print", "PDF / A4"]]) {
+    if (tab !== "forecast" && tab !== "cleaning") for (const [format, label] of [["xlsx", "Excel"], ["csv", "CSV"], ["print", "PDF / A4"]]) {
       exports.append(button(label, () => exportReport(format)));
     }
     load();
@@ -682,7 +793,7 @@
     if (root.offsetParent && state.tab !== "forecast") load({quiet: true});
   }};
   setInterval(() => {
-    if (root.offsetParent && !document.hidden && !dialog.open && state.tab !== "forecast" && !root.contains(document.activeElement)) {
+    if (root.offsetParent && !document.hidden && !dialog.open && state.tab !== "forecast" && state.tab !== "cleaning" && !root.contains(document.activeElement)) {
       load({quiet: true});
     }
   }, 30000);

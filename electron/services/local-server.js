@@ -4,6 +4,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { Readable } = require('stream');
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -876,6 +877,13 @@ class LocalDesktopServer {
           }
         }
 
+        if (pathname === '/api/camera/cleaning-confirmations' && req.method === 'GET') {
+          const directory = path.join(process.env.LOCALAPPDATA || '.', 'MamaTakip');
+          const date = parsedUrl.searchParams.get('date') || '';
+          sendJson(res, 200, {ok: true, confirmations: require('../clean').listConfirmations(directory, date)});
+          return;
+        }
+
         // Route Tapo TC71 LAN camera endpoints to local PC sidecar worker (never through Render cloud!)
         if (
           pathname.startsWith('/api/camera/') &&
@@ -883,6 +891,9 @@ class LocalDesktopServer {
           this.hardwareManager &&
           this.hardwareManager.camera
         ) {
+          if (!this.hardwareManager.camera.sidecarProc && pathname === '/api/camera/status') {
+            this.hardwareManager.camera.startSidecar();
+          }
           const camOrigin = this.hardwareManager.camera.sidecarOrigin || 'http://127.0.0.1:18429';
           const m = (req.method || 'GET').toUpperCase();
           const isBody = !['GET', 'HEAD'].includes(m);
@@ -897,6 +908,17 @@ class LocalDesktopServer {
               this.hardwareManager.camera.sidecarReady = true;
             }
             const ct = camRes.headers.get('content-type') || 'application/json; charset=utf-8';
+            if (pathname.startsWith('/api/camera/media/') && camRes.ok && camRes.body) {
+              const headers = {'Content-Type': ct, 'Cache-Control': 'no-store'};
+              const size = camRes.headers.get('content-length');
+              if (size) headers['Content-Length'] = size;
+              res.writeHead(camRes.status, headers);
+              const stream = Readable.fromWeb(camRes.body);
+              stream.on('error', () => res.destroy());
+              res.on('close', () => stream.destroy());
+              stream.pipe(res);
+              return;
+            }
             const buf = Buffer.from(await camRes.arrayBuffer());
             if (m === 'POST' && pathname === '/api/camera/config' && camRes.ok && this.settingsStore) {
               try {
@@ -926,7 +948,9 @@ class LocalDesktopServer {
             res.end(buf);
             return;
           } catch (_) {
-            // Fall through if sidecar busy
+            const message = this.hardwareManager.camera.sidecarError || 'Yerel kamera servisine ulaşılamadı.';
+            sendJson(res, 503, {ok: false, message});
+            return;
           }
         }
 

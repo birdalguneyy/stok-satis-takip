@@ -175,6 +175,7 @@ def _ensure_security_infrastructure(conn) -> None:
         )
         """
     )
+    _ensure_column(conn, "cash_movements", "edited_at", "TEXT")
     _ensure_column(conn, "cash_movements", "cash_day_id", "INTEGER")
     _ensure_column(conn, "cash_movements", "category", "TEXT NOT NULL DEFAULT 'genel'")
 

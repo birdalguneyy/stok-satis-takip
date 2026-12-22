@@ -174,6 +174,8 @@ _detected_external_url: Optional[str] = os.environ.get("RENDER_EXTERNAL_URL")
 def gatekeeper_check():
     global _detected_external_url
     path = request.path
+    if path.startswith("/api/camera/") and path != "/api/camera/drive-config":
+        return jsonify(ok=False, message="Kamera yalnızca Windows masaüstü uygulamasında çalışır."), 404
     if path in ("/health", "/ping"):
         return None
 
@@ -2443,6 +2445,28 @@ def handle_cash_movements():
     return jsonify({"ok": True, **res})
 
 
+@app.route("/api/cash-movements/<int:movement_id>", methods=["PUT"])
+def update_patron_withdrawal_route(movement_id: int):
+    denied = enforce_permission("cash:patron_withdraw", "PATRON_CASH_WITHDRAW_EDIT")
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    amount = validate_monetary_amount(
+        data.get("amount"), field_label="Nakit alımı", allow_zero=False,
+        confirm_high_amount=data.get("confirm_high_amount") is True,
+    )
+    if not amount["ok"]:
+        return jsonify(ok=False, message=amount["message"], requires_confirmation=amount["requires_confirmation"]), 400
+    uid = get_current_user_id()
+    ok, msg = cloud_db.update_patron_withdrawal(
+        movement_id, amount=amount["value"], description=str(data.get("description") or "")[:500],
+        reason=str(data.get("reason") or "")[:500], user_id=uid, actor=get_current_actor(),
+    )
+    if ok:
+        notify_data_change(uid)
+    return jsonify(ok=ok, message=msg), (200 if ok else 400)
+
+
 @app.route("/api/cash-movements/<int:movement_id>", methods=["DELETE"])
 @app.route("/api/cash-movements/<int:movement_id>/cancel", methods=["POST"])
 def cancel_cash_movement_route(movement_id: int):
@@ -4520,14 +4544,6 @@ def _handle_tapo_theft_alert(alert_ev: Dict[str, Any]) -> None:
 
 
 _tapo_guardian = TapoGuardianEngine(on_theft_alert=_handle_tapo_theft_alert)
-if os.environ.get("GALLUS_DISABLE_FIREBASE_AUTO_INIT") != "1":
-    try:
-        if _tapo_guardian.get_public_config().get("enabled") and _tapo_guardian.get_public_config().get("host"):
-            _tapo_guardian.start_worker()
-    except Exception:
-        pass
-
-
 @app.route("/api/camera/status", methods=["GET"])
 def api_tapo_camera_status():
     denied = enforce_permission("report:view", "TAPO_CAMERA_STATUS")

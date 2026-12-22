@@ -179,9 +179,9 @@ class CloudDatabase:
         self._hydrated_cash_movements_since: Optional[str] = None
         self._full_sales_archive_hydrated: bool = False
         self._full_eggs_archive_hydrated: bool = False
-        self._pulled_sales_ranges: set[tuple[str, str]] = set()
+        self._pulled_sales_ranges: set[tuple[str, str, Optional[int]]] = set()
         self._pulled_eggs_ranges: set[tuple[str, str]] = set()
-        self._pulled_expenses_ranges: set[tuple[str, str]] = set()
+        self._pulled_expenses_ranges: set[tuple[str, str, Optional[int]]] = set()
         self._pulled_cash_days_ranges: set[tuple[str, str]] = set()
         self._pulled_cash_movements_ranges: set[tuple[str, str]] = set()
         self._farm_sale_lock = threading.Lock()
@@ -678,16 +678,31 @@ class CloudDatabase:
 
                 if sid:
                     s_at = normalize_datetime_str(d.get("sold_at") or d.get("created_at"))
-                    existing_sale = conn.execute("SELECT sold_at, total_amount, synced_to_cloud FROM sales WHERE id = ?", (sid,)).fetchone()
+                    receipt_no = str(d.get("receipt_no") or "").strip()
+                    receipt_row = conn.execute(
+                        "SELECT id FROM sales WHERE user_id = ? AND receipt_no = ?", (final_uid, receipt_no),
+                    ).fetchone() if receipt_no else None
+                    if receipt_row:
+                        sid = receipt_row["id"]
+                    existing_sale = conn.execute(
+                        "SELECT user_id, sold_at, total_amount, synced_to_cloud, edited_at FROM sales WHERE id = ?",
+                        (sid,),
+                    ).fetchone()
                     if existing_sale:
-                        ex_sold = existing_sale["sold_at"]
-                        ex_tot = float(existing_sale["total_amount"] or 0)
-                        ex_synced = int(existing_sale["synced_to_cloud"] if existing_sale["synced_to_cloud"] is not None else 1)
-                        cur_tot = float(d.get("total_amount", 0))
-                        if ex_sold != s_at or abs(ex_tot - cur_tot) > 0.05:
+                        if receipt_row and (
+                            not existing_sale["synced_to_cloud"]
+                            or (existing_sale["edited_at"] or "") > (d.get("edited_at") or "")
+                        ):
+                            continue
+                        same_values = (
+                            existing_sale["user_id"] in (None, final_uid)
+                            and existing_sale["sold_at"] == s_at
+                            and abs(float(existing_sale["total_amount"] or 0) - float(d.get("total_amount") or 0)) <= 0.05
+                        )
+                        if not receipt_row and not same_values:
                             max_s = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM sales").fetchone()[0]
                             new_sid = max(int(max_s), int(sid) + 1)
-                            if ex_synced == 0:
+                            if not existing_sale["synced_to_cloud"]:
                                 conn.execute("UPDATE sales SET id = ? WHERE id = ?", (new_sid, sid))
                                 conn.execute("UPDATE sale_items SET sale_id = ? WHERE sale_id = ?", (new_sid, sid))
                             else:
@@ -1187,13 +1202,18 @@ class CloudDatabase:
             if not cm_id:
                 continue
             cm_uid = self._resolve_user_id(d.get("user_id"))
+            local = conn.execute("SELECT * FROM cash_movements WHERE id = ?", (cm_id,)).fetchone()
+            if local and (local["user_id"] not in (None, cm_uid)
+                          or (local["edited_at"] and local["edited_at"] > (d.get("edited_at") or ""))):
+                continue
             conn.execute(
                 """
                 INSERT OR REPLACE INTO cash_movements (
                     id, user_id, cash_day_id, movement_type, category, amount, description,
                     customer_name, movement_date, note, status, created_by, created_by_role,
-                    synced_to_cloud, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    synced_to_cloud, created_at, edited_at, cancelled_at, cancelled_by, cancelled_by_role,
+                    cancel_reason, cancel_note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     cm_id, cm_uid, d.get("cash_day_id"), d.get("movement_type") or "kasa_cikis",
@@ -1203,6 +1223,8 @@ class CloudDatabase:
                     d.get("note") or "", d.get("status") or "active",
                     d.get("created_by") or "Patron", d.get("created_by_role") or "patron",
                     normalize_datetime_str(d.get("created_at")),
+                    d.get("edited_at"), d.get("cancelled_at"), d.get("cancelled_by"), d.get("cancelled_by_role"),
+                    d.get("cancel_reason"), d.get("cancel_note"),
                 ),
             )
             pulled += 1
@@ -1230,7 +1252,7 @@ class CloudDatabase:
                     docs = list(self.firestore_db.collection("sales").stream())
                     with self.db.get_connection() as conn:
                         conn.execute("PRAGMA foreign_keys = OFF")
-                        pulled = self._upsert_sales_docs(conn, docs, user_id=user_id)
+                        pulled = self._upsert_sales_docs(conn, docs)
                         conn.execute("PRAGMA foreign_keys = ON")
                     self._full_sales_archive_hydrated = True
                     return pulled
@@ -1254,7 +1276,7 @@ class CloudDatabase:
         with self._lazy_pull_lock:
             if self._full_sales_archive_hydrated or self._is_quota_blocked():
                 return 0
-            if self._range_already_covered(self._pulled_sales_ranges, sd, fetch_end):
+            if self._range_already_covered({(lo, hi) for lo, hi, uid in self._pulled_sales_ranges if uid == user_id}, sd, fetch_end):
                 return 0
             try:
                 q = (
@@ -1267,7 +1289,7 @@ class CloudDatabase:
                     conn.execute("PRAGMA foreign_keys = OFF")
                     pulled = self._upsert_sales_docs(conn, docs, user_id=user_id)
                     conn.execute("PRAGMA foreign_keys = ON")
-                self._pulled_sales_ranges.add((sd, fetch_end))
+                self._pulled_sales_ranges.add((sd, fetch_end, user_id))
                 logger.info(f"İsteğe bağlı geçmiş satışlar çekildi ({sd}..{fetch_end}): {pulled} kayıt.")
                 return pulled
             except Exception as exc:
@@ -1293,7 +1315,7 @@ class CloudDatabase:
         if fetch_end < sd:
             fetch_end = sd
         with self._lazy_pull_lock:
-            if self._is_quota_blocked() or self._range_already_covered(self._pulled_expenses_ranges, sd, fetch_end):
+            if self._is_quota_blocked() or self._range_already_covered({(lo, hi) for lo, hi, uid in self._pulled_expenses_ranges if uid == user_id}, sd, fetch_end):
                 return 0
             try:
                 q = (
@@ -1306,7 +1328,7 @@ class CloudDatabase:
                     conn.execute("PRAGMA foreign_keys = OFF")
                     pulled = self._upsert_expense_docs(conn, docs, user_id=user_id)
                     conn.execute("PRAGMA foreign_keys = ON")
-                self._pulled_expenses_ranges.add((sd, fetch_end))
+                self._pulled_expenses_ranges.add((sd, fetch_end, user_id))
                 return pulled
             except Exception as exc:
                 self._record_quota_if_needed(exc)
@@ -2284,9 +2306,11 @@ class CloudDatabase:
             to_push: List[tuple[str, str, str, int, Dict[str, Any]]] = []
             with self.db.get_connection() as conn:
                 unsynced_exists = False
-                for tbl in ["shift_reports", "users", "categories", "products", "sales", "expenses", "farm_customers", "farm_egg_sales", "farm_feed_purchases"]:
+                for tbl in ["shift_reports", "cash_movements", "users", "categories", "products", "sales", "expenses", "farm_customers", "farm_egg_sales", "farm_feed_purchases"]:
                     try:
                         q = f"SELECT 1 FROM {tbl} WHERE synced_to_cloud = 0"
+                        if tbl == "cash_movements":
+                            q += " AND edited_at IS NOT NULL"
                         params = []
                         if user_id is not None and tbl != "users":
                             q += " AND (user_id = ? OR user_id IS NULL)"
@@ -2365,6 +2389,16 @@ class CloudDatabase:
                     payload = dict(event)
                     local_id = payload.pop("id")
                     to_push.append(("audit_logs", "audit_logs", payload["event_uuid"], local_id, payload))
+
+                movements_sql = "SELECT * FROM cash_movements WHERE synced_to_cloud = 0 AND edited_at IS NOT NULL"
+                if user_id is not None:
+                    movements_sql += " AND (user_id = ? OR user_id IS NULL)"
+                for movement in conn.execute(movements_sql, [user_id] if user_id is not None else []):
+                    payload = dict(movement)
+                    local_id = payload["id"]
+                    movement_uid = payload.get("user_id") or user_id or 1
+                    payload.update(user_id=movement_uid, synced_to_cloud=1)
+                    to_push.append(("cash_movements", "cash_movements", f"u{movement_uid}_cm{local_id}", local_id, payload))
 
                 # 4. SALES
                 sales_query = "SELECT * FROM sales WHERE synced_to_cloud = 0"
@@ -7592,6 +7626,49 @@ class CloudDatabase:
         }
         self._sync_doc_to_cloud("cash_movements", f"u{uid}_cm{mid}", {**rec, "synced_to_cloud": 1})
         return True, f"Kasa hareketi kaydedildi ({clean_amt:.2f} ₺).", rec
+
+    def update_patron_withdrawal(
+        self, movement_id: int, *, amount: float, description: str, reason: str, user_id: int,
+        actor: Dict[str, Any],
+    ) -> tuple[bool, str]:
+        from app.services.security_service import has_permission
+
+        if not has_permission(actor.get("role"), "cash:patron_withdraw"):
+            return False, "Bu işlem patron yetkisi gerektirir."
+        day = None
+        with self.db.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            movement = conn.execute(
+                """SELECT * FROM cash_movements WHERE id = ? AND (user_id = ? OR user_id IS NULL)
+                   AND category = 'patron_cekis' AND movement_type = 'kasa_cikis' AND status = 'active'""",
+                (movement_id, user_id),
+            ).fetchone()
+            if movement is None:
+                return False, "Düzenlenebilir patron nakit alımı bulunamadı."
+            old = dict(movement)
+            if amount <= 0 or not description.strip() or not reason.strip():
+                return False, "Tutar, açıklama ve düzenleme gerekçesi zorunludur."
+            day = conn.execute(
+                """SELECT status FROM cash_days WHERE business_date = ?
+                   AND (user_id = ? OR user_id IS NULL) ORDER BY user_id DESC LIMIT 1""",
+                (old["movement_date"][:10], user_id),
+            ).fetchone()
+            if day and day["status"] == "closed":
+                return False, "Kapanan günü yeniden açtıktan sonra nakit alımını düzenleyebilirsiniz."
+            new = {**old, "amount": amount, "description": description.strip(),
+                   "edited_at": get_turkey_now_str(), "synced_to_cloud": 0}
+            conn.execute(
+                "UPDATE cash_movements SET amount = ?, description = ?, edited_at = ?, synced_to_cloud = 0 WHERE id = ?",
+                (new["amount"], new["description"], new["edited_at"], movement_id),
+            )
+            audit_id = log_audit(
+                "PATRON_CASH_WITHDRAW_EDIT", "cash_movement", movement_id, old_value=old,
+                new_value={**new, "cash_effect_delta": from_kurus(to_kurus(old["amount"]) - to_kurus(amount))},
+                reason=reason, actor=actor, user_id=user_id, conn=conn,
+            )
+            if audit_id is None:
+                raise RuntimeError("Nakit alımı denetim kaydı yazılamadı.")
+        return True, "Patron nakit alımı güncellendi."
 
     def get_cash_movements(
         self,

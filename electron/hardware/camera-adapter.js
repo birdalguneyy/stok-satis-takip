@@ -22,6 +22,8 @@ class CameraAdapter {
     this.sidecarOrigin = `http://127.0.0.1:${this.sidecarPort}`;
     this.sidecarProc = null;
     this.sidecarReady = false;
+    this.storageDir = path.win32.resolve('E:/MamaVideo/GallusCamera');
+    this.sidecarError = '';
   }
 
   saveCredentials({ host, rtspPort = 554, username, password, streamPath = '/stream1', cameraName = 'Tapo TC71' }) {
@@ -79,7 +81,6 @@ class CameraAdapter {
           username: String(parsed.user || '').trim(),
           password: String(parsed.pass || ''),
           streamPath: '/' + String(parsed.stream || 'stream1').replace(/^\/+/, ''),
-          recordingDir: String(parsed['Arşiv'] || '').trim()
         };
       }
     } catch (_) {}
@@ -111,8 +112,6 @@ class CameraAdapter {
           password: creds.password || '',
           record_stream: creds.streamPath || '/stream1',
           analysis_stream: '/stream2',
-          recording_dir: creds.recordingDir || undefined,
-          motion_record_duration_seconds: 180,
           camera_model: 'Tapo TC71',
           camera_name: (this.settingsStore && this.settingsStore.get('cameraName')) || 'Tapo Kamera'
         })
@@ -141,11 +140,24 @@ class CameraAdapter {
     return null;
   }
 
-  startSidecar(storageDir) {
+  startSidecar() {
     if (this.sidecarProc) return;
-    const recDir = storageDir || path.join(this.settingsStore ? this.settingsStore.userDataDir : process.cwd(), 'camera_recordings');
-    const launchSpec = this._resolveSidecarLaunch(recDir);
-    if (!launchSpec) return;
+    try {
+      if (!fs.existsSync('E:/')) throw new Error('E: diski bağlı değil. Kamera kaydı başlatılmadı.');
+      fs.mkdirSync(this.storageDir, {recursive: true});
+      if (!fs.realpathSync(this.storageDir).toUpperCase().startsWith('E:')) {
+        throw new Error('Kamera klasörü E: diskinde olmalıdır.');
+      }
+      this.sidecarError = '';
+    } catch (error) {
+      this.sidecarError = error.message;
+      return;
+    }
+    const launchSpec = this._resolveSidecarLaunch(this.storageDir);
+    if (!launchSpec) {
+      this.sidecarError = 'Yerel kamera bileşeni bulunamadı.';
+      return;
+    }
 
     try {
       const proc = spawn(launchSpec.cmd, launchSpec.args, {
@@ -211,17 +223,6 @@ class CameraAdapter {
     const isSystemOpened = kind === 'system_started';
     const isUnpaidExit = kind === 'unpaid_exit_alarm';
     const isStolen = kind === 'product_stolen_alarm';
-
-    if (isStolen) {
-      try {
-        const { shell } = require('electron');
-        if (shell && typeof shell.beep === 'function') {
-          for (let i = 0; i < 3; i++) {
-            setTimeout(() => { try { shell.beep(); } catch (_) {} }, i * 250);
-          }
-        }
-      } catch (_) {}
-    }
 
     if (this.store && typeof this.store.enqueueNotification === 'function') {
       const eventType = isSystemOpened

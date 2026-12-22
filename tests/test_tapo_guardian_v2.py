@@ -385,3 +385,21 @@ class TapoGuardianV2Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DesktopMotionRecordingTests(unittest.TestCase):
+    def test_requires_sustained_motion_detects_cleaning_and_stops_after_quiet(self):
+        from app.services.tapo_camera_service import MotionRecordingPolicy
+
+        policy = MotionRecordingPolicy()
+        self.assertIsNone(policy.mode(1, motion=True, cleaning=False))
+        self.assertIsNone(policy.mode(1.2, motion=False, cleaning=False))
+        for frame in range(2):
+            self.assertIsNone(policy.mode(2 + frame / 5, motion=True, cleaning=False))
+        self.assertEqual(policy.mode(2.4, motion=True, cleaning=False), "motion")
+
+        for frame in range(4):
+            self.assertEqual(policy.mode(3 + frame / 5, motion=True, cleaning=True), "motion")
+        self.assertEqual(policy.mode(3.8, motion=True, cleaning=True), "cleaning")
+        self.assertEqual(policy.mode(6, motion=False, cleaning=True), "cleaning")
+        self.assertIsNone(policy.mode(8, motion=False, cleaning=True))

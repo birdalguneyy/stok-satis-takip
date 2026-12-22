@@ -29,7 +29,9 @@ def main() -> None:
     parser.add_argument("--storage-dir", type=str, default="")
     args = parser.parse_args()
 
-    storage_dir = Path(args.storage_dir) if args.storage_dir else (ROOT_DIR / "data" / "camera_recordings")
+    storage_dir = Path(args.storage_dir or r"E:\MamaVideo\GallusCamera").resolve()
+    if storage_dir.drive.casefold() != "e:" or not Path(storage_dir.anchor).is_dir():
+        parser.error("Kamera kaydı için E: diski gerekli.")
 
     def _emit_alert(alert_ev: dict) -> None:
         try:
@@ -38,9 +40,7 @@ def main() -> None:
         except Exception:
             pass
 
-    engine = TapoGuardianEngine(storage_dir=storage_dir, on_theft_alert=_emit_alert)
-    if engine.get_public_config().get("enabled") and engine.get_public_config().get("host"):
-        engine.start_worker()
+    engine = TapoGuardianEngine(storage_dir=storage_dir, on_theft_alert=_emit_alert, desktop_recording=True)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *log_args) -> None:
@@ -100,6 +100,10 @@ def main() -> None:
                     "continuous_alarm_reason": st.get("continuous_alarm_reason") or "",
                 })
                 return
+            if p == "/api/camera/cleaning":
+                date = (qs.get("date") or [None])[0]
+                self._send_json(200, {"ok": True, "clips": engine.list_cleaning_clips(date_filter=date)})
+                return
             if p == "/api/camera/events":
                 lim = int((qs.get("limit") or ["60"])[0])
                 dt = (qs.get("date") or [""])[0] or None
@@ -120,16 +124,17 @@ def main() -> None:
             if p.startswith("/api/camera/media/"):
                 rel = p[len("/api/camera/media/"):].lstrip("/")
                 safe_target = (engine.storage_dir / rel).resolve()
-                if not str(safe_target).startswith(str(engine.storage_dir.resolve())) or not safe_target.is_file():
+                if not safe_target.is_relative_to(engine.storage_dir.resolve()) or not safe_target.is_file():
                     self._send_json(404, {"ok": False, "message": "Kayıt dosyası bulunamadı."})
                     return
-                data = safe_target.read_bytes()
+                import shutil
                 mime, _ = mimetypes.guess_type(str(safe_target))
                 self.send_response(200)
                 self.send_header("Content-Type", mime or "application/octet-stream")
-                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Length", str(safe_target.stat().st_size))
                 self.end_headers()
-                self.wfile.write(data)
+                with safe_target.open("rb") as source:
+                    shutil.copyfileobj(source, self.wfile)
                 return
             self._send_json(404, {"ok": False, "message": "Not Found"})
 

@@ -224,18 +224,12 @@ class FinanceControlService:
         return self.cloud._resolve_user_id(user_id)
 
     def _hydrate(self, start: Optional[str], end: Optional[str], uid: int) -> None:
-        try:
-            self.cloud.ensure_sales_range_hydrated(start_date=start, end_date=end, user_id=uid)
-        except Exception:
-            pass
-        try:
-            self.cloud.ensure_expenses_range_hydrated(start_date=start, end_date=end, user_id=uid)
-        except Exception:
-            pass
-        try:
-            self.cloud.ensure_cash_movements_range_hydrated(start_date=start, end_date=end, user_id=uid)
-        except Exception:
-            pass
+        self.cloud.ensure_sales_range_hydrated(
+            start_date=start, end_date=end, user_id=uid, include_archive=start is None,
+        )
+        history_start = start or "0001-01-01"
+        self.cloud.ensure_expenses_range_hydrated(start_date=history_start, end_date=end, user_id=uid)
+        self.cloud.ensure_cash_movements_range_hydrated(start_date=history_start, end_date=end)
 
     def _fetch_filtered(
         self,
@@ -1185,6 +1179,13 @@ class FinanceControlService:
                 p = kurus_to_tl(sp["revenue_k"] - item_cost_k)
                 hourly[hour]["profit"] += p
                 daily[dayk]["profit"] += p
+
+        for expense in bundle["expenses"]:
+            if expense.get("status") != "cancelled":
+                bucket = daily[expense["expense_date"][:10]]
+                bucket["expense"] = kurus_to_tl(money_kurus(bucket.get("expense")) + money_kurus(expense["amount"]))
+        for bucket in daily.values():
+            bucket.setdefault("expense", 0)
 
         for refund in bundle["refunds"]:
             ts = _norm_ts(refund.get("refunded_at"))

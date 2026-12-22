@@ -135,6 +135,29 @@ def build_tapo_rtsp_url(
     return f"rtsp://{auth_part}{clean_host}:{port}{path}"
 
 
+class MotionRecordingPolicy:
+    """Debounce movement, distinguish active cleaning, and bound each clip."""
+
+    def __init__(self):
+        self.motion_frames = 0
+        self.cleaning_frames = 0
+        self.last_motion = None
+        self.last_cleaning = None
+
+    def mode(self, now, *, motion, cleaning):
+        self.motion_frames = self.motion_frames + 1 if motion else 0
+        self.cleaning_frames = self.cleaning_frames + 1 if motion and cleaning else 0
+        if self.motion_frames >= 3:
+            self.last_motion = now
+        if self.cleaning_frames >= 5:
+            self.last_cleaning = now
+        if self.last_motion is None or now - self.last_motion > 4:
+            return None
+        if self.last_cleaning is not None and now - self.last_cleaning <= 5:
+            return "cleaning"
+        return "motion"
+
+
 class TapoGuardianEngine:
     """Tapo TC71 RTSP yerel kayıt, müşteri-fiş eşleştirme ve raf ürün eksilmesi takip motoru."""
 
@@ -143,8 +166,14 @@ class TapoGuardianEngine:
         *,
         storage_dir: Optional[Path] = None,
         on_theft_alert: Optional[Callable[[Dict[str, Any]], None]] = None,
+        desktop_recording: bool = False,
     ) -> None:
+        self.desktop_recording = desktop_recording
         self.storage_dir = Path(storage_dir) if storage_dir else (DATA_DIR / "camera_recordings")
+        if desktop_recording:
+            self.storage_dir = self.storage_dir.resolve()
+            if self.storage_dir.drive.casefold() != "e:":
+                raise ValueError("Kamera kayıtları için E: diski gerekli.")
         self.storage_dir.mkdir(parents=True, exist_ok=True)
         self.config_path = self.storage_dir / "tapo_tc71_config.json"
         self.events_path = self.storage_dir / "tapo_tc71_events.json"
@@ -155,6 +184,8 @@ class TapoGuardianEngine:
         self._lock = threading.RLock()
         self._hw_info: Dict[str, Any] = configure_hardware_acceleration()
         self._config: Dict[str, Any] = self._load_config()
+        if self.desktop_recording:
+            self._apply_desktop_recording_policy(self._config)
         self._events: List[Dict[str, Any]] = self._load_events()
         self._pending_pickups: List[Dict[str, Any]] = [
             e for e in self._events
@@ -204,7 +235,7 @@ class TapoGuardianEngine:
 
         # Seçili kayıt klasörü yapılandırılmışsa onu kullan
         custom_dir = str(self._config.get("recording_dir") or "").strip()
-        if custom_dir:
+        if custom_dir and not self.desktop_recording:
             try:
                 cand = Path(custom_dir)
                 cand.mkdir(parents=True, exist_ok=True)
@@ -274,7 +305,10 @@ class TapoGuardianEngine:
         try:
             self.storage_dir.mkdir(parents=True, exist_ok=True)
             tmp = self.config_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self._config, ensure_ascii=False, indent=2), encoding="utf-8")
+            config = dict(self._config)
+            if self.desktop_recording:
+                config.pop("password", None)
+            tmp.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(self.config_path)
         except Exception as exc:
             logger.warning("Tapo kamera yapılandırması kaydedilemedi: %s", exc)
@@ -306,6 +340,13 @@ class TapoGuardianEngine:
             pub["has_password"] = has_pass
             pub["recording_dir"] = str(self.storage_dir.resolve())
             return pub
+
+    def _apply_desktop_recording_policy(self, config):
+        config.update(
+            recording_dir=str(self.storage_dir), motion_record_duration_seconds=4,
+            audible_alarm_enabled=False, continuous_theft_alarm_enabled=False,
+            unpaid_exit_instant_alarm=False, max_storage_days=min(3, int(config.get("max_storage_days") or 3)),
+        )
 
     def update_config(self, patch: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
         if not isinstance(patch, dict):
@@ -358,7 +399,7 @@ class TapoGuardianEngine:
                     next_cfg["motion_record_duration_seconds"] = round(max(15.0, min(900.0, float(patch["motion_record_duration_seconds"]))), 1)
                 except (ValueError, TypeError):
                     pass
-            if "recording_dir" in patch and patch.get("recording_dir") is not None:
+            if not self.desktop_recording and "recording_dir" in patch and patch.get("recording_dir") is not None:
                 rdir = str(patch.get("recording_dir") or "").strip()
                 if rdir and ".." not in rdir:
                     try:
@@ -443,6 +484,8 @@ class TapoGuardianEngine:
                     }
 
             next_cfg["updated_at"] = get_turkey_now_str()
+            if self.desktop_recording:
+                self._apply_desktop_recording_policy(next_cfg)
             self._config = next_cfg
             self._save_config()
 
@@ -830,6 +873,7 @@ class TapoGuardianEngine:
 
         if decision == "report_theft":
             al = self.trigger_product_stolen_alarm(
+                confirmed_by_staff=True,
                 reason=f"Kasiyer / çalışan hırsızlık bildirdi ({target.get('customer_label') or 'Müşteri'})",
                 shelf_name=str(target.get("shelf_name") or "Mağaza Rafı"),
                 customer_profile_id=target.get("customer_profile_id"),
@@ -917,6 +961,8 @@ class TapoGuardianEngine:
 
     def _save_instant_incident_clip(self, prefix: str = "olay_klip", dt_str: Optional[str] = None) -> Optional[str]:
         """Alarm anında son ~10 saniyelik karelerden anında oynatılabilir (kapalı) MP4 olay klibi üretir."""
+        if self.desktop_recording:
+            return None
         import cv2
         with self._lock:
             frames = list(self._recent_frames_ring)
@@ -1457,7 +1503,7 @@ class TapoGuardianEngine:
                 elif self._config.get("audible_alarm_enabled", True) and (ts - self._last_alarm_beep_epoch) >= 4.0:
                     self._last_alarm_beep_epoch = ts
                     trigger_bip_bip_alarm(repeat=3, freq_hz=2100, duration_ms=200, pause_ms=95)
-                if callable(self.on_theft_alert):
+                if callable(self.on_theft_alert) and not self.desktop_recording:
                     try:
                         self.on_theft_alert(alert_ev)
                     except Exception as exc:
@@ -1532,6 +1578,7 @@ class TapoGuardianEngine:
         snapshot_rel: Optional[str] = None,
         occurred_at: Optional[str] = None,
         now_epoch: Optional[float] = None,
+        confirmed_by_staff: bool = False,
     ) -> Dict[str, Any]:
         """Ürün çalındığında 'BİP BİP BİP' (3 kez) yüksek öncelikli alarm çalar, POS ekranına ve Patron'a hırsızlık bildirir."""
         ts = float(now_epoch if now_epoch is not None else time.time())
@@ -1568,7 +1615,10 @@ class TapoGuardianEngine:
                 "continuous_alarm": bool(self._config.get("continuous_theft_alarm_enabled", True)),
                 "beep_triggered": bool(self._config.get("audible_alarm_enabled", True)),
                 "status": "product_stolen_alarm",
-                "summary": f"🚨 SÜREKLİ BİP BİP BİP! HIRSIZLIK ALARMI ({shelf_name}) — {cust_lbl}: {reason}",
+                "summary": (
+                    f"İncelenecek kamera olayı ({shelf_name}) — {reason}"
+                    if self.desktop_recording and not confirmed_by_staff else f"Kayıp ürün bildirimi ({shelf_name}) — {reason}"
+                ),
             }
             self._events.append(ev)
             self._push_pos_prompt_locked({
@@ -1597,7 +1647,7 @@ class TapoGuardianEngine:
             self._last_alarm_beep_epoch = ts
             trigger_bip_bip_alarm(repeat=3, freq_hz=2150, duration_ms=210, pause_ms=95)
 
-        if callable(self.on_theft_alert):
+        if callable(self.on_theft_alert) and (not self.desktop_recording or confirmed_by_staff):
             try:
                 self.on_theft_alert(ev)
             except Exception as exc:
@@ -1834,9 +1884,12 @@ class TapoGuardianEngine:
             }
 
         # 0.5) Otomatik Kapı, Zemin, Masa, Raf Reyonları, Ürün Yuvaları ve Gelişmiş Ortam Temizliği Keşfi
+        cleaning_activity = {}
         if self._config.get("auto_scene_discovery_enabled", True):
             auto_layout = self._scene_detector.discover_layout(small, now_epoch=ts)
-            self._scene_detector.update_cleaning_activity(gray_blur, frame_bgr=small, timestamp_str=now_str)
+            cleaning_activity = self._scene_detector.update_cleaning_activity(
+                gray_blur, frame_bgr=small, timestamp_str=now_str,
+            )
         else:
             auto_layout = self._scene_detector.get_layout_summary()
 
@@ -2232,8 +2285,27 @@ class TapoGuardianEngine:
                     exits_triggered = self.register_customer_exit(now_epoch=ts, exit_jpeg=cur_jpeg)
 
         alerts = self.evaluate_pending_pickups(now_epoch=ts)
+        cleaning_tools = any(
+            track.holding_broom and track.last_side == "inside"
+            for track in tracker_res["active_tracks"]
+        )
+        staff_table_activity = False
+        tables = auto_layout.get("table_zones") or []
+        if tables and "tables" in cleaning_activity.get("active_zones", []):
+            table = tables[0]
+            left, top = table["x"] * w_s, table["y"] * h_s
+            right, bottom = left + table["w"] * w_s, top + table["h"] * h_s
+            staff_table_activity = any(
+                track.is_staff and track.last_side == "inside"
+                and track.box[0] < right and track.box[0] + track.box[2] > left
+                and track.box[1] < bottom and track.box[1] + track.box[3] > top
+                for track in tracker_res["active_tracks"]
+            )
         return {
             "motion": has_motion,
+            "motion_for_recording": 0.018 <= global_motion_ratio <= 0.55
+                                    and self._config.get("motion_detection_enabled", True),
+            "cleaning_detected": cleaning_tools or staff_table_activity,
             "pickups": new_pickups,
             "exits": exits_triggered,
             "alerts": alerts + instant_alarms,
@@ -2274,6 +2346,88 @@ class TapoGuardianEngine:
     def stop_worker(self) -> None:
         self._stop_event.set()
         self._connected = False
+
+    def list_cleaning_clips(self, date_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._lock:
+            matches = [
+                dict(event) for event in reversed(self._events)
+                if event.get("kind") == "cleaning_clip"
+                and (not date_filter or str(event.get("occurred_at", "")).startswith(date_filter))
+            ]
+        for event in matches:
+            event["available"] = (self.storage_dir / event["clip_rel"]).is_file()
+        return matches[:150]
+
+    def _record_desktop_motion(self, cap, cv2, fps):
+        policy = MotionRecordingPolicy()
+        clip = None
+        writer = None
+        last_frame = 0.0
+
+        def finish():
+            nonlocal writer, clip
+            if writer is None:
+                return
+            writer.release()
+            writer = None
+            path = self.storage_dir / clip["clip_rel"]
+            if path.is_file() and path.stat().st_size > 200:
+                with self._lock:
+                    self._events.append(clip)
+                    self._save_events()
+            clip = None
+
+        try:
+            while not self._stop_event.is_set() and self._config.get("enabled"):
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                now = time.time()
+                if now - last_frame < 1 / fps:
+                    continue
+                last_frame = now
+                image = cv2.resize(frame, (640, 360))
+                result = self.process_bgr_frame(image, now_epoch=now)
+                mode = policy.mode(
+                    now, motion=result.get("motion_for_recording", False),
+                    cleaning=result.get("cleaning_detected", False),
+                )
+                if (not self._config.get("record_to_pc", True)
+                    or not self.storage_dir.is_dir()
+                    or self.storage_dir.resolve().drive.casefold() != "e:"):
+                    finish()
+                    continue
+                self.cleanup_old_recordings(now_epoch=now)
+                if clip and (clip["mode"] != mode or now - clip["epoch"] >= 45):
+                    finish()
+                if mode and writer is None:
+                    if shutil.disk_usage(self.storage_dir).free < 2 * 1024**3:
+                        self._last_error = "E: diskinde 2 GB boş alan kalmadığı için kamera kaydı duraklatıldı."
+                        continue
+                    timestamp = get_turkey_now_str()
+                    folder = self._day_folder(timestamp)
+                    name = f"{mode}_{timestamp[11:19].replace(':', '')}_{uuid.uuid4().hex[:8]}.webm"
+                    candidate = cv2.VideoWriter(str(folder / name), cv2.VideoWriter_fourcc(*"VP80"), fps, (640, 360))
+                    if not candidate.isOpened():
+                        candidate.release()
+                        self._last_error = "E: diskinde video dosyası açılamadı."
+                        continue
+                    writer = candidate
+                    clip = {
+                        "id": uuid.uuid4().hex, "mode": mode, "epoch": now, "occurred_at": timestamp,
+                        "kind": "cleaning_clip" if mode == "cleaning" else "motion_clip",
+                        "clip_rel": f"{folder.name}/{name}",
+                        "summary": "Olası temizlik hareketi algılandı" if mode == "cleaning" else "Hareket algılandı",
+                    }
+                    with self._lock:
+                        if self._active_motion_session:
+                            self._active_motion_session["clip_rel"] = clip["clip_rel"]
+                if writer is not None:
+                    writer.write(image)
+        except OSError:
+            self._last_error = "E: diski kamera kaydı için kullanılamıyor."
+        finally:
+            finish()
 
     def _worker_loop(self) -> None:
         try:
@@ -2331,6 +2485,15 @@ class TapoGuardianEngine:
             self._connected = True
             self._last_error = None
             last_sample_ts = 0.0
+
+            if self.desktop_recording:
+                try:
+                    self._record_desktop_motion(cap, cv2, target_fps)
+                finally:
+                    cap.release()
+                    self._connected = False
+                self._stop_event.wait(3.0)
+                continue
 
             try:
                 while not self._stop_event.is_set() and self._config.get("enabled"):

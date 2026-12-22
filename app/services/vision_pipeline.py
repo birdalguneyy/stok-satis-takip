@@ -1505,11 +1505,13 @@ class PersonAndBagTracker:
 
         # Süpürge / paspas (temizlik aracı) kontrolü -> temizlik yapan kişide yanlış alarmı tamamen engelle!
         if detect_broom_or_mop_near_person(frame_bgr, fg_mask, box):
-            tr.broom_frames += 1
-            if tr.broom_frames >= 2:
-                tr.holding_broom = True
-                tr.suspicion_score = 0.0
-                tr.suspicion_reasons.clear()
+            tr.broom_frames = min(5, tr.broom_frames + 1)
+        else:
+            tr.broom_frames = max(0, tr.broom_frames - 1)
+        tr.holding_broom = tr.broom_frames >= 2
+        if tr.holding_broom:
+            tr.suspicion_score = 0.0
+            tr.suspicion_reasons.clear()
 
         # Poşet taşıma kontrolü — Dışarıdan elinde poşetle gelen müşteriyi ayırt et!
         had_bag = tr.carrying_bag

@@ -9,12 +9,11 @@
  * - Çalışan hafızası görselleriyle kaydedilir ve girip çıktığında müşteri olarak sayılmaz
  */
 (function initGallusPosCameraGuard() {
-  const beepedPromptIds = new Set();
+  if (window.gallusDesktop?.isDesktop !== true) return;
   let latestStats = null;
   let activePrompts = [];
   let continuousAlarmActive = false;
   let continuousAlarmReason = '';
-  let continuousSirenTimer = null;
   let audioCtx = null;
 
   function escHtml(s) {
@@ -57,20 +56,6 @@
         osc.stop(startBase + i * (dur + gap) + dur + 0.02);
       }
     } catch (_) {}
-  }
-
-  function syncContinuousSirenLoop() {
-    if (continuousAlarmActive) {
-      if (!continuousSirenTimer) {
-        playGuardBeeps(3);
-        continuousSirenTimer = setInterval(() => {
-          if (continuousAlarmActive) playGuardBeeps(3);
-        }, 2200);
-      }
-    } else if (continuousSirenTimer) {
-      clearInterval(continuousSirenTimer);
-      continuousSirenTimer = null;
-    }
   }
 
   function ensureStyles() {
@@ -655,8 +640,7 @@
       const j = await r.json().catch(() => ({}));
       continuousAlarmActive = false;
       continuousAlarmReason = '';
-      syncContinuousSirenLoop();
-      renderSirenBar();
+        renderSirenBar();
       updateBottomBar();
       await pollPosPrompts();
       if (typeof window.showToast === 'function' && j.message) window.showToast(j.message);
@@ -827,16 +811,10 @@
       continuousAlarmActive = Boolean(json.continuous_alarm_active);
       continuousAlarmReason = String(json.continuous_alarm_reason || '');
 
-      syncContinuousSirenLoop();
-      renderSirenBar();
+        renderSirenBar();
 
       for (const p of activePrompts) {
-        if (p && p.id && !beepedPromptIds.has(p.id)) {
-          beepedPromptIds.add(p.id);
-          if (Number(p.beep_count || 0) > 0 && !continuousAlarmActive) {
-            playGuardBeeps(Number(p.beep_count));
-          }
-        }
+
       }
       renderPromptStack();
       updateBottomBar();
@@ -862,7 +840,8 @@
         cameraFetch('/api/camera/staff', { cache: 'no-store' }),
         cameraFetch('/api/camera/events?limit=25', { cache: 'no-store' })
       ]);
-      const st = statsRes.ok ? await statsRes.json() : {};
+      const st = await statsRes.json();
+      if (!statsRes.ok) throw new Error(st.message || 'Yerel kamera kullanılamıyor.');
       const topJson = topRes.ok ? await topRes.json() : { top_customers: [] };
       const staffJson = staffRes.ok ? await staffRes.json() : { staff: [] };
       const evJson = evRes.ok ? await evRes.json() : { events: [] };
@@ -879,14 +858,14 @@
         (e) => ['product_stolen_alarm', 'unpaid_exit_alarm', 'shelf_pickup'].includes(e.kind) || e.status === 'theft_alert_sent'
       ).slice(0, 8);
       const recDir = st.recording_dir || '';
-      const recMin = Math.round(Number(st.motion_record_duration_seconds || 180) / 60);
+
 
       modal.innerHTML = `
         <div class="gm-ai-dialog">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; border-bottom:1px solid #334155; padding-bottom:10px;">
             <div>
               <div style="font-size:1.05rem; font-weight:800;">🛡️ AI Kamera Güvenlik Merkezi — Sadık Müşteriler, Çalışan Hafızası & Ortam Temizliği</div>
-              <div style="font-size:0.75rem; color:#94a3b8;">Hareket algılandığında ${recMin} dk kayıt · Süpürge algılama aktif · Bildirime tıkla kaydı izle</div>
+              <div style="font-size:0.75rem; color:#94a3b8;">Hareketle başlayan kısa kayıtlar · Otomatik uyarılar sessiz</div>
             </div>
             <div style="display:flex; gap:6px;">
               ${st.continuous_alarm_active ? `<button type="button" class="gm-guard-btn alarm" id="gm-ai-stop-siren">🔇 Sürekli Alarmı Sustur</button>` : ''}
@@ -905,6 +884,7 @@
 
           <div style="display:flex; flex-wrap:wrap; gap:7px; margin-bottom:12px;">
             <button type="button" class="gm-guard-btn sale" id="gm-ai-discover-btn">🔍 Kapı, Zemin, Masa & Ürünleri Tara</button>
+            <button type="button" class="gm-guard-btn" id="gm-ai-cleaning-reports">Temizlik Raporları</button>
             <button type="button" class="gm-guard-btn ok" id="gm-ai-clean-ref-btn">✨ Temiz Ortam Referansı Kaydet</button>
             <button type="button" class="gm-guard-btn" id="gm-ai-manual-ss-btn">📸 Anlık Kanıt SS Al</button>
             <button type="button" class="gm-guard-btn ok" id="gm-ai-staff-btn">🧠 Çalışanı Görseliyle Hafızaya Kaydet</button>
@@ -942,11 +922,8 @@
           ` : ''}
 
           <div class="gm-ai-section">
-            <div style="font-weight:800; font-size:0.86rem; margin-bottom:6px;">📹 Hareket Kayıt Konumu (Hareket Algılandığında 3 Dakika / 180 sn Kesintisiz Kayıt)</div>
-            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-              <input type="text" id="gm-ai-rec-dir" value="${escHtml(recDir)}" placeholder="Örn: E:\\MamaVideo" style="flex:1; min-width:240px; padding:7px 10px; border-radius:7px; border:1px solid #475569; background:#0f172a; color:#f8fafc; font-size:0.8rem;">
-              <button type="button" class="gm-guard-btn sale" id="gm-ai-save-dir-btn">💾 Kayıt Konumunu Kaydet (3 Dk)</button>
-            </div>
+            <div>Hareket kayıtları · 3 gün saklama</div>
+            <div style="color:#94a3b8;">${escHtml(recDir)}</div>
           </div>
 
           <div class="gm-ai-section">
@@ -1031,20 +1008,18 @@
         closeGuardDashboardModal();
         openStaffEnrollModal();
       });
-      modal.querySelector('#gm-ai-save-dir-btn')?.addEventListener('click', async () => {
-        const val = (modal.querySelector('#gm-ai-rec-dir')?.value || '').trim();
-        const r = await cameraFetch('/api/camera/config', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ recording_dir: val, motion_record_duration_seconds: 180 })
-        });
-        const j = await r.json().catch(() => ({}));
-        if (typeof window.showToast === 'function') window.showToast(j.ok ? '💾 Kayıt klasörü ve 3 dakikalık kayıt ayarı kaydedildi!' : (j.message || 'Kaydedilemedi.'));
-        openGuardDashboardModal();
+      modal.querySelector('#gm-ai-cleaning-reports')?.addEventListener('click', () => {
+        closeGuardDashboardModal();
+        if (window.currentUserRole === 'calisan') {
+          window.showToast?.('Temizlik Raporları patron ekranında görüntülenir.');
+          return;
+        }
+        switchTab('reports', document.getElementById('nav-reports'));
+        window.ReportingCenter?.open('cleaning');
       });
       modal.querySelector('#gm-ai-beep3-btn')?.addEventListener('click', () => {
         playGuardBeeps(3);
-        cameraFetch('/api/camera/beep-test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repeat: 3 }) }).catch(() => {});
+
       });
       modal.querySelectorAll('[data-del-staff]').forEach((btn) => {
         btn.addEventListener('click', async () => {
@@ -1078,7 +1053,7 @@
         });
       });
     } catch (err) {
-      modal.innerHTML = `<div class="gm-ai-dialog">⚠️ Kamera servisine ulaşılamadı. <button type="button" class="gm-guard-btn" id="gm-ai-close-err">Kapat</button></div>`;
+      modal.innerHTML = `<div class="gm-ai-dialog">${escHtml(err.message || "Kamera servisine ulaşılamadı.")} <button type="button" class="gm-guard-btn" id="gm-ai-close-err">Kapat</button></div>`;
       modal.querySelector('#gm-ai-close-err')?.addEventListener('click', closeGuardDashboardModal);
     }
   }

@@ -453,7 +453,7 @@ async function bootstrap() {
       }
     }
   });
-  hardwareManager.camera.startSidecar(path.join(userDataDir, 'camera_recordings'));
+  hardwareManager.camera.startSidecar();
 
   updaterService = new UpdaterService({
     appVersion: PKG_VERSION,

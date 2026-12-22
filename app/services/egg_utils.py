@@ -9,6 +9,7 @@ from typing import Any, Dict, Optional, Tuple
 EGGS_PER_KOLI = 30
 
 _NAME_PACK_PATTERNS = (
+    (re.compile(r"\b20\s*['’]?\s*li\b|\b20\s*adet\b", re.I), 20),
     (re.compile(r"\b30\s*['’]?\s*lu\b|\b30\s*adet\b|\b30lu\b", re.I), 30),
     (re.compile(r"\b15\s*['’]?\s*li\b|\b15\s*adet\b|\b15li\b", re.I), 15),
     (re.compile(r"\b10\s*['’]?\s*lu\b|\b10\s*adet\b|\b10lu\b", re.I), 10),
@@ -75,8 +76,10 @@ def infer_egg_pack_count(
     for pattern, pack in _NAME_PACK_PATTERNS:
         if pattern.search(nm):
             return True, pack, "name"
-    if re.search(r"koli", nm, re.I) or (unit or "").lower() in ("koli", "koliye"):
+    if re.search(r"\bkoli\b", nm, re.I) or (unit or "").lower() in ("koli", "koliye"):
         return True, EGGS_PER_KOLI, "unit"
+    if re.search(r"\b(adet|tane)\b", nm, re.I):
+        return True, 1, "name"
     return True, None, "unknown"
 
 

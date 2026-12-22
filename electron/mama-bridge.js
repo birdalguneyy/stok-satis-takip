@@ -20,11 +20,16 @@ function snapshot(parsed,store) {
 }
 function watch(win,origin,dialog) {
   let busy=false;
-  let video;
-  try{video=require('./video').attach(win)}catch{}
-
   fs.mkdirSync(dir,{recursive:true});
-  try{require('./clean').start(win,video,dir)}catch{}
+  try { require('./clean').start(win, dir); } catch (error) {
+    console.warn('Temizlik hatırlatması başlatılamadı:', error.message);
+  }
+  win.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || input.key !== 'F8' || input.isAutoRepeat) return;
+    if (new URL(win.webContents.getURL()).origin !== origin) return;
+    event.preventDefault();
+    win.webContents.executeJavaScript("window.gallusPosCameraGuard?.openGuardDashboardModal()").catch(() => {});
+  });
   const timer=setInterval(async()=>{
     if(busy || win.isDestroyed()) return;
     try {

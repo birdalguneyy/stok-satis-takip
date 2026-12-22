@@ -1779,52 +1779,6 @@ class CloudDatabase:
                         quota_hit = self._record_quota_if_needed(e)
                         logger.warning(f"Kasa günlerini buluttan çekme hatası: {e}")
 
-                    try:
-                        query = self.firestore_db.collection("shift_reports")
-                        if recent_only and self._hydration_completed:
-                            query = query.where("business_date", ">=", ops_cutoff)
-                        allowed = {r["name"] for r in conn.execute("PRAGMA table_info(shift_reports)")} - {"id"}
-                        for doc in query.stream():
-                            report = doc.to_dict()
-                            if user_id is not None and report.get("user_id") != user_id:
-                                continue
-                            packed = report.get("snapshot_gzip")
-                            if packed is not None:
-                                report["snapshot_json"] = gzip.decompress(packed).decode("utf-8")
-                            values = {k: v for k, v in report.items() if k in allowed}
-                            values["synced_to_cloud"] = 1
-                            fields = ", ".join(values)
-                            placeholders = ", ".join("?" for _ in values)
-                            cursor = conn.execute(
-                                f"INSERT OR IGNORE INTO shift_reports ({fields}) VALUES ({placeholders})",
-                                list(values.values()),
-                            )
-                            pulled_count += max(0, cursor.rowcount)
-                    except Exception as exc:
-                        logger.warning("Shift report sync: %s", exc)
-
-                    try:
-                        query = self.firestore_db.collection("audit_logs")
-                        if recent_only:
-                            query = query.where("created_at", ">=", ops_cutoff)
-                        allowed = {r["name"] for r in conn.execute("PRAGMA table_info(audit_logs)")} - {"id"}
-                        for doc in query.stream():
-                            event = doc.to_dict()
-                            if user_id is not None and event.get("user_id") != user_id:
-                                continue
-                            event_uuid = event.get("event_uuid")
-                            if not event_uuid:
-                                continue
-                            if not conn.execute("SELECT 1 FROM audit_logs WHERE event_uuid = ?", (event_uuid,)).fetchone():
-                                values = {k: v for k, v in event.items() if k in allowed}
-                                fields = ", ".join(values)
-                                bind = ", ".join("?" for _ in values)
-                                conn.execute(f"INSERT INTO audit_logs ({fields}) VALUES ({bind})", list(values.values()))
-                                pulled_count += 1
-                            conn.execute("INSERT OR IGNORE INTO audit_cloud_receipts VALUES (?)", (event_uuid,))
-                    except Exception as exc:
-                        logger.warning("Audit log sync: %s", exc)
-
 
                 # 3d. PRELOAD PUSH SUBSCRIPTIONS & VAPID (İlk satıştan itibaren bildirimlerin aksamaması için)
                 if not quota_hit:
@@ -2208,6 +2162,58 @@ class CloudDatabase:
                         self._sync_cloud_max_id(conn, col_name, tbl_name)
 
                 conn.execute("PRAGMA foreign_keys = ON")
+
+            # Keep reporting reads time-limited and outside the main hydration transaction.
+            if not quota_hit:
+                with self.db.get_connection() as conn:
+                    try:
+                        query = self.firestore_db.collection("shift_reports")
+                        if recent_only and self._hydration_completed:
+                            query = query.where("business_date", ">=", ops_cutoff)
+                        allowed = {r["name"] for r in conn.execute("PRAGMA table_info(shift_reports)")} - {"id"}
+                        for doc in list(query.stream(timeout=8, retry=None)):
+                            report = doc.to_dict()
+                            if user_id is not None and report.get("user_id") != user_id:
+                                continue
+                            packed = report.get("snapshot_gzip")
+                            if packed is not None:
+                                report["snapshot_json"] = gzip.decompress(packed).decode("utf-8")
+                            values = {k: v for k, v in report.items() if k in allowed}
+                            values["synced_to_cloud"] = 1
+                            fields = ", ".join(values)
+                            placeholders = ", ".join("?" for _ in values)
+                            cursor = conn.execute(
+                                f"INSERT OR IGNORE INTO shift_reports ({fields}) VALUES ({placeholders})",
+                                list(values.values()),
+                            )
+                            pulled_count += max(0, cursor.rowcount)
+                    except Exception as exc:
+                        self._record_quota_if_needed(exc)
+                        logger.warning("Shift report sync: %s", exc)
+                    conn.commit()
+
+                    try:
+                        query = self.firestore_db.collection("audit_logs")
+                        if recent_only:
+                            query = query.where("created_at", ">=", ops_cutoff)
+                        allowed = {r["name"] for r in conn.execute("PRAGMA table_info(audit_logs)")} - {"id"}
+                        for doc in list(query.stream(timeout=8, retry=None)):
+                            event = doc.to_dict()
+                            if user_id is not None and event.get("user_id") != user_id:
+                                continue
+                            event_uuid = event.get("event_uuid")
+                            if not event_uuid:
+                                continue
+                            if not conn.execute("SELECT 1 FROM audit_logs WHERE event_uuid = ?", (event_uuid,)).fetchone():
+                                values = {k: v for k, v in event.items() if k in allowed}
+                                fields = ", ".join(values)
+                                bind = ", ".join("?" for _ in values)
+                                conn.execute(f"INSERT INTO audit_logs ({fields}) VALUES ({bind})", list(values.values()))
+                                pulled_count += 1
+                            conn.execute("INSERT OR IGNORE INTO audit_cloud_receipts VALUES (?)", (event_uuid,))
+                    except Exception as exc:
+                        self._record_quota_if_needed(exc)
+                        logger.warning("Audit log sync: %s", exc)
 
             logger.info(
                 f"Firestore'dan {pulled_count} adet kayıt yerel SQLite'a aktarıldı "

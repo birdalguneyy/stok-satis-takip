@@ -34,6 +34,7 @@ from app.services.vision_pipeline import (
     PTZZoneTracker,
     PersonAndBagTracker,
     StaffReIDBank,
+    assess_frame_quality,
     configure_hardware_acceleration,
     extract_person_embedding,
 )
@@ -238,6 +239,12 @@ class TapoGuardianEngine:
         self._latest_full_frame_bgr: Any = None
         self._recent_frames_ring: collections.deque = collections.deque(maxlen=50)
         self._broom_detected_until: float = 0.0
+        self._active_cleaning_tool: Optional[str] = None
+        self._cleaning_confidence: float = 0.0
+        self._last_cleaning_event_epoch: float = 0.0
+        self._last_tamper_event_epoch: float = 0.0
+        self._frame_quality: Dict[str, Any] = {"lighting_quality": "İyi", "tamper_suspected": False}
+        self._live_crowd: Dict[str, Any] = {"customers": 0, "staff": 0, "crowd_level": "Sakin"}
         self._active_motion_session: Optional[Dict[str, Any]] = None
         self._recording_person_detector = None
         self._recording_people = []
@@ -550,6 +557,11 @@ class TapoGuardianEngine:
                 "continuous_alarm_reason": self._continuous_alarm_reason,
                 "continuous_alarm_id": self._continuous_alarm_id,
                 "continuous_alarm_started_at": self._continuous_alarm_started_at,
+                "broom_cleaning_active": bool(time.time() <= self._broom_detected_until),
+                "active_cleaning_tool": self._active_cleaning_tool if time.time() <= self._broom_detected_until else None,
+                "cleaning_confidence": self._cleaning_confidence if time.time() <= self._broom_detected_until else 0.0,
+                "frame_quality": dict(self._frame_quality),
+                "live_crowd": dict(self._live_crowd),
                 "motion_record_duration_seconds": float(self._config.get("motion_record_duration_seconds") or 180.0),
                 "unbilled_alert_minutes": float(self._config.get("unbilled_alert_minutes") or 5.0),
                 "ptz_status": self._ptz_tracker.status(),
@@ -605,6 +617,10 @@ class TapoGuardianEngine:
                 "continuous_alarm_active": bool(self._continuous_alarm_active),
                 "continuous_alarm_reason": self._continuous_alarm_reason,
                 "broom_cleaning_active": bool(time.time() <= self._broom_detected_until),
+                "active_cleaning_tool": self._active_cleaning_tool if time.time() <= self._broom_detected_until else None,
+                "cleaning_confidence": self._cleaning_confidence if time.time() <= self._broom_detected_until else 0.0,
+                "frame_quality": dict(self._frame_quality),
+                "live_crowd": dict(self._live_crowd),
                 "recording_dir": str(self.storage_dir.resolve()),
                 "motion_record_duration_seconds": float(self._config.get("motion_record_duration_seconds") or 180.0),
                 "hardware_accel": dict(self._hw_info),
@@ -1867,7 +1883,22 @@ class TapoGuardianEngine:
             self._recent_frames_ring.append(cv2.resize(frame, (640, 360)))
             self._last_frame_at = now_str
 
-        # 0) PTZ / Oynar başlıklı kamera kayma kontrolü ve bölge güncelleme
+        # 0) Görüntü kalitesi / lens engeli kontrolü + PTZ kayma kontrolü
+        self._frame_quality = assess_frame_quality(small)
+        if self._frame_quality.get("tamper_suspected") and (ts - self._last_tamper_event_epoch) >= 120.0:
+            self._last_tamper_event_epoch = ts
+            with self._lock:
+                self._events.append({
+                    "id": f"tamper_{uuid.uuid4().hex[:10]}",
+                    "kind": "camera_tamper",
+                    "camera_model": self._config.get("camera_model") or "Tapo TC71",
+                    "occurred_at": now_str,
+                    "epoch": ts,
+                    "status": "warning",
+                    "summary": "⚠️ Kamera görüntüsü aşırı karanlık veya lens kapanmış olabilir.",
+                })
+                self._save_events()
+
         ptz_status = {"is_panning": False}
         if self._config.get("ptz_auto_update_enabled", True):
             ptz_status = self._ptz_tracker.update(gray_blur, now_epoch=ts)
@@ -1980,8 +2011,42 @@ class TapoGuardianEngine:
             )
 
             # Aktif kişilerin ayak izlerinden zemini ve müşteri profillerini (görselleriyle!) besle
+            self._live_crowd = {
+                "customers": int(tracker_res.get("active_customers_count") or 0),
+                "staff": int(tracker_res.get("active_staff_count") or 0),
+                "crowd_level": str(tracker_res.get("crowd_level") or "Sakin"),
+            }
             if tracker_res.get("broom_detected"):
                 self._broom_detected_until = max(self._broom_detected_until, ts + 20.0)
+                self._active_cleaning_tool = tracker_res.get("cleaning_tool_type") or "broom"
+                self._cleaning_confidence = float(tracker_res.get("cleaning_confidence") or 0.80)
+                self._scene_detector.mark_tool_cleaning(
+                    zone_key="tables" if self._active_cleaning_tool == "wiping" else "floor",
+                    timestamp_str=now_str,
+                    confidence=self._cleaning_confidence,
+                )
+                if (ts - self._last_cleaning_event_epoch) >= 120.0:
+                    self._last_cleaning_event_epoch = ts
+                    tool_tr = {
+                        "broom": "Süpürge",
+                        "mop": "Paspas",
+                        "sweeping_motion": "Süpürme/Paspaslama",
+                        "wiping": "Masa/Tezgah Silme",
+                    }.get(self._active_cleaning_tool, "Temizlik Aracı")
+                    with self._lock:
+                        self._events.append({
+                            "id": f"clean_{uuid.uuid4().hex[:10]}",
+                            "kind": "cleaning_detected",
+                            "camera_model": self._config.get("camera_model") or "Tapo TC71",
+                            "occurred_at": now_str,
+                            "epoch": ts,
+                            "tool_type": self._active_cleaning_tool,
+                            "confidence": round(self._cleaning_confidence, 2),
+                            "snapshot_rel": self._save_snapshot_bytes(cur_jpeg, "temizlik", now_str),
+                            "status": "cleaning_active",
+                            "summary": f"🧹 {tool_tr} algılandı — temizlik doğrulandı (%{round(self._cleaning_confidence * 100)})",
+                        })
+                        self._save_events()
             broom_cleaning_now = ts <= self._broom_detected_until
 
             with self._lock:
@@ -2324,7 +2389,7 @@ class TapoGuardianEngine:
                 )
                 self._recording_people = [
                     tuple(round(int(coordinate) / 1.5) for coordinate in box)
-                    for box, confidence in zip(boxes, weights) if float(confidence) >= 0.55
+                    for box, confidence in zip(boxes, weights) if float(confidence) >= 0.42
                 ]
                 self._recording_people_checked = ts
             if self._recording_people_checked is None or ts - self._recording_people_checked > 1.25:
@@ -2338,12 +2403,22 @@ class TapoGuardianEngine:
             if region.size and np.mean(region > motion_thresh) >= 0.035:
                 person_motion = True
                 break
-        cleaning_tools = any(track.holding_broom for track in recording_tracks)
+        # Eğilerek süpürge/paspas tutan kişiyi HOG kaçırsa bile aktif temizlik izini kayda al
+        cleaning_tracks_direct = [
+            tr for tr in tracker_res["active_tracks"]
+            if tr.holding_broom and tr.last_side == "inside" and tr.inside_frames >= 2
+        ]
+        cleaning_tools = any(track.holding_broom for track in recording_tracks) or bool(cleaning_tracks_direct)
+        if cleaning_tools and not person_motion:
+            person_motion = global_motion_ratio >= 0.008
         return {
             "motion": has_motion,
             "motion_for_recording": person_motion and 0.008 <= global_motion_ratio <= 0.45
                                     and self._config.get("motion_detection_enabled", True),
             "cleaning_detected": cleaning_tools,
+            "cleaning_tool_type": tracker_res.get("cleaning_tool_type"),
+            "frame_quality": dict(self._frame_quality),
+            "live_crowd": dict(self._live_crowd),
             "pickups": new_pickups,
             "exits": exits_triggered,
             "alerts": alerts + instant_alarms,
@@ -2446,6 +2521,10 @@ class TapoGuardianEngine:
                     folder = self._day_folder(timestamp)
                     name = f"{mode}_{timestamp[11:19].replace(':', '')}_{uuid.uuid4().hex[:8]}.webm"
                     candidate = cv2.VideoWriter(str(folder / name), cv2.VideoWriter_fourcc(*"VP80"), fps, (640, 360))
+                    if not candidate.isOpened():
+                        candidate.release()
+                        name = f"{mode}_{timestamp[11:19].replace(':', '')}_{uuid.uuid4().hex[:8]}.mp4"
+                        candidate = cv2.VideoWriter(str(folder / name), cv2.VideoWriter_fourcc(*"mp4v"), fps, (640, 360))
                     if not candidate.isOpened():
                         candidate.release()
                         self._last_error = "E: diskinde video dosyası açılamadı."

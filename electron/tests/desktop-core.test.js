@@ -404,3 +404,72 @@ test('desktop daily archive saves current days locally without downloading an ex
     fs.rmSync(root, {recursive: true, force: true});
   }
 });
+
+test('RenderWakeUpService self-heals from a 503 backup backend back to healthy primary', async () => {
+  const switched = [];
+  const svc = new RenderWakeUpService({
+    getRenderUrl: () => 'https://stok-satis-takip.onrender.com',
+    onBackendSwitch: (url) => switched.push(url),
+    fetchImpl: async (url) => {
+      if (url.startsWith('https://stok-satis-takip.onrender.com/')) {
+        return { ok: false, status: 503, json: async () => ({}) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, online: true, has_firebase: true, hydration_completed: true })
+      };
+    }
+  });
+  const res = await svc.wake('app_start', { maxRetries: 1, backoffMs: [10], timeoutMs: 1000 });
+  assert.equal(res.status, STATUS.CONNECTED);
+  assert.deepEqual(switched, ['https://stok-satis-takip-3g6s.onrender.com']);
+  svc.stop();
+});
+
+test('CameraAdapter reports ready using shared sidecar health for another Windows user', () => {
+  const dir = makeTempDir('gm-cam-shared-');
+  const settings = new SettingsStore(dir);
+  const hw = new HardwareManager({ settingsStore: settings });
+  assert.equal(hw.camera.getStatus().status, 'not_configured');
+  hw.camera.updateHealthSnapshot({
+    ok: true,
+    configured: true,
+    enabled: true,
+    worker_running: true,
+    connected: true,
+    shared_camera_ready: true,
+    recording_dir: 'E:\\MamaVideo\\GallusCamera',
+    last_frame_at: '2026-12-28 18:30:00',
+    config: { host: '192.168.1.2' }
+  });
+  const st = hw.camera.getStatus();
+  assert.equal(st.status, 'ready');
+  assert.equal(st.connected, true);
+  assert.equal(st.configuredHost, '192.168.1.2');
+  assert.equal(st.credentialsStoredSecurely, true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('LocalDesktopServer serves cleaning-confirmations without throwing ReferenceError', async () => {
+  const dir = makeTempDir('gm-clean-api-');
+  const distDir = path.join(dir, 'dist');
+  fs.mkdirSync(distDir, { recursive: true });
+  fs.writeFileSync(path.join(distDir, 'index.html'), '<!doctype html>', 'utf8');
+  const settings = new SettingsStore(dir);
+  const store = new SqliteOfflineStore(path.join(dir, 'c.db'), { deviceId: settings.get('deviceId') });
+  await store.init();
+  const server = new LocalDesktopServer({ distDir, store, settingsStore: settings, preferredPort: 19425 });
+  const origin = await server.start();
+  try {
+    const res = await fetch(`${origin}/api/camera/cleaning-confirmations`);
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.ok, true);
+    assert.ok(Array.isArray(json.confirmations));
+  } finally {
+    await server.stop();
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

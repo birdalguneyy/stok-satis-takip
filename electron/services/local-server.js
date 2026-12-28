@@ -710,15 +710,19 @@ class LocalDesktopServer {
       : null;
     if (!backup) return request(renderBase, 25000);
 
+    const isDefaultPrimary = renderBase === 'https://stok-satis-takip-3g6s.onrender.com';
+    const primaryTimeout = isDefaultPrimary ? 15000 : 4500;
+    const backupTimeout = isDefaultPrimary ? 18000 : 20000;
+
     let primary;
     try {
-      primary = await request(renderBase, 6500);
+      primary = await request(renderBase, primaryTimeout);
       if (!UNAVAILABLE.has(primary.status)) return primary;
     } catch (_) {
       // Only a network failure or upstream outage permits a second login attempt.
     }
     try {
-      const response = await request(backup, 18000);
+      const response = await request(backup, backupTimeout);
       if (response.ok) {
         const login = await response.clone().json().catch(() => null);
         if (login?.ok && (login.token || login.user?.auth_token)) {
@@ -998,7 +1002,7 @@ class LocalDesktopServer {
         if (pathname === '/api/camera/cleaning-confirmations' && req.method === 'GET') {
           const directory = path.join(process.env.LOCALAPPDATA || '.', 'MamaTakip');
           const date = parsedUrl.searchParams.get('date') || '';
-          sendJson(res, 200, {ok: true, confirmations: require('../clean').listConfirmations(directory, date)});
+          this._sendJson(res, 200, {ok: true, confirmations: require('../clean').listConfirmations(directory, date)});
           return;
         }
 
@@ -1038,6 +1042,14 @@ class LocalDesktopServer {
               return;
             }
             const buf = Buffer.from(await camRes.arrayBuffer());
+            if (m === 'GET' && pathname === '/api/camera/status' && camRes.ok) {
+              try {
+                const stJson = JSON.parse(buf.toString('utf8'));
+                if (typeof this.hardwareManager.camera.updateHealthSnapshot === 'function') {
+                  this.hardwareManager.camera.updateHealthSnapshot(stJson);
+                }
+              } catch (_) {}
+            }
             if (m === 'POST' && pathname === '/api/camera/config' && camRes.ok && this.settingsStore) {
               try {
                 const reqCfg = JSON.parse(bodyBuf.toString('utf8') || '{}');
@@ -1067,14 +1079,16 @@ class LocalDesktopServer {
             return;
           } catch (_) {
             this.hardwareManager.camera.sidecarReady = false;
+            this.hardwareManager.camera.connected = false;
+            this.hardwareManager.camera.startSidecar();
             const message = this.hardwareManager.camera.sidecarError || 'Yerel kamera servisine ulaşılamadı.';
-            sendJson(res, 503, {ok: false, message});
+            this._sendJson(res, 503, {ok: false, message});
             return;
           }
         }
 
         if (pathname === '/api/camera/pos-prompts' && (!this.hardwareManager || !this.hardwareManager.camera || !this.hardwareManager.camera.sidecarReady)) {
-          sendJson(res, 200, { ok: true, prompts: [], stats: {} });
+          this._sendJson(res, 200, { ok: true, prompts: [], stats: {} });
           return;
         }
 

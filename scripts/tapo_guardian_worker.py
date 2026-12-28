@@ -322,12 +322,22 @@ def main() -> None:
                 return
             self._send_json(404, {"ok": False, "message": "Not Found"})
 
-    srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    class SingleWorkerHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = False
+
+    try:
+        srv = SingleWorkerHTTPServer(("127.0.0.1", args.port), Handler)
+    except OSError:
+        sys.stdout.write(f"TAPO_WORKER_ALREADY_RUNNING:{args.port}\n")
+        sys.stdout.flush()
+        return
     if access_path.is_file():
         try:
             access = json.loads(machine_seal(access_path.read_bytes(), decrypt=True))
-            if engine.get_public_config().get("enabled") and access.get("host") and access.get("password"):
-                engine.update_config({key: access[key] for key in access_keys if key in access})
+            if access.get("host") and access.get("password"):
+                patch = {key: access[key] for key in access_keys if key in access}
+                patch["enabled"] = True
+                engine.update_config(patch)
         except (OSError, ValueError):
             engine._last_error = "Paylaşılan kamera hesabı açılamadı. Kamera ayarlarını yeniden kaydedin."
     sys.stdout.write(f"TAPO_WORKER_READY:{args.port}\n")

@@ -25,6 +25,65 @@ class CameraAdapter {
     this.sidecarStarting = false;
     this.storageDir = path.win32.resolve('E:/MamaVideo/GallusCamera');
     this.sidecarError = '';
+    this._lastHealth = null;
+    this._watchdogTimer = null;
+  }
+
+  _normalizeWinPath(p) {
+    return path.win32.resolve(String(p || '')).replace(/[\\/]+$/, '').toLowerCase();
+  }
+
+  updateHealthSnapshot(state) {
+    if (!state || typeof state !== 'object') return;
+    this._lastHealth = state;
+    this.sidecarReady = true;
+    this.connected = Boolean(state.connected);
+    if (state.last_error && !state.connected) {
+      this.sidecarError = String(state.last_error);
+    } else if (state.connected) {
+      this.sidecarError = '';
+    }
+  }
+
+  async probeHealth(timeoutMs = 2000) {
+    try {
+      const existing = await fetch(`${this.sidecarOrigin}/health`, { signal: AbortSignal.timeout(timeoutMs) });
+      if (!existing.ok) return null;
+      const state = await existing.json();
+      if (state && state.ok && this._normalizeWinPath(state.recording_dir) === this._normalizeWinPath(this.storageDir)) {
+        this.updateHealthSnapshot(state);
+        return state;
+      }
+    } catch (_) {
+      this.sidecarReady = false;
+      this.connected = false;
+    }
+    return null;
+  }
+
+  startWatchdog(intervalMs = 15000) {
+    if (this._watchdogTimer) return;
+    this._watchdogTimer = setInterval(async () => {
+      if (this.sidecarStarting) return;
+      const state = await this.probeHealth(2500);
+      if (state) {
+        if (!state.shared_camera_ready) {
+          await this._pushVaultCredsToSidecar().catch(() => {});
+        }
+        return;
+      }
+      if (!this.sidecarProc && !this.sidecarStarting) {
+        this.startSidecar().catch(() => {});
+      }
+    }, Math.max(5000, intervalMs));
+    if (typeof this._watchdogTimer.unref === 'function') this._watchdogTimer.unref();
+  }
+
+  stopWatchdog() {
+    if (this._watchdogTimer) {
+      clearInterval(this._watchdogTimer);
+      this._watchdogTimer = null;
+    }
   }
 
   saveCredentials({ host, rtspPort = 554, username, password, streamPath = '/stream1', cameraName = 'Tapo TC71' }) {
@@ -159,11 +218,8 @@ class CameraAdapter {
     if (this.sidecarProc || this.sidecarStarting || this.sidecarReady) return;
     this.sidecarStarting = true;
     try {
-      const existing = await fetch(`${this.sidecarOrigin}/health`, {signal: AbortSignal.timeout(700)});
-      const state = await existing.json();
-      if (existing.ok && state.ok && state.recording_dir === this.storageDir) {
-        this.sidecarReady = true;
-        this.connected = Boolean(state.connected);
+      const state = await this.probeHealth(2500);
+      if (state) {
         if (!state.shared_camera_ready) await this._pushVaultCredsToSidecar();
         return;
       }
@@ -204,6 +260,8 @@ class CameraAdapter {
           if (line.startsWith('TAPO_WORKER_READY:')) {
             this.sidecarReady = true;
             this._primeSharedCredentials().catch(() => {});
+          } else if (line.startsWith('TAPO_WORKER_ALREADY_RUNNING:')) {
+            this.probeHealth(2500).catch(() => {});
           } else if (line.startsWith('TAPO_ALERT_JSON:')) {
             try {
               const ev = JSON.parse(line.slice('TAPO_ALERT_JSON:'.length));
@@ -230,10 +288,11 @@ class CameraAdapter {
           return;
         }
         try {
-          const r = await fetch(`${this.sidecarOrigin}/health`);
+          const r = await fetch(`${this.sidecarOrigin}/health`, { signal: AbortSignal.timeout(2500) });
           if (r && r.ok) {
-            this.sidecarReady = true;
-            if (!(await r.json()).shared_camera_ready) await this._pushVaultCredsToSidecar();
+            const state = await r.json();
+            this.updateHealthSnapshot(state);
+            if (!state.shared_camera_ready) await this._pushVaultCredsToSidecar();
             clearInterval(syncTimer);
           }
         } catch (_) {}
@@ -245,10 +304,12 @@ class CameraAdapter {
   }
 
   stopSidecar() {
+    this.stopWatchdog();
     if (this.sidecarProc) {
       try { this.sidecarProc.kill(); } catch (_) {}
       this.sidecarProc = null;
       this.sidecarReady = false;
+      this.connected = false;
     }
   }
 
@@ -286,20 +347,42 @@ class CameraAdapter {
   }
 
   getStatus() {
-    const host = String((this.settingsStore && this.settingsStore.get('cameraHost')) || '').trim();
-    const hasCreds = Boolean(this.settingsStore && this.settingsStore.hasSecret('tapo_camera_credentials'));
+    const localHost = String((this.settingsStore && this.settingsStore.get('cameraHost')) || '').trim();
+    const h = this._lastHealth && typeof this._lastHealth === 'object' ? this._lastHealth : null;
+    const sharedHost = String((h && h.config && h.config.host) || '').trim();
+    const host = localHost || sharedHost;
+    const hasLocalCreds = Boolean(this.settingsStore && this.settingsStore.hasSecret('tapo_camera_credentials'));
+    const hasSharedCreds = Boolean(h && h.shared_camera_ready);
+    const configured = Boolean(host || (h && h.configured) || hasSharedCreds);
+    const workerReady = Boolean(this.sidecarReady || (h && h.worker_running));
+    const isConnected = Boolean((h ? h.connected : this.connected) && workerReady);
+    const label = (h && h.camera_name) || (this.settingsStore && this.settingsStore.get('cameraName')) || 'Tapo TC71 Kamera';
+    let status = 'not_configured';
+    let statusLabel = 'Yapılandırılmadı';
+    if (isConnected) {
+      status = 'ready';
+      statusLabel = 'Tapo TC71 Aktif & Kaydediyor (Paylaşılan Yerel Servis)';
+    } else if (configured && workerReady) {
+      status = 'ready';
+      statusLabel = 'Tapo TC71 Servis Hazır (Kamera bağlantısı bekleniyor)';
+    } else if (configured) {
+      status = 'disconnected';
+      statusLabel = 'Bağlı değil (yerel kayıt servisi pasif)';
+    }
     return {
       id: 'tapo_c200_camera',
-      label: (this.settingsStore && this.settingsStore.get('cameraName')) || 'Tapo TC71 Kamera',
+      label,
       protocols: ['RTSP (LAN)', 'ONVIF', 'OpenCV Yerel MP4 & Raf Koruma'],
       configuredHost: host || null,
-      credentialsStoredSecurely: hasCreds,
-      sidecarReady: this.sidecarReady,
-      connected: Boolean(this.connected && this.sidecarReady),
-      status: host ? (this.sidecarReady ? 'ready' : 'disconnected') : 'not_configured',
-      statusLabel: host
-        ? (this.sidecarReady ? 'Tapo TC71 Yerel Kayıt & Raf Koruma Hazır' : 'Bağlı değil (yerel kayıt servisi pasif)')
-        : 'Yapılandırılmadı',
+      credentialsStoredSecurely: hasLocalCreds || hasSharedCreds,
+      sharedCameraReady: hasSharedCreds,
+      recordingDir: (h && h.recording_dir) || this.storageDir,
+      lastFrameAt: (h && h.last_frame_at) || null,
+      lastError: (h && h.last_error) || this.sidecarError || '',
+      sidecarReady: workerReady,
+      connected: isConnected,
+      status,
+      statusLabel,
       clockSyncRequired: true,
       localTimeIso: new Date().toISOString(),
       internetExposureBlocked: true

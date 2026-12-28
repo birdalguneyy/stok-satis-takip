@@ -9424,8 +9424,9 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ phone_or_email: identifier, password: password, remember_me: remember })
         });
-        const json = await res.json();
-        if (json.ok && json.user) {
+        let json = null;
+        try { json = await res.json(); } catch (_) { json = null; }
+        if (res.ok && json && json.ok && json.user) {
           if (remember && json.user.auth_token) {
             localStorage.setItem('stok_auth_token', json.user.auth_token);
             localStorage.setItem('stok_user_info', JSON.stringify(json.user));
@@ -9437,7 +9438,10 @@
           showToast("✅ " + (json.message || "Başarıyla giriş yapıldı!"));
           triggerFullCloudSync();
         } else {
-          showAuthError(json.message || "Giriş başarısız! Lütfen bilgilerinizi kontrol ediniz.");
+          const fallbackMsg = res.ok
+            ? "Giriş başarısız! Lütfen bilgilerinizi kontrol ediniz."
+            : `Sunucu şu an yanıt vermiyor (HTTP ${res.status}). Lütfen birkaç saniye sonra tekrar deneyiniz.`;
+          showAuthError((json && json.message) || fallbackMsg);
         }
       } catch (err) {
         showAuthError("Sunucu bağlantı hatası! Lütfen internetinizi kontrol ediniz.");
@@ -13072,8 +13076,9 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ pin: gatePinCurrent })
         });
-        const json = await res.json();
-        if (res.ok && json.ok) {
+        let json = null;
+        try { json = await res.json(); } catch (_) { json = null; }
+        if (res.ok && json && json.ok) {
           sessionStorage.setItem('gate_unlocked', 'true');
           const apiRole = json.role || 'patron';
           window.currentUserRole = apiRole;
@@ -13096,7 +13101,10 @@
           initAppAfterGateUnlock();
           applyRoleUI();
         } else {
-          showGateError(json.message || "❌ Hatalı PIN kodu!");
+          const fallbackMsg = res.status >= 500
+            ? `Sunucu şu an yanıt vermiyor (HTTP ${res.status}). Lütfen birkaç saniye sonra tekrar deneyiniz.`
+            : "❌ Hatalı PIN kodu!";
+          showGateError((json && json.message) || fallbackMsg);
         }
       } catch (err) {
         showGateError("Bağlantı hatası! Lütfen tekrar deneyiniz.");

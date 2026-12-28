@@ -5,12 +5,19 @@
 <title>Temizlik hatırlatması</title>
 <style>
 body{background:#fff;color:#19191d;font:15px "Segoe UI",sans-serif;margin:22px}
-h2{margin:0 0 10px}p{margin:0 0 18px}
-button{border:1px solid #ddd;border-radius:8px;padding:9px 14px;background:#fff;color:inherit;cursor:pointer}
-#ok{background:#a51c30;color:#fff;border-color:#a51c30;margin-right:4px}
+h2{margin:0 0 10px}p{margin:0 0 16px;line-height:1.4}
+.actions{display:flex;flex-wrap:wrap;gap:6px}
+button{border:1px solid #ddd;border-radius:8px;padding:9px 13px;background:#fff;color:inherit;cursor:pointer;font-weight:600}
+#ok{background:#a51c30;color:#fff;border-color:#a51c30}
+#do{background:#d97706;color:#fff;border-color:#d97706}
+button:disabled{opacity:.6;cursor:default}
 </style>
 <h2 id="title">Temizlik hatırlatması</h2>
-<p>Temizliği tamamladığınızda işaretleyin.</p>
-<button id="ok">Yaptım</button><button id="close">15 dakika ertele</button>
+<p id="desc">Temizliği tamamladığınızda işaretleyin.</p>
+<div class="actions">
+  <button id="ok">Yaptım</button>
+  <button id="do">Temizlik Yap</button>
+  <button id="close">10 dk sonra tekrar sor</button>
+</div>
 <script src="clean-renderer.js"></script>
 </html>

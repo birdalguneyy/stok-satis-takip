@@ -243,6 +243,8 @@
               <div class="gm-status-card">
                 <div style="font-weight:800; font-size:0.84rem;">${esc(c.label)}</div>
                 <span class="gm-pill ${cls}">${esc(c.statusLabel)}</span>
+                ${c.lastFrameAt ? `<div style="font-size:0.7rem; color:var(--text-muted); margin-top:4px;">Son kare: ${esc(c.lastFrameAt)}</div>` : ''}
+                ${c.lastError && c.status !== 'ready' ? `<div style="font-size:0.7rem; color:#f87171; margin-top:4px;">⚠️ ${esc(c.lastError)}</div>` : ''}
                 ${c.legalDisclaimer ? `<div style="font-size:0.7rem; color:var(--text-muted); margin-top:4px;">ℹ️ ${esc(c.legalDisclaimer)}</div>` : ''}
               </div>
             `;
@@ -268,7 +270,7 @@
               <div style="font-weight:800; font-size:0.84rem; margin-bottom:6px;">📹 Tapo C200 Yerel Ağ (LAN) Kamera Kasası (DPAPI Şifreli)</div>
               <div style="font-size:0.73rem; color:var(--text-muted); margin-bottom:8px;">RTSP erişimi yalnızca yerel ağ (192.168.x.x / 10.x.x.x) için kabul edilir; internete açılmaz ve şifreler kaynak koda yazılmaz.</div>
               <form id="gm-cam-creds-form" class="gm-form-row">
-                <input type="text" id="gm-cam-host" class="gm-input" placeholder="Kamera LAN IP (örn. 192.168.1.50)" value="${esc((desktopSettings && desktopSettings.cameraHost) || '')}">
+                <input type="text" id="gm-cam-host" class="gm-input" placeholder="Kamera LAN IP (örn. 192.168.1.50)" value="${esc((desktopSettings && desktopSettings.cameraHost) || (hw && hw.camera && hw.camera.configuredHost) || '')}">
                 <input type="text" id="gm-cam-user" class="gm-input" placeholder="RTSP Kullanıcı Adı">
                 <input type="password" id="gm-cam-pass" class="gm-input" placeholder="RTSP Şifre (DPAPI ile şifrelenir)">
                 <button type="submit" class="gm-btn-sm gm-btn-primary">🔐 Kasaya Kaydet</button>

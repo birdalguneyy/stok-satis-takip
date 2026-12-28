@@ -917,6 +917,19 @@ class AutoSceneLayoutDetector:
             "active_zones": active_now,
         }
 
+    def mark_tool_cleaning(self, zone_key: str = "floor", timestamp_str: str = "", confidence: float = 0.85) -> None:
+        """Süpürge/paspas/silme aracı kamera tarafından doğrulandığında ilgili bölgenin temizlik durumunu günceller."""
+        if zone_key not in self._cleaning_energy:
+            zone_key = "floor"
+        boost = max(18.0, min(45.0, float(confidence) * 40.0))
+        self._cleaning_energy[zone_key] = min(100.0, self._cleaning_energy[zone_key] + boost)
+        cov = self._cleaning_coverage[zone_key]
+        cov[:] = np.clip(np.maximum(cov, 0.55), 0.0, 1.0)
+        self._cleaning_verified[zone_key] = True
+        if timestamp_str:
+            self._last_cleaned_at[zone_key] = timestamp_str
+        self._zone_cleanliness[zone_key] = round(min(100.0, max(self._zone_cleanliness[zone_key], 90.0)), 1)
+
     def get_cleaning_summary(self) -> Dict[str, Any]:
         env_score = round(
             self._zone_cleanliness["floor"] * 0.50
@@ -1170,68 +1183,166 @@ def _boxes_overlap_or_near(
 
 
 # ----------------------------------------------------------------------
-# SÜPÜRGE / PASPAS (TEMİZLİK ARACI) ALGILAMA — YANLIŞ ALARM ENGELLEME
+# GÖRÜNTÜ KALİTESİ & KAMERA KAPATMA / MÜDAHALE ALGILAMA
 # ----------------------------------------------------------------------
+
+def assess_frame_quality(frame_bgr: np.ndarray) -> Dict[str, Any]:
+    """Kare parlaklık, kontrast ve kamera lensi kapatılma/engelleme durumunu analiz eder."""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return {"mean_luma": 0.0, "contrast_std": 0.0, "lighting_quality": "Bilinmiyor", "tamper_suspected": False}
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    mean_luma = float(np.mean(gray))
+    contrast_std = float(np.std(gray))
+    edges = cv2.Canny(gray, 40, 120)
+    edge_density = float(np.mean(edges > 0))
+    if mean_luma < 42.0:
+        lighting = "Düşük Işık"
+    elif mean_luma > 228.0:
+        lighting = "Aşırı Parlak"
+    else:
+        lighting = "İyi"
+    tamper = bool(contrast_std < 6.0 and edge_density < 0.004)
+    return {
+        "mean_luma": round(mean_luma, 1),
+        "contrast_std": round(contrast_std, 1),
+        "edge_density": round(edge_density, 4),
+        "lighting_quality": lighting,
+        "tamper_suspected": tamper,
+    }
+
+
+# ----------------------------------------------------------------------
+# SÜPÜRGE / PASPAS / SİLME (TEMİZLİK ARACI) ALGILAMA — ÇOKLU İPUCU
+# ----------------------------------------------------------------------
+
+def _count_oscillations(values: List[float], min_step: float = 3.0) -> Tuple[int, float]:
+    """Ardışık x konumlarındaki ileri-geri salınım sayısını ve toplam süpürme genişliğini döndürür."""
+    if len(values) < 4:
+        return 0, 0.0
+    diffs = [values[i] - values[i - 1] for i in range(1, len(values)) if abs(values[i] - values[i - 1]) >= min_step]
+    if len(diffs) < 2:
+        return 0, float(max(values) - min(values))
+    sign_changes = sum(1 for i in range(1, len(diffs)) if (diffs[i] > 0) != (diffs[i - 1] > 0))
+    return sign_changes, float(max(values) - min(values))
+
+
+def analyze_cleaning_tool_near_person(
+    frame_bgr: np.ndarray,
+    fg_mask: Optional[np.ndarray],
+    person_box: Tuple[int, int, int, int],
+    *,
+    lower_motion_xs: Optional[List[float]] = None,
+    mid_motion_xs: Optional[List[float]] = None,
+) -> Dict[str, Any]:
+    """Kişinin yanında süpürge, paspas, elektrikli süpürge veya silme hareketi olup olmadığını çoklu ipucu ile tespit eder.
+
+    İpucu 1: CLAHE kontrastlı çok eşikli Hough çizgisi (uzun sap) + zemin ucunda süpürge/paspas başlığı.
+    İpucu 2: Zemin seviyesinde ileri-geri süpürme/paspaslama salınımı + yatay zemin aparatı konturu.
+    İpucu 3: Masa/tezgah hizasında tekrarlı silme hareketi.
+    """
+    h, w = frame_bgr.shape[:2]
+    px, py, pw, ph = person_box
+    pad_x = max(24, int(pw * 0.70))
+    pad_y = max(14, int(ph * 0.22))
+    x1 = max(0, px - pad_x)
+    y1 = max(0, py - pad_y)
+    x2 = min(w, px + pw + pad_x)
+    y2 = min(h, py + ph + pad_y)
+    if x2 - x1 < 20 or y2 - y1 < 28:
+        return {"detected": False, "tool_type": None, "confidence": 0.0}
+
+    roi = frame_bgr[y1:y2, x1:x2]
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    try:
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
+        enhanced = clahe.apply(gray)
+    except Exception:
+        enhanced = gray
+
+    edges_soft = cv2.Canny(enhanced, 38, 115)
+    edges_sharp = cv2.Canny(gray, 55, 150)
+    edges = cv2.bitwise_or(edges_soft, edges_sharp)
+
+    roi_fg = None
+    if fg_mask is not None and fg_mask.shape[:2] == (h, w):
+        roi_fg = fg_mask[y1:y2, x1:x2]
+        dil = cv2.dilate(roi_fg, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+        edges_masked = cv2.bitwise_and(edges, dil)
+    else:
+        edges_masked = edges
+
+    # İpucu 1: Uzun saplı süpürge / paspas çizgisi + uç başlık
+    lines = cv2.HoughLinesP(
+        edges_masked,
+        rho=1,
+        theta=np.pi / 180.0,
+        threshold=20,
+        minLineLength=max(26, int(ph * 0.36)),
+        maxLineGap=10,
+    )
+    if lines is not None:
+        segments = np.reshape(lines, (-1, 4))
+        for lx1, ly1, lx2, ly2 in segments:
+            upper, lower = sorted(((int(lx1), int(ly1)), (int(lx2), int(ly2))), key=lambda xy: xy[1])
+            dx, dy = abs(lower[0] - upper[0]), lower[1] - upper[1]
+            length = math.hypot(dx, dy)
+            angle = math.degrees(math.atan2(dy, max(1, dx)))
+            if length < max(26, ph * 0.42) or not 16 <= angle <= 82:
+                continue
+            grip_x, grip_y = x1 + upper[0], y1 + upper[1]
+            tip_x, tip_y = x1 + lower[0], y1 + lower[1]
+            if not (px - pw * 0.35 <= grip_x <= px + pw * 1.35 and py + ph * 0.16 <= grip_y <= py + ph * 0.80):
+                continue
+            if tip_y < py + ph * 0.68:
+                continue
+            if px + pw * 0.25 <= tip_x <= px + pw * 0.75 and length < ph * 0.60:
+                continue
+
+            radius = max(8, round(pw * 0.34))
+            head_edges = edges_masked[
+                max(0, lower[1] - 6):lower[1] + 10,
+                max(0, lower[0] - radius):lower[0] + radius + 1,
+            ]
+            has_head_edges = (
+                head_edges.size > 0
+                and int(np.count_nonzero(head_edges, axis=1).max()) >= max(8, round(pw * 0.24))
+            )
+            has_floor_fg = False
+            if roi_fg is not None:
+                fg_band = roi_fg[
+                    max(0, lower[1] - 6):lower[1] + 10,
+                    max(0, lower[0] - radius):lower[0] + radius + 1,
+                ]
+                if fg_band.size > 0 and float(np.mean(fg_band > 0)) >= 0.28:
+                    has_floor_fg = True
+
+            if has_head_edges or has_floor_fg:
+                tool_name = "mop" if has_floor_fg and not has_head_edges else "broom"
+                conf = min(0.98, 0.72 + (length / max(1.0, float(ph))) * 0.22)
+                return {"detected": True, "tool_type": tool_name, "confidence": round(conf, 2)}
+
+    # İpucu 2: Zemin seviyesinde ileri-geri süpürme / paspas salınımı + yatay zemin aparatı
+    if lower_motion_xs and len(lower_motion_xs) >= 5:
+        osc, span = _count_oscillations(lower_motion_xs, min_step=max(2.5, pw * 0.06))
+        if osc >= 2 and span >= max(10.0, pw * 0.26):
+            return {"detected": True, "tool_type": "sweeping_motion", "confidence": min(0.90, 0.62 + osc * 0.08)}
+
+    # İpucu 3: Masa/tezgah seviyesinde tekrarlı silme hareketi
+    if mid_motion_xs and len(mid_motion_xs) >= 6:
+        osc_m, span_m = _count_oscillations(mid_motion_xs, min_step=max(2.5, pw * 0.06))
+        if osc_m >= 3 and span_m >= max(10.0, pw * 0.24):
+            return {"detected": True, "tool_type": "wiping", "confidence": min(0.86, 0.58 + osc_m * 0.07)}
+
+    return {"detected": False, "tool_type": None, "confidence": 0.0}
+
 
 def detect_broom_or_mop_near_person(
     frame_bgr: np.ndarray,
     fg_mask: Optional[np.ndarray],
     person_box: Tuple[int, int, int, int],
 ) -> bool:
-    """Kişinin yanında/elinde uzun düz saplı süpürge veya paspas olup olmadığını Hough çizgi + kontur ile tespit eder."""
-    h, w = frame_bgr.shape[:2]
-    px, py, pw, ph = person_box
-    pad_x = max(24, int(pw * 0.65))
-    pad_y = max(14, int(ph * 0.20))
-    x1 = max(0, px - pad_x)
-    y1 = max(0, py - pad_y)
-    x2 = min(w, px + pw + pad_x)
-    y2 = min(h, py + ph + pad_y)
-    if x2 - x1 < 20 or y2 - y1 < 28:
-        return False
-
-    roi = frame_bgr[y1:y2, x1:x2]
-    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    edges = cv2.Canny(gray, 55, 150)
-
-    # Eğer hareket maskesi varsa, hareketli ön plan çevresindeki sap çizgilerine odaklan
-    if fg_mask is not None and fg_mask.shape[:2] == (h, w):
-        dil = cv2.dilate(fg_mask[y1:y2, x1:x2], cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
-        edges = cv2.bitwise_and(edges, dil)
-
-    lines = cv2.HoughLinesP(
-        edges,
-        rho=1,
-        theta=np.pi / 180.0,
-        threshold=24,
-        minLineLength=max(30, int(ph * 0.42)),
-        maxLineGap=8,
-    )
-    if lines is None:
-        return False
-
-    segments = np.reshape(lines, (-1, 4))
-    for lx1, ly1, lx2, ly2 in segments:
-        upper, lower = sorted(((int(lx1), int(ly1)), (int(lx2), int(ly2))), key=lambda xy: xy[1])
-        dx, dy = abs(lower[0] - upper[0]), lower[1] - upper[1]
-        angle = math.degrees(math.atan2(dy, max(1, dx)))
-        if math.hypot(dx, dy) < max(30, ph * 0.5) or not 25 <= angle <= 78:
-            continue
-        grip_x, grip_y = x1 + upper[0], y1 + upper[1]
-        tip_x, tip_y = x1 + lower[0], y1 + lower[1]
-        if not (px - pw * 0.2 <= grip_x <= px + pw * 1.2 and py + ph * 0.22 <= grip_y <= py + ph * 0.76):
-            continue
-        if tip_y < py + ph * 0.75 or px + pw * 0.22 <= tip_x <= px + pw * 0.78:
-            continue
-        # The short horizontal head may be too small for the handle's Hough filter.
-        radius = max(8, round(pw * 0.32))
-        head_edges = edges[
-            max(0, lower[1] - 5):lower[1] + 9,
-            max(0, lower[0] - radius):lower[0] + radius + 1,
-        ]
-        if head_edges.size and int(np.count_nonzero(head_edges, axis=1).max()) >= max(8, round(pw * 0.24)):
-            return True
-    return False
+    """Kişinin yanında/elinde uzun düz saplı süpürge veya paspas olup olmadığını çoklu ipucu ile tespit eder."""
+    return bool(analyze_cleaning_tool_near_person(frame_bgr, fg_mask, person_box)["detected"])
 
 
 # ----------------------------------------------------------------------
@@ -1253,6 +1364,12 @@ class TrackedPerson:
     staff_score: float = 0.0
     holding_broom: bool = False
     broom_frames: int = 0
+    cleaning_tool_type: Optional[str] = None
+    cleaning_confidence: float = 0.0
+    lower_motion_xs: List[float] = field(default_factory=list)
+    mid_motion_xs: List[float] = field(default_factory=list)
+    velocity: Tuple[float, float] = (0.0, 0.0)
+    dwell_seconds: float = 0.0
     reclassified_as_staff: bool = False
     carrying_bag: bool = False
     entered_with_bag: bool = False
@@ -1305,6 +1422,8 @@ class PersonAndBagTracker:
         )
         self._next_id = 1
         self.tracks: Dict[int, TrackedPerson] = {}
+        self._prev_mean_luma: Optional[float] = None
+        self._flicker_cooldown: int = 0
 
     def _side_of_door(self, cx: float, frame_w: int) -> str:
         line_x = self.door_line_x_norm * frame_w
@@ -1343,12 +1462,56 @@ class PersonAndBagTracker:
                 "bags_count": 0,
             }
 
+        cur_luma = float(np.mean(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)))
+        illumination_shift = False
+        if self._prev_mean_luma is not None and abs(cur_luma - self._prev_mean_luma) >= 22.0:
+            self._flicker_cooldown = 2
+            illumination_shift = True
+        self._prev_mean_luma = cur_luma
+
+        if self._flicker_cooldown > 0:
+            self._flicker_cooldown -= 1
+            self.bg_subtractor.apply(frame_bgr, learningRate=0.05)
+            return {
+                "active_tracks": list(self.tracks.values()),
+                "new_entries": [],
+                "new_exits": [],
+                "new_passerbys": [],
+                "pre_exit_shelf_probes": [],
+                "suspicious_tracks": [],
+                "staff_seen": [],
+                "newly_identified_staff": [],
+                "broom_detected": any(tr.holding_broom for tr in self.tracks.values()),
+                "cleaning_tool_type": next((tr.cleaning_tool_type for tr in self.tracks.values() if tr.holding_broom), None),
+                "cleaning_confidence": max((tr.cleaning_confidence for tr in self.tracks.values() if tr.holding_broom), default=0.0),
+                "bags_count": 0,
+                "illumination_shift": True,
+            }
+
         fg_mask = self.bg_subtractor.apply(frame_bgr)
         # Gölgeleri temizle (MOG2 gölgeyi 127 olarak işaretler)
         _, fg_mask = cv2.threshold(fg_mask, 200, 255, cv2.THRESH_BINARY)
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, kernel)
         fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel)
+
+        # Ani küresel gürültü (%58+ ön plan) durumunda kontur patlamasını bastır
+        if float(np.mean(fg_mask > 0)) > 0.58:
+            return {
+                "active_tracks": list(self.tracks.values()),
+                "new_entries": [],
+                "new_exits": [],
+                "new_passerbys": [],
+                "pre_exit_shelf_probes": [],
+                "suspicious_tracks": [],
+                "staff_seen": [],
+                "newly_identified_staff": [],
+                "broom_detected": any(tr.holding_broom for tr in self.tracks.values()),
+                "cleaning_tool_type": next((tr.cleaning_tool_type for tr in self.tracks.values() if tr.holding_broom), None),
+                "cleaning_confidence": max((tr.cleaning_confidence for tr in self.tracks.values() if tr.holding_broom), default=0.0),
+                "bags_count": 0,
+                "illumination_shift": True,
+            }
 
         contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         detections: List[Tuple[int, int, int, int]] = []
@@ -1357,25 +1520,35 @@ class PersonAndBagTracker:
             if area < self.min_person_area:
                 continue
             x, y, bw, bh = cv2.boundingRect(cnt)
-            # Çok yassı gürültüleri ele
-            if bh < 24 or bw < 14:
+            # Çok yassı zemin yansıması/gürültüleri ele
+            if bh < 24 or bw < 14 or (bw > bh * 2.6 and bh < 45):
                 continue
             detections.append((x, y, bw, bh))
 
         # Poşet tespiti
         bags = detect_bags_in_frame(frame_bgr, hsv_low=bag_hsv_low, hsv_high=bag_hsv_high)
 
-        # Mevcut track'leri en yakın algılamayla eşleştir (greedy minimum mesafe)
+        # Mevcut track'leri hız tahmini + görünüm benzerliği ile eşleştir
+        det_embeddings: Dict[int, Optional[np.ndarray]] = {}
+        for di, (dx_b, dy_b, dbw, dbh) in enumerate(detections):
+            dcrop = frame_bgr[max(0, dy_b):min(h, dy_b + dbh), max(0, dx_b):min(w, dx_b + dbw)]
+            det_embeddings[di] = extract_person_embedding(dcrop)
+
         unmatched_tracks = set(self.tracks.keys())
         unmatched_dets = set(range(len(detections)))
         pairs: List[Tuple[float, int, int]] = []
         for tid in unmatched_tracks:
             tr = self.tracks[tid]
+            pred_x = tr.centroid[0] + tr.velocity[0] * 0.65
+            pred_y = tr.centroid[1] + tr.velocity[1] * 0.65
             for di in unmatched_dets:
                 dcx, dcy = _box_center(detections[di])
-                dist = math.hypot(tr.centroid[0] - dcx, tr.centroid[1] - dcy)
-                if dist <= self.match_distance_px:
-                    pairs.append((dist, tid, di))
+                dist = math.hypot(pred_x - dcx, pred_y - dcy)
+                if dist <= self.match_distance_px * 1.15:
+                    app_bonus = 0.0
+                    if tr.embedding is not None and det_embeddings[di] is not None:
+                        app_bonus = 22.0 * cosine_similarity(tr.embedding, det_embeddings[di])
+                    pairs.append((dist - app_bonus, tid, di))
         pairs.sort(key=lambda p: p[0])
 
         matched_tids = set()
@@ -1466,7 +1639,13 @@ class PersonAndBagTracker:
                     tr.suspicion_alert_sent = True
                     suspicious_tracks.append(tr)
 
-        broom_active = any(tr.holding_broom for tr in self.tracks.values())
+        broom_tracks = [tr for tr in self.tracks.values() if tr.holding_broom]
+        broom_active = bool(broom_tracks)
+        best_clean_track = max(broom_tracks, key=lambda t: t.cleaning_confidence, default=None)
+        active_inside = [tr for tr in self.tracks.values() if tr.last_side == "inside"]
+        active_staff_in = sum(1 for tr in active_inside if tr.is_staff or tr.holding_broom)
+        active_cust_in = max(0, len(active_inside) - active_staff_in)
+        crowd_level = "Yoğun" if active_cust_in >= 4 else ("Normal" if active_cust_in >= 1 else "Sakin")
         return {
             "active_tracks": list(self.tracks.values()),
             "new_entries": new_entries,
@@ -1477,6 +1656,12 @@ class PersonAndBagTracker:
             "staff_seen": staff_seen,
             "newly_identified_staff": newly_identified_staff,
             "broom_detected": broom_active,
+            "cleaning_tool_type": best_clean_track.cleaning_tool_type if best_clean_track else None,
+            "cleaning_confidence": best_clean_track.cleaning_confidence if best_clean_track else 0.0,
+            "active_customers_count": active_cust_in,
+            "active_staff_count": active_staff_in,
+            "crowd_level": crowd_level,
+            "illumination_shift": illumination_shift,
             "bags_count": len(bags),
         }
 
@@ -1494,10 +1679,36 @@ class PersonAndBagTracker:
         tr.prev_centroid = tr.centroid
         tr.box = box
         tr.centroid = _box_center(box)
+        tr.velocity = (
+            0.6 * tr.velocity[0] + 0.4 * (tr.centroid[0] - tr.prev_centroid[0]),
+            0.6 * tr.velocity[1] + 0.4 * (tr.centroid[1] - tr.prev_centroid[1]),
+        )
+        tr.dwell_seconds = max(0.0, now_epoch - tr.first_seen_epoch)
         tr.last_seen_epoch = now_epoch
         tr.missed_frames = 0
 
         x, y, bw, bh = box
+        # Alt ve orta bölge hareket salınımı izleme (süpürge / paspas / masa silme için)
+        if fg_mask is not None and fg_mask.shape[:2] == frame_bgr.shape[:2]:
+            ly1 = min(frame_bgr.shape[0] - 1, y + int(bh * 0.65))
+            ly2 = min(frame_bgr.shape[0], y + bh + 6)
+            lx1 = max(0, x - int(bw * 0.35))
+            lx2 = min(frame_bgr.shape[1], x + bw + int(bw * 0.35))
+            low_fg = fg_mask[ly1:ly2, lx1:lx2]
+            if low_fg.size > 0:
+                cols = np.nonzero(low_fg > 0)[1]
+                if cols.size >= 8:
+                    tr.lower_motion_xs.append(float(lx1 + np.mean(cols)))
+                    tr.lower_motion_xs = tr.lower_motion_xs[-12:]
+            my1 = min(frame_bgr.shape[0] - 1, y + int(bh * 0.28))
+            my2 = min(frame_bgr.shape[0], y + int(bh * 0.68))
+            mid_fg = fg_mask[my1:my2, lx1:lx2]
+            if mid_fg.size > 0:
+                mcols = np.nonzero(mid_fg > 0)[1]
+                if mcols.size >= 8:
+                    tr.mid_motion_xs.append(float(lx1 + np.mean(mcols)))
+                    tr.mid_motion_xs = tr.mid_motion_xs[-12:]
+
         crop = frame_bgr[max(0, y):min(frame_bgr.shape[0], y + bh), max(0, x):min(frame_bgr.shape[1], x + bw)]
         emb = extract_person_embedding(crop)
         if emb is not None:
@@ -1512,15 +1723,25 @@ class PersonAndBagTracker:
                 tr.staff_name = match["name"]
                 tr.staff_score = score
 
-        # Süpürge / paspas (temizlik aracı) kontrolü -> temizlik yapan kişide yanlış alarmı tamamen engelle!
-        if detect_broom_or_mop_near_person(frame_bgr, fg_mask, box):
-            tr.broom_frames = min(5, tr.broom_frames + 1)
+        # Süpürge / paspas / silme (temizlik aracı) kontrolü -> temizlik yapan kişide yanlış alarmı engelle ve temizlik olarak kaydet!
+        clean_probe = analyze_cleaning_tool_near_person(
+            frame_bgr, fg_mask, box,
+            lower_motion_xs=tr.lower_motion_xs,
+            mid_motion_xs=tr.mid_motion_xs,
+        )
+        if clean_probe["detected"]:
+            tr.broom_frames = min(8, tr.broom_frames + 2)
+            tr.cleaning_tool_type = clean_probe["tool_type"]
+            tr.cleaning_confidence = max(tr.cleaning_confidence, float(clean_probe["confidence"]))
         else:
             tr.broom_frames = max(0, tr.broom_frames - 1)
-        tr.holding_broom = tr.broom_frames >= 4
+        tr.holding_broom = tr.broom_frames >= 3
         if tr.holding_broom:
             tr.suspicion_score = 0.0
             tr.suspicion_reasons.clear()
+        elif tr.broom_frames == 0:
+            tr.cleaning_tool_type = None
+            tr.cleaning_confidence = 0.0
 
         # Poşet taşıma kontrolü — Dışarıdan elinde poşetle gelen müşteriyi ayırt et!
         had_bag = tr.carrying_bag

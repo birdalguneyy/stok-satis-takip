@@ -10,6 +10,11 @@ const STATUS = {
   OFFLINE: 'offline'
 };
 
+const GALLUS_BACKENDS = [
+  'https://stok-satis-takip-3g6s.onrender.com',
+  'https://stok-satis-takip.onrender.com'
+];
+
 const STATUS_LABELS = {
   connected: 'Bağlı',
   waking: 'Sunucu uyandırılıyor',
@@ -26,6 +31,7 @@ class RenderWakeUpService extends EventEmitter {
     this.getQueueSummary = options.getQueueSummary || (() => ({ pending: 0, failed: 0, lastSyncAt: null }));
     this.getHardwareSummary = options.getHardwareSummary || (() => ({}));
     this.getAuthHeaders = options.getAuthHeaders || (() => ({}));
+    this.onBackendSwitch = typeof options.onBackendSwitch === 'function' ? options.onBackendSwitch : null;
     this.fetchImpl = options.fetchImpl || global.fetch;
 
     this.state = {
@@ -85,8 +91,8 @@ class RenderWakeUpService extends EventEmitter {
     this.emit('status-changed', this.getStatus());
   }
 
-  async _pingHealthOnce(timeoutMs = 20000) {
-    const baseUrl = String(this.getRenderUrl() || '').replace(/\/+$/, '');
+  async _pingHealthOnce(timeoutMs = 20000, overrideBaseUrl = null) {
+    const baseUrl = String(overrideBaseUrl || this.getRenderUrl() || '').replace(/\/+$/, '');
     const url = `${baseUrl}/health`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -163,6 +169,30 @@ class RenderWakeUpService extends EventEmitter {
           // Send non-blocking desktop telemetry heartbeat if credentials exist
           this.sendDesktopHeartbeat().catch(() => {});
           return this.getStatus();
+        }
+
+        const currentBase = String(this.getRenderUrl() || '').replace(/\/+$/, '');
+        const isUnavailable = [502, 503, 504].includes(result.httpStatus) || result.httpStatus === 0;
+        if (isUnavailable && GALLUS_BACKENDS.includes(currentBase) && this.onBackendSwitch) {
+          const altBase = GALLUS_BACKENDS.find((u) => u !== currentBase);
+          if (altBase) {
+            const altRes = await this._pingHealthOnce(Math.min(timeoutMs, 6000), altBase);
+            if (altRes.ok) {
+              try { this.onBackendSwitch(altBase); } catch (_) {}
+              this._setStatus(STATUS.CONNECTED, {
+                internetOnline: true,
+                firebaseConnected: altRes.hasFirebase,
+                hydrationCompleted: altRes.hydrationCompleted,
+                lastCheckedAt: new Date().toISOString(),
+                lastConnectedAt: new Date().toISOString(),
+                lastLatencyMs: altRes.latencyMs,
+                lastError: null,
+                attemptCount: attempt + 1
+              });
+              this.sendDesktopHeartbeat().catch(() => {});
+              return this.getStatus();
+            }
+          }
         }
 
         const isWakingHttp = [502, 503, 504].includes(result.httpStatus) || String(result.error || '').includes('Zaman aşımı');

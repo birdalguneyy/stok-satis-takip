@@ -12,7 +12,10 @@ from app.services.vision_pipeline import (
     AutoSceneLayoutDetector,
     CustomerProfileBank,
     PTZZoneTracker,
+    PersonAndBagTracker,
     StaffReIDBank,
+    analyze_cleaning_tool_near_person,
+    assess_frame_quality,
     configure_hardware_acceleration,
     detect_bags_in_frame,
     detect_broom_or_mop_near_person,
@@ -418,3 +421,56 @@ class DesktopMotionRecordingTests(unittest.TestCase):
         self.assertEqual(recording_person_tracks([track], [(11, 12, 33, 80)], 11), [])
         track.last_side = "outside"
         self.assertEqual(recording_person_tracks([track], [(11, 12, 33, 80)], 10), [])
+
+
+    def test_v136_advanced_cleaning_tool_illumination_guard_and_tamper(self):
+        import cv2
+        # 1) Multi-cue broom / mop / sweeping / wiping detection
+        frame = np.full((180, 320, 3), 50, dtype=np.uint8)
+        cv2.line(frame, (125, 85), (168, 165), (240, 240, 240), 3)
+        cv2.line(frame, (150, 165), (184, 165), (240, 240, 240), 3)
+        res_broom = analyze_cleaning_tool_near_person(frame, None, (95, 45, 50, 110))
+        self.assertTrue(res_broom["detected"])
+        self.assertEqual(res_broom["tool_type"], "broom")
+        self.assertGreaterEqual(res_broom["confidence"], 0.7)
+
+        # Sweeping oscillation detection even when handle is angled toward camera
+        blank = np.full((180, 320, 3), 50, dtype=np.uint8)
+        res_sweep = analyze_cleaning_tool_near_person(
+            blank, None, (95, 45, 50, 110),
+            lower_motion_xs=[110.0, 132.0, 108.0, 136.0, 112.0],
+        )
+        self.assertTrue(res_sweep["detected"])
+        self.assertEqual(res_sweep["tool_type"], "sweeping_motion")
+
+        # Table wiping oscillation
+        res_wipe = analyze_cleaning_tool_near_person(
+            blank, None, (95, 45, 50, 110),
+            mid_motion_xs=[100.0, 122.0, 102.0, 126.0, 104.0, 125.0],
+        )
+        self.assertTrue(res_wipe["detected"])
+        self.assertEqual(res_wipe["tool_type"], "wiping")
+
+        # 2) Illumination / flicker guard prevents sudden light switch from spawning fake customers
+        with tempfile.TemporaryDirectory() as td:
+            bank = StaffReIDBank(Path(td) / "staff_ill.json")
+            tracker = PersonAndBagTracker(staff_bank=bank)
+            dark = np.full((180, 320, 3), 35, dtype=np.uint8)
+            bright = np.full((180, 320, 3), 185, dtype=np.uint8)
+            tracker.update(dark, now_epoch=1.0)
+            res_flash = tracker.update(bright, now_epoch=1.2)
+            self.assertTrue(res_flash["illumination_shift"])
+            self.assertEqual(len(res_flash["new_entries"]), 0)
+
+        # 3) Frame quality & tamper detection
+        covered = np.full((180, 320, 3), 12, dtype=np.uint8)
+        q = assess_frame_quality(covered)
+        self.assertTrue(q["tamper_suspected"])
+        self.assertEqual(q["lighting_quality"], "Düşük Işık")
+
+        # 4) Auto-scene cleaning verification via mark_tool_cleaning
+        det = AutoSceneLayoutDetector()
+        det.mark_tool_cleaning("floor", timestamp_str="2026-12-28 18:40:00", confidence=0.9)
+        summary = det.get_cleaning_summary()
+        self.assertTrue(summary["cleaning_verified"]["floor"])
+        self.assertEqual(summary["last_cleaned_at"]["floor"], "2026-12-28 18:40:00")

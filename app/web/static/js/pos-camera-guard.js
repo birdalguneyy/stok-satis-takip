@@ -769,6 +769,13 @@
     const cleanScore = Math.round(Number(latestStats.auto_layout?.cleaning?.environment_cleanliness_score ?? 95));
     const alarms = Number(latestStats.stolen_alarms || latestStats.unpaid_alarms || 0);
     const broomOn = Boolean(latestStats.broom_cleaning_active);
+    const toolMap = {
+      broom: '🧹 Süpürge Algılandı (Temizlik Modu)',
+      mop: '🧽 Paspas Algılandı (Temizlik Modu)',
+      sweeping_motion: '🧹 Süpürme Algılandı (Temizlik Modu)',
+      wiping: '🧽 Silme Algılandı (Temizlik Modu)'
+    };
+    const toolLabel = toolMap[latestStats.active_cleaning_tool] || '🧹 Süpürge / Temizlik Algılandı';
 
     const elEntries = document.getElementById('gm-bar-entries');
     const elPasser = document.getElementById('gm-bar-passerby');
@@ -785,6 +792,7 @@
     }
     if (elBroom) {
       elBroom.style.display = broomOn ? 'inline-flex' : 'none';
+      if (broomOn) elBroom.textContent = toolLabel;
     }
     if (elSiren) {
       if (continuousAlarmActive) {
@@ -895,8 +903,11 @@
             <div style="font-size:0.78rem; line-height:1.6; color:#cbd5e1;">
               • <b>Zemin:</b> %${Number(zc.floor ?? 95).toFixed(0)} (Döküntü: ${Number(debris.floor || 0)} · Süpürme kapsamı: %${Number(cov.floor || 0).toFixed(0)}) &nbsp;|&nbsp;
                 <b>Masalar:</b> %${Number(zc.tables ?? 95).toFixed(0)} (Dağınıklık: ${Number(debris.tables || 0)}) &nbsp;|&nbsp;
-                <b>Dış Giriş:</b> %${Number(zc.outside ?? 95).toFixed(0)}
-              ${st.broom_cleaning_active ? '<div style="margin-top:4px; color:#6ee7b7; font-weight:700;">🧹 Süpürge/paspas algılandı — temizlik sırasında hırsızlık alarmları otomatik sessizde.</div>' : ''}
+                <b>Dış Giriş:</b> %${Number(zc.outside ?? 95).toFixed(0)}<br>
+              • <b>İçerideki Yoğunluk:</b> ${escHtml(st.live_crowd?.crowd_level || 'Sakin')} (Müşteri: ${Number(st.live_crowd?.customers || 0)} · Çalışan: ${Number(st.live_crowd?.staff || 0)}) &nbsp;|&nbsp;
+                <b>Işık Kalitesi:</b> ${escHtml(st.frame_quality?.lighting_quality || 'İyi')}
+              ${st.frame_quality?.tamper_suspected ? '<div style="margin-top:4px; color:#f87171; font-weight:700;">🚨 Kamera lensi kapalı veya görüntü aşırı karanlık!</div>' : ''}
+              ${st.broom_cleaning_active ? '<div style="margin-top:4px; color:#6ee7b7; font-weight:700;">🧹 Süpürge/paspas/silme algılandı — temizlik doğrulanıyor ve yanlış alarmlar sessizde.</div>' : ''}
               ${Array.isArray(clean.environment_alerts) && clean.environment_alerts.length ? `<div style="margin-top:4px; color:#fbbf24; font-weight:700;">⚠️ ${escHtml(clean.environment_alerts.join(' · '))}</div>` : ''}
             </div>
           </div>

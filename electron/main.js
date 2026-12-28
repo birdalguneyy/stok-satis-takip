@@ -148,6 +148,9 @@ function registerSecureIpc() {
   handle('desktop:get-status', async () => {
     const render = wakeUpService.getStatus();
     const queue = sqliteStore.getQueueCounts();
+    if (hardwareManager && hardwareManager.camera && typeof hardwareManager.camera.probeHealth === 'function') {
+      await hardwareManager.camera.probeHealth(900).catch(() => {});
+    }
     const hardware = await hardwareManager.getAllStatuses();
     const updater = updaterService.getStatus();
     return {
@@ -454,6 +457,7 @@ async function bootstrap() {
     }
   });
   hardwareManager.camera.startSidecar();
+  hardwareManager.camera.startWatchdog(15000);
 
   updaterService = new UpdaterService({
     appVersion: PKG_VERSION,
@@ -475,7 +479,10 @@ async function bootstrap() {
     }),
     getQueueSummary: () => sqliteStore.getQueueCounts(),
     getHardwareSummary: () => hardwareManager.getCompactSummary(),
-    getAuthHeaders: () => (serverRef ? serverRef.getAuthHeaders() : {})
+    getAuthHeaders: () => (serverRef ? serverRef.getAuthHeaders() : {}),
+    onBackendSwitch: (nextUrl) => {
+      if (settingsStore) settingsStore.update({ renderUrl: nextUrl });
+    }
   });
 
   syncWorker = new OfflineSyncWorker({

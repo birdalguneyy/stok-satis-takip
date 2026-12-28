@@ -81,7 +81,10 @@ def get_git_commit() -> str:
         pass
     return ""
 
-if getattr(sys, "frozen", False):
+_explicit_data_dir = os.getenv("GALLUS_DATA_DIR", "").strip()
+if _explicit_data_dir:
+    DATA_DIR = Path(_explicit_data_dir)
+elif getattr(sys, "frozen", False):
     # PyInstaller executable mode: save persistent database in %APPDATA%\StokSatisTakip
     app_data_root = Path(os.getenv("APPDATA", Path.home())) / "StokSatisTakip"
     DATA_DIR = app_data_root / "data"

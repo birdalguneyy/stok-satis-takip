@@ -26,6 +26,7 @@ class RenderWakeUpService extends EventEmitter {
   constructor(options = {}) {
     super();
     this.getRenderUrl = options.getRenderUrl || (() => 'https://stok-satis-takip-3g6s.onrender.com');
+    this.getLocalFirebaseOrigin = typeof options.getLocalFirebaseOrigin === 'function' ? options.getLocalFirebaseOrigin : null;
     this.getHeartbeatConfig = options.getHeartbeatConfig || (() => ({ enabled: true, intervalSec: 300 }));
     this.getDeviceMeta = options.getDeviceMeta || (() => ({ deviceId: 'gm-desktop', appVersion: '1.0.0' }));
     this.getQueueSummary = options.getQueueSummary || (() => ({ pending: 0, failed: 0, lastSyncAt: null }));
@@ -69,7 +70,7 @@ class RenderWakeUpService extends EventEmitter {
       ...this.state,
       ...extra,
       status,
-      label: STATUS_LABELS[status] || status
+      label: extra.label || STATUS_LABELS[status] || status
     };
 
     if (status === STATUS.OFFLINE && !this.state.outageStartedAt) {
@@ -152,6 +153,27 @@ class RenderWakeUpService extends EventEmitter {
 
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         if (this._stopped) break;
+        const localOrigin = this.getLocalFirebaseOrigin ? this.getLocalFirebaseOrigin() : null;
+        if (localOrigin) {
+          const localRes = await this._pingHealthOnce(4000, localOrigin);
+          if (localRes.ok && localRes.hasFirebase) {
+            const nowLocal = new Date().toISOString();
+            this._setStatus(STATUS.CONNECTED, {
+              label: 'Bağlı (Doğrudan Firebase)',
+              internetOnline: true,
+              firebaseConnected: true,
+              hydrationCompleted: localRes.hydrationCompleted,
+              backendMode: 'local_firebase',
+              lastCheckedAt: nowLocal,
+              lastConnectedAt: nowLocal,
+              lastLatencyMs: localRes.latencyMs,
+              lastError: null,
+              attemptCount: attempt + 1
+            });
+            this.state.label = 'Bağlı (Doğrudan Firebase)';
+            return this.getStatus();
+          }
+        }
         const result = await this._pingHealthOnce(timeoutMs);
         const nowIso = new Date().toISOString();
 

@@ -18,6 +18,7 @@ const { SqliteOfflineStore } = require('./services/sqlite-store');
 const { RenderWakeUpService } = require('./services/render-wakeup');
 const { OfflineSyncWorker } = require('./services/sync-worker');
 const { LocalDesktopServer } = require('./services/local-server');
+const { LocalBackendManager } = require('./services/local-backend-manager');
 const { UpdaterService } = require('./services/updater-service');
 const { HardwareManager } = require('./hardware/hardware-manager');
 
@@ -38,6 +39,7 @@ let sqliteStore = null;
 let wakeUpService = null;
 let syncWorker = null;
 let localServer = null;
+let localBackendManager = null;
 let updaterService = null;
 let hardwareManager = null;
 let allowedOrigin = null;
@@ -474,6 +476,10 @@ async function bootstrap() {
   hardwareManager.camera.startSidecar();
   hardwareManager.camera.startWatchdog(15000);
 
+  localBackendManager = new LocalBackendManager({ port: 18431, userDataDir });
+  localBackendManager.start().catch(() => {});
+  await localBackendManager.waitUntilReady(4500).catch(() => {});
+
   updaterService = new UpdaterService({
     appVersion: PKG_VERSION,
     isPackaged: app.isPackaged
@@ -484,6 +490,7 @@ async function bootstrap() {
 
   wakeUpService = new RenderWakeUpService({
     getRenderUrl: () => settingsStore.get('renderUrl'),
+    getLocalFirebaseOrigin: () => (localBackendManager ? localBackendManager.getActiveOrigin() : null),
     getHeartbeatConfig: () => ({
       enabled: Boolean(settingsStore.get('heartbeatEnabled', true)),
       intervalSec: Number(settingsStore.get('heartbeatIntervalSec', 300))
@@ -502,7 +509,7 @@ async function bootstrap() {
 
   syncWorker = new OfflineSyncWorker({
     store: sqliteStore,
-    getRenderUrl: () => settingsStore.get('renderUrl'),
+    getRenderUrl: () => (localBackendManager && localBackendManager.getActiveOrigin()) || settingsStore.get('renderUrl'),
     getDeviceId: () => settingsStore.get('deviceId'),
     getAuthHeaders: () => (serverRef ? serverRef.getAuthHeaders() : {})
   });
@@ -514,6 +521,7 @@ async function bootstrap() {
     wakeUpService,
     syncWorker,
     hardwareManager,
+    localBackendManager,
     sharedOfflineSessionsPath: process.platform === 'win32'
       ? path.join(process.env.PROGRAMDATA || 'C:\\ProgramData', 'Gallus Mama POS', 'shared-offline-sessions.json')
       : null,
@@ -594,6 +602,7 @@ app.on('window-all-closed', () => {
 app.on('before-quit', async () => {
   forceQuitting = true;
   if (hardwareManager && hardwareManager.camera) hardwareManager.camera.stopSidecar();
+  if (localBackendManager) localBackendManager.stop();
   if (wakeUpService) wakeUpService.stop();
   if (syncWorker) syncWorker.stop();
   if (localServer) await localServer.stop().catch(() => {});

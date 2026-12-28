@@ -66,6 +66,7 @@ class LocalDesktopServer {
     this.wakeUpService = options.wakeUpService;
     this.syncWorker = options.syncWorker;
     this.hardwareManager = options.hardwareManager || null;
+    this.localBackendManager = options.localBackendManager || null;
     this.sharedOfflineSessionsPath = options.sharedOfflineSessionsPath || null;
     this.fetchImpl = options.fetchImpl || global.fetch;
     this.preferredPort = options.preferredPort || 18420;
@@ -809,10 +810,15 @@ class LocalDesktopServer {
     const isBodyMethod = !['GET', 'HEAD'].includes(method);
     const bodyBuf = isBodyMethod ? await readRequestBody(req) : Buffer.alloc(0);
 
-    const renderBase = String(this.settingsStore.get('renderUrl') || '').replace(/\/+$/, '');
+    const isLogin = method === 'POST' && ['/api/gate/verify', '/api/auth/login'].includes(pathname);
+    if (isLogin && this.localBackendManager && !this.localBackendManager.isFirebaseReady()) {
+      await this.localBackendManager.waitUntilReady(6000).catch(() => {});
+      await this.localBackendManager.probeHealth(1500).catch(() => {});
+    }
+    const localFirebaseOrigin = this.localBackendManager ? this.localBackendManager.getActiveOrigin() : null;
+    const renderBase = localFirebaseOrigin || String(this.settingsStore.get('renderUrl') || '').replace(/\/+$/, '');
     const pathAndQuery = pathname + (parsedUrl.search || '');
     const targetUrl = renderBase + pathAndQuery;
-    const isLogin = method === 'POST' && ['/api/gate/verify', '/api/auth/login'].includes(pathname);
 
     // Build clean upstream headers
     const fwdHeaders = {
@@ -1008,6 +1014,7 @@ class LocalDesktopServer {
           this._sendJson(res, 200, {
             ok: true,
             desktop_loopback: true,
+            local_firebase_backend: this.localBackendManager ? this.localBackendManager.getStatus() : null,
             render_status: this.wakeUpService ? this.wakeUpService.getStatus() : null,
             queue: this.store ? this.store.getQueueCounts() : null
           });

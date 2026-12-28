@@ -545,3 +545,73 @@ test('sharedOfflineSessionsPath allows another Windows user offline PIN login wi
     fs.rmSync(dirB, { recursive: true, force: true });
   }
 });
+
+test('Local direct-Firebase backend bypasses Render for wake-up and login when Firebase is ready', async () => {
+  const localOrigin = 'http://127.0.0.1:18431';
+  const wakeSvc = new RenderWakeUpService({
+    getRenderUrl: () => 'https://stok-satis-takip-3g6s.onrender.com',
+    getLocalFirebaseOrigin: () => localOrigin,
+    fetchImpl: async (url) => {
+      if (url === `${localOrigin}/health`) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, has_firebase: true, hydration_completed: true })
+        };
+      }
+      return { ok: false, status: 503, json: async () => ({}) };
+    }
+  });
+  const wakeRes = await wakeSvc.wake('app_start', { maxRetries: 1, timeoutMs: 1000 });
+  assert.equal(wakeRes.status, STATUS.CONNECTED);
+  assert.equal(wakeRes.firebaseConnected, true);
+  assert.equal(wakeRes.backendMode, 'local_firebase');
+  assert.equal(wakeRes.label, 'Bağlı (Doğrudan Firebase)');
+  wakeSvc.stop();
+
+  const dir = makeTempDir('gm-local-fb-');
+  const distDir = path.join(dir, 'dist');
+  fs.mkdirSync(distDir, { recursive: true });
+  fs.writeFileSync(path.join(distDir, 'index.html'), '<!doctype html>', 'utf8');
+  const settings = new SettingsStore(dir);
+  const store = new SqliteOfflineStore(path.join(dir, 'fb.db'), { deviceId: settings.get('deviceId') });
+  await store.init();
+  const seenUrls = [];
+  const server = new LocalDesktopServer({
+    distDir,
+    store,
+    settingsStore: settings,
+    preferredPort: 19431,
+    localBackendManager: {
+      isFirebaseReady: () => true,
+      getActiveOrigin: () => localOrigin,
+      waitUntilReady: async () => {},
+      probeHealth: async () => {},
+      getStatus: () => ({ ready: true, hasFirebase: true, mode: 'local_firebase', origin: localOrigin })
+    },
+    fetchImpl: async (url) => {
+      seenUrls.push(url);
+      if (url.startsWith(localOrigin)) {
+        return Response.json({ ok: true, token: 'local-fb-tok', role: 'patron', actor_name: 'Birdal', is_master: true });
+      }
+      throw new Error('Should not call Render when local Firebase backend is active!');
+    }
+  });
+  const origin = await server.start();
+  try {
+    const res = await fetch(`${origin}/api/gate/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: '2805' })
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.ok, true);
+    assert.equal(json.token, 'local-fb-tok');
+    assert.deepEqual(seenUrls, [`${localOrigin}/api/gate/verify`]);
+  } finally {
+    await server.stop();
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

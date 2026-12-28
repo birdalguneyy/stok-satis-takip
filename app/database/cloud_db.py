@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 from datetime import datetime, timedelta
@@ -338,6 +339,10 @@ class CloudDatabase:
                         DATA_DIR / "firebase_key.json",
                         DATA_DIR.parent / "firebase_credentials.json",
                         DATA_DIR.parent / "firebase_key.json",
+                        Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "Gallus Mama POS" / "firebase_credentials.json",
+                        *((Path(os.environ["APPDATA"]) / "Gallus Mama POS" / "firebase_credentials.json",) if os.environ.get("APPDATA") else ()),
+                        Path(r"E:\MamaVideo\GallusCamera\firebase_credentials.json"),
+                        Path(sys.executable).resolve().parent / "firebase_credentials.json",
                         Path(__file__).resolve().parent.parent.parent / "firebase_credentials.json",
                         Path(__file__).resolve().parent.parent.parent / "firebase-credentials.json",
                         Path(__file__).resolve().parent.parent.parent / "serviceAccountKey.json",

@@ -4509,7 +4509,10 @@ app.register_blueprint(create_reporting_blueprint(
 # ════════════════════════════════════════════════════════════════════
 # TAPO TC71 YEREL GÜVENLİK KAMERASI, FİŞ EŞLEŞTİRME & RAF HIRSIZLIK KORUMASI
 # ════════════════════════════════════════════════════════════════════
-from app.services.tapo_camera_service import TapoGuardianEngine
+try:
+    from app.services.tapo_camera_service import TapoGuardianEngine
+except ImportError:
+    TapoGuardianEngine = None  # type: ignore
 
 
 def _handle_tapo_theft_alert(alert_ev: Dict[str, Any]) -> None:
@@ -4568,7 +4571,7 @@ def _handle_tapo_theft_alert(alert_ev: Dict[str, Any]) -> None:
         logger.warning("Tapo hırsızlık bildirimi gönderme uyarısı: %s", exc)
 
 
-_tapo_guardian = TapoGuardianEngine(on_theft_alert=_handle_tapo_theft_alert)
+_tapo_guardian = TapoGuardianEngine(on_theft_alert=_handle_tapo_theft_alert) if TapoGuardianEngine is not None else None
 @app.route("/api/camera/status", methods=["GET"])
 def api_tapo_camera_status():
     denied = enforce_permission("report:view", "TAPO_CAMERA_STATUS")

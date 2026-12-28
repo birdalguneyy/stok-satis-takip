@@ -126,6 +126,7 @@ class CameraAdapter {
   _findPythonExecutable() {
     const rootDir = path.resolve(__dirname, '..', '..');
     const candidates = [
+      path.win32.resolve('E:/GallusVision/venv/Scripts/python.exe'),
       path.join(rootDir, '.venv', 'Scripts', 'python.exe'),
       path.join(process.cwd(), '.venv', 'Scripts', 'python.exe'),
       'python'

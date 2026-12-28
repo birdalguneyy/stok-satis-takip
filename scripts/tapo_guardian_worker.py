@@ -68,6 +68,16 @@ def main() -> None:
     engine = TapoGuardianEngine(storage_dir=storage_dir, on_theft_alert=_emit_alert, desktop_recording=True)
     access_path = storage_dir / "camera_access.dpapi"
     access_keys = ("host", "rtsp_port", "username", "password", "record_stream", "analysis_stream")
+    bag_dataset_holder: dict = {"mgr": None}
+
+    def _get_bag_dataset():
+        if bag_dataset_holder["mgr"] is None:
+            try:
+                from app.vision.bag_dataset import BagDatasetManager
+                bag_dataset_holder["mgr"] = BagDatasetManager()
+            except Exception:
+                return None
+        return bag_dataset_holder["mgr"]
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *log_args) -> None:
@@ -130,6 +140,28 @@ def main() -> None:
             if p == "/api/camera/cleaning":
                 date = (qs.get("date") or [None])[0]
                 self._send_json(200, {"ok": True, "clips": engine.list_cleaning_clips(date_filter=date)})
+                return
+            if p == "/api/camera/bag-dataset/summary":
+                mgr = _get_bag_dataset()
+                if mgr is None:
+                    self._send_json(503, {"ok": False, "message": "Poşet veri seti yöneticisi kullanılamıyor."})
+                    return
+                self._send_json(200, {"ok": True, "summary": mgr.get_summary(), "pending": mgr.list_pending(limit=60)})
+                return
+            if p.startswith("/api/camera/bag-dataset/image/"):
+                mgr = _get_bag_dataset()
+                cid = p[len("/api/camera/bag-dataset/image/"):].strip()
+                img_path = mgr.get_preview_path(cid) if mgr is not None else None
+                if not img_path:
+                    self._send_json(404, {"ok": False, "message": "Aday görsel bulunamadı."})
+                    return
+                data = img_path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
                 return
             if p == "/api/camera/events":
                 lim = int((qs.get("limit") or ["60"])[0])
@@ -235,6 +267,55 @@ def main() -> None:
                 )
                 self._send_json(200 if res.get("ok") else 404, res)
                 return
+            if p == "/api/camera/bag-dataset/capture":
+                mgr = _get_bag_dataset()
+                if mgr is None:
+                    self._send_json(503, {"ok": False, "message": "Poşet veri seti yöneticisi kullanılamıyor."})
+                    return
+                jpg = engine.get_latest_snapshot()
+                if not jpg:
+                    self._send_json(400, {"ok": False, "message": "Canlı kamera görüntüsü bulunamadı."})
+                    return
+                try:
+                    import cv2
+                    import numpy as np
+                    frame = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if frame is None:
+                        raise ValueError("Kare çözülemedi")
+                    h, w = frame.shape[:2]
+                    boxes = body.get("boxes") if isinstance(body.get("boxes"), list) else []
+                    if not boxes:
+                        from app.vision.bag_tracker import detect_plastic_bags_near_person
+                        found = detect_plastic_bags_near_person(frame, (0, 0, w, h))
+                        boxes = [{"bbox": list(b.bbox), "label": b.label, "confidence": b.confidence} for b in found]
+                    item = mgr.add_candidate(frame, boxes, source="manual_capture")
+                    self._send_json(200, {"ok": True, "candidate": item, "summary": mgr.get_summary()})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "message": str(exc)})
+                return
+            if p == "/api/camera/bag-dataset/review":
+                mgr = _get_bag_dataset()
+                if mgr is None:
+                    self._send_json(503, {"ok": False, "message": "Poşet veri seti yöneticisi kullanılamıyor."})
+                    return
+                res = mgr.review_candidate(
+                    str(body.get("candidate_id") or ""),
+                    str(body.get("decision") or ""),
+                    custom_boxes=body.get("boxes") if isinstance(body.get("boxes"), list) else None,
+                )
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+            if p == "/api/camera/bag-dataset/train":
+                mgr = _get_bag_dataset()
+                if mgr is None:
+                    self._send_json(503, {"ok": False, "message": "Poşet veri seti yöneticisi kullanılamıyor."})
+                    return
+                res = mgr.start_finetune_async(
+                    epochs=max(5, min(150, int(body.get("epochs") or 40))),
+                    force=bool(body.get("force", False)),
+                )
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
             if p == "/api/camera/beep-test":
                 from app.services.tapo_camera_service import trigger_bip_bip_alarm
                 cnt = max(1, min(3, int(body.get("repeat") or 2)))
@@ -251,15 +332,21 @@ def main() -> None:
             if p == "/api/camera/staff/capture":
                 name = str(body.get("name") or "").strip()
                 role = str(body.get("role") or "personel").strip()
-                ok, msg, prof = engine.capture_staff_sample_from_live(name=name, role=role)
+                staff_id = str(body.get("staff_id") or "").strip() or None
+                ok, msg, prof = engine.capture_staff_sample_from_live(name=name, role=role, staff_id=staff_id)
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "staff": prof})
                 return
             if p == "/api/camera/staff":
                 import base64
                 name = str(body.get("name") or "").strip()
                 role = str(body.get("role") or "personel").strip()
+                staff_id = str(body.get("staff_id") or "").strip() or None
+                source = str(body.get("source") or "").strip().lower()
+                profile_type = str(body.get("profile_type") or "staff").strip().lower()
+                if profile_type not in ("staff", "guest", "customer"):
+                    profile_type = "staff"
                 if not name:
-                    self._send_json(400, {"ok": False, "message": "Çalışan adı gerekli."})
+                    self._send_json(400, {"ok": False, "message": "İsim gerekli."})
                     return
                 if body.get("track_id") is not None:
                     ok, msg, prof = engine.enroll_staff_from_track(name=name, track_id=int(body["track_id"]), role=role)
@@ -268,7 +355,49 @@ def main() -> None:
                 if body.get("image_base64"):
                     try:
                         raw_b = base64.b64decode(str(body["image_base64"]).split(",")[-1])
-                        ok, msg, prof = engine.enroll_staff_from_jpeg(name=name, jpeg_bytes=raw_b, role=role)
+                        if source == "webcam":
+                            ok, msg, prof = engine.enroll_person_face_from_jpeg(
+                                name=name,
+                                jpeg_bytes=raw_b,
+                                profile_type=profile_type,
+                                role=role,
+                                staff_id=staff_id,
+                            )
+                            self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "staff": prof})
+                            return
+                        if profile_type == "staff":
+                            ok, msg, prof = engine.enroll_staff_from_jpeg(
+                                name=name,
+                                jpeg_bytes=raw_b,
+                                role=role,
+                                staff_id=staff_id,
+                            )
+                            face_res = None
+                            if ok and prof is not None:
+                                f_ok, f_msg, f_prof = engine.enroll_person_face_from_jpeg(
+                                    name=name,
+                                    jpeg_bytes=raw_b,
+                                    profile_type="staff",
+                                    role=role,
+                                    staff_id=prof.get("id"),
+                                )
+                                face_res = {
+                                    "face_enrolled": f_ok,
+                                    "face_message": f_msg,
+                                    "face_poses_stored": (f_prof or {}).get("face_poses_stored", 0),
+                                }
+                                if f_ok:
+                                    prof["face_enrolled"] = True
+                                    prof["face_poses_stored"] = face_res["face_poses_stored"]
+                            self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "staff": prof, **(face_res or {})})
+                            return
+                        ok, msg, prof = engine.enroll_person_face_from_jpeg(
+                            name=name,
+                            jpeg_bytes=raw_b,
+                            profile_type=profile_type,
+                            role=role,
+                            staff_id=staff_id,
+                        )
                         self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "staff": prof})
                         return
                     except Exception as exc:
@@ -278,7 +407,7 @@ def main() -> None:
                 if not jpg:
                     self._send_json(400, {"ok": False, "message": "Kayıt için canlı kamera görüntüsü veya image_base64 gerekli."})
                     return
-                ok, msg, prof = engine.enroll_staff_from_jpeg(name=name, jpeg_bytes=jpg, role=role)
+                ok, msg, prof = engine.enroll_staff_from_jpeg(name=name, jpeg_bytes=jpg, role=role, staff_id=staff_id)
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "staff": prof})
                 return
             if p == "/api/camera/simulate-shelf-event":

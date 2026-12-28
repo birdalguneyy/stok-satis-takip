@@ -387,6 +387,31 @@ class TapoGuardianV2Tests(unittest.TestCase):
         self.assertEqual(prof["name"], "Canan")
         self.assertIsNotNone(prof.get("photo_rel"))
 
+    def test_v137_staff_id_grouping_and_face_vault_merge(self) -> None:
+        # Grouping two Tapo samples under the same staff_id (e.g. Birdal)
+        ok1, _, p1 = self.engine.enroll_staff_from_bgr(
+            name="Birdal", crop_bgr=_make_person_crop((20, 150, 200), (30, 30, 30)), role="sahip", staff_id="staff_birdal"
+        )
+        ok2, _, p2 = self.engine.enroll_staff_from_bgr(
+            name="Birdal", crop_bgr=_make_person_crop((40, 130, 180), (45, 45, 45)), role="sahip", staff_id="staff_birdal"
+        )
+        self.assertTrue(ok1 and ok2)
+        self.assertEqual(p1["id"], p2["id"])
+        self.assertEqual(p2["samples"], 2)
+
+        # Verify guest profile stored in face vault surfaces in list_staff() and deletes cleanly
+        vault = self.engine._get_face_vault()
+        if vault is not None:
+            vec = np.ones(128, dtype=np.float32) / np.sqrt(128.0)
+            vault.enroll_embedding(customer_id="guest_omer", display_name="Misafir Can", embedding=vec, profile_type="guest", role="misafir")
+            listed = self.engine.list_staff()
+            guest_rows = [x for x in listed if x["id"] == "guest_omer"]
+            self.assertEqual(len(guest_rows), 1)
+            self.assertEqual(guest_rows[0]["profile_type"], "guest")
+            self.assertTrue(guest_rows[0]["face_enrolled"])
+            self.assertTrue(self.engine.delete_staff("guest_omer"))
+            self.assertFalse(any(x["id"] == "guest_omer" for x in self.engine.list_staff()))
+
 
 if __name__ == "__main__":
     unittest.main()

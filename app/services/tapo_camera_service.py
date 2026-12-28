@@ -243,6 +243,12 @@ class TapoGuardianEngine:
         self._cleaning_confidence: float = 0.0
         self._last_cleaning_event_epoch: float = 0.0
         self._last_tamper_event_epoch: float = 0.0
+        self._last_face_check_epoch: float = 0.0
+        self._face_vault: Any = None
+        self._face_engine: Any = None
+        self._face_init_attempted: bool = False
+        self._face_matched_tracks: Dict[int, Dict[str, Any]] = {}
+        self._last_body_enrich_epoch: Dict[str, float] = {}
         self._frame_quality: Dict[str, Any] = {"lighting_quality": "İyi", "tamper_suspected": False}
         self._live_crowd: Dict[str, Any] = {"customers": 0, "staff": 0, "crowd_level": "Sakin"}
         self._active_motion_session: Optional[Dict[str, Any]] = None
@@ -707,7 +713,13 @@ class TapoGuardianEngine:
                 "message": f"🔇 Alarm {resolved_by} tarafından susturuldu." if was_active else "🔇 Tüm aktif uyarılar ve alarm susturuldu.",
             }
 
-    def capture_staff_sample_from_live(self, *, name: str, role: str = "personel") -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    def capture_staff_sample_from_live(
+        self,
+        *,
+        name: str,
+        role: str = "personel",
+        staff_id: Optional[str] = None,
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """Kamera önündeki aktif kişiyi (veya merkez kişi kadrajını) yakalayıp çalışan hafızasına kaydeder."""
         import cv2
         import numpy as np
@@ -756,7 +768,7 @@ class TapoGuardianEngine:
             y1, y2 = int(fh * 0.08), int(fh * 0.94)
             crop = frame[y1:y2, x1:x2]
 
-        ok, msg, prof = self.enroll_staff_from_bgr(name=clean_name, crop_bgr=crop, role=role)
+        ok, msg, prof = self.enroll_staff_from_bgr(name=clean_name, crop_bgr=crop, role=role, staff_id=staff_id)
         if ok and best_tr is not None and prof is not None:
             with self._lock:
                 best_tr.is_staff = True
@@ -927,9 +939,286 @@ class TapoGuardianEngine:
     # ------------------------------------------------------------------
     # ÇALIŞAN ÖĞRENME / YÖNETİMİ
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # ÇALIŞAN / MİSAFİR / MÜŞTERİ YÜZ KASASI (OTOMATİK GELİŞEN KÜTÜPHANE)
+    # ------------------------------------------------------------------
+    def _get_face_vault(self) -> Any:
+        if self._face_vault is not None:
+            return self._face_vault
+        try:
+            from app.vision.face_recognition import CustomerFaceVault
+            self._face_vault = CustomerFaceVault(
+                storage_dir=self.storage_dir,
+                require_explicit_consent=False,
+                similarity_threshold=0.40,
+                max_poses_per_customer=12,
+                auto_enrich_enabled=True,
+                auto_enrich_min_sim=0.60,
+                auto_enrich_max_dup_sim=0.92,
+                auto_enrich_cooldown_sec=60.0,
+            )
+        except Exception as exc:
+            logger.debug("Yüz kasası başlatılamadı: %s", exc)
+            return None
+        return self._face_vault
+
+    def _get_face_engine(self) -> Any:
+        if self._face_engine is not None:
+            return self._face_engine
+        if self._face_init_attempted:
+            return None
+        self._face_init_attempted = True
+        vault = self._get_face_vault()
+        if vault is None:
+            return None
+        try:
+            from app.vision.face_recognition import (
+                FaceRecognitionEngine,
+                SFACE_MODEL_NAME,
+                YUNET_MODEL_NAME,
+            )
+            from app.vision.people_tracker import DEFAULT_MODELS_DIR
+
+            yunet_p = Path(DEFAULT_MODELS_DIR) / YUNET_MODEL_NAME
+            sface_p = Path(DEFAULT_MODELS_DIR) / SFACE_MODEL_NAME
+            if not (yunet_p.is_file() and sface_p.is_file()):
+                return None
+            self._face_engine = FaceRecognitionEngine(vault=vault, models_dir=DEFAULT_MODELS_DIR)
+        except Exception as exc:
+            logger.debug("YuNet+SFace yüz tanıma motoru başlatılamadı: %s", exc)
+            return None
+        return self._face_engine
+
     def list_staff(self) -> List[Dict[str, Any]]:
         with self._lock:
-            return self._staff_bank.list_public()
+            merged: Dict[str, Dict[str, Any]] = {}
+            for p in self._staff_bank.list_public():
+                pid = str(p.get("id") or "")
+                merged[pid] = {
+                    **p,
+                    "profile_type": p.get("profile_type") or "staff",
+                    "body_poses_stored": int(p.get("poses_stored") or 0),
+                    "face_enrolled": False,
+                    "face_poses_stored": 0,
+                    "auto_enriched_count": 0,
+                }
+            vault = self._get_face_vault()
+            if vault is not None:
+                for fp in vault.list_profiles():
+                    pid = str(fp.get("customer_id") or "")
+                    if not pid:
+                        continue
+                    existing = merged.get(pid)
+                    if existing is None:
+                        # İsim bazlı birleştirme (örn. web kamerasından kaydedilip sonradan Tapo'dan vücut açısı eklenmişse)
+                        fname_l = str(fp.get("display_name") or "").strip().lower()
+                        for m_item in merged.values():
+                            if str(m_item.get("name") or "").strip().lower() == fname_l:
+                                existing = m_item
+                                break
+                    if existing is not None:
+                        existing["face_enrolled"] = True
+                        existing["face_poses_stored"] = int(fp.get("poses_stored") or 0)
+                        existing["auto_enriched_count"] = int(fp.get("auto_enriched_count") or 0)
+                        existing["profile_type"] = fp.get("profile_type") or existing.get("profile_type") or "staff"
+                        existing["poses_stored"] = max(int(existing.get("body_poses_stored") or 0), int(fp.get("poses_stored") or 0))
+                        existing["samples"] = max(int(existing.get("samples") or 0), int(fp.get("poses_stored") or 0))
+                        if not existing.get("photo_rel") and fp.get("photo_rel"):
+                            existing["photo_rel"] = fp.get("photo_rel")
+                        existing["face_id"] = pid
+                    else:
+                        merged[pid] = {
+                            "id": pid,
+                            "face_id": pid,
+                            "name": fp.get("display_name") or pid,
+                            "role": fp.get("role") or "personel",
+                            "profile_type": fp.get("profile_type") or "staff",
+                            "samples": int(fp.get("poses_stored") or 0),
+                            "poses_stored": int(fp.get("poses_stored") or 0),
+                            "body_poses_stored": 0,
+                            "face_enrolled": True,
+                            "face_poses_stored": int(fp.get("poses_stored") or 0),
+                            "auto_enriched_count": int(fp.get("auto_enriched_count") or 0),
+                            "photo_rel": fp.get("photo_rel"),
+                            "created_at": fp.get("updated_at") or "",
+                            "last_seen_at": fp.get("updated_at") or "",
+                        }
+            return list(merged.values())
+
+    def enroll_person_face_from_jpeg(
+        self,
+        *,
+        name: str,
+        jpeg_bytes: bytes,
+        profile_type: str = "staff",
+        role: str = "personel",
+        staff_id: Optional[str] = None,
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """PC web kamerası veya fotoğraftan yüksek çözünürlüklü 128-D yüz vektörü kaydeder."""
+        import cv2
+        import numpy as np
+
+        clean_name = str(name or "").strip()[:60]
+        if not clean_name:
+            return False, "İsim gerekli.", None
+
+        face_engine = self._get_face_engine()
+        if face_engine is None:
+            return False, "Yüz tanıma motoru (YuNet/SFace) bu ortamda hazır değil; Tapo vücut kaydı veya E:\\GallusVision venv kullanın.", None
+
+        arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if frame is None:
+            return False, "Geçersiz görsel verisi.", None
+
+        raw_type = str(profile_type or "staff").strip().lower()
+        p_type = raw_type if raw_type in ("staff", "guest", "customer") else "staff"
+        sid = str(staff_id or "").strip()
+        if not sid:
+            # Aynı isim ve türde mevcut yüz profili varsa otomatik birleştir
+            for existing in face_engine.vault.list_profiles():
+                if (
+                    str(existing.get("display_name") or "").strip().lower() == clean_name.lower()
+                    and existing.get("profile_type") == p_type
+                ):
+                    sid = str(existing["customer_id"])
+                    break
+        if not sid:
+            sid = f"{p_type}_{uuid.uuid4().hex[:8]}"
+
+        photo_rel = None
+        try:
+            thumbs_dir = self.storage_dir / "staff_thumbs"
+            thumbs_dir.mkdir(parents=True, exist_ok=True)
+            ok_e, buf_e = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+            if ok_e:
+                fname = f"face_{sid}.jpg"
+                (thumbs_dir / fname).write_bytes(buf_e.tobytes())
+                photo_rel = f"staff_thumbs/{fname}"
+        except Exception:
+            pass
+
+        res = face_engine.enroll_from_frame(
+            frame,
+            customer_id=sid,
+            display_name=clean_name,
+            profile_type=p_type,
+            role=role,
+            consent_given=False,
+            recorded_by="Webcam",
+            photo_rel=photo_rel,
+        )
+        if not res.get("ok"):
+            return False, str(res.get("message") or "Karede net yüz algılanamadı."), None
+
+        type_tr = {"staff": "Çalışan/Sahip", "guest": "Sohbet Misafiri", "customer": "Kayıtlı Müşteri"}.get(p_type, "Profil")
+        prof = {
+            "id": sid,
+            "face_id": sid,
+            "name": clean_name,
+            "role": res.get("role") or role,
+            "profile_type": p_type,
+            "face_enrolled": True,
+            "face_poses_stored": int(res.get("poses_stored") or 1),
+            "poses_stored": int(res.get("poses_stored") or 1),
+            "photo_rel": res.get("photo_rel") or photo_rel,
+        }
+        return True, f"✅ '{clean_name}' ({type_tr}) yüz hafızasına kaydedildi ({prof['face_poses_stored']} açı).", prof
+
+    def enroll_staff_face_from_jpeg(
+        self,
+        *,
+        name: str,
+        jpeg_bytes: bytes,
+        role: str = "personel",
+        staff_id: Optional[str] = None,
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        return self.enroll_person_face_from_jpeg(
+            name=name,
+            jpeg_bytes=jpeg_bytes,
+            profile_type="staff",
+            role=role,
+            staff_id=staff_id,
+        )
+
+    def _match_faces_on_tracks(self, full_frame: Any, tracker_res: Dict[str, Any], ts: float, now_str: str) -> None:
+        """Aktif kişi izlerini şifreli yüz kasasıyla karşılaştırıp yüksek güvenli eşleşmelerde kütüphaneyi otomatik geliştirir."""
+        active_tracks = tracker_res.get("active_tracks") or []
+        if not active_tracks or (ts - self._last_face_check_epoch) < 1.2:
+            return
+        vault = self._get_face_vault()
+        if vault is None or not vault.list_profiles():
+            return
+        face_engine = self._get_face_engine()
+        if face_engine is None:
+            return
+        self._last_face_check_epoch = ts
+
+        fh, fw = full_frame.shape[:2]
+        sx, sy = fw / 320.0, fh / 180.0
+        for tr in active_tracks:
+            if getattr(tr, "is_staff", False) and tr.track_id in self._face_matched_tracks:
+                continue
+            bx, by, bw, bh = tr.box
+            x1 = max(0, int(bx * sx))
+            y1 = max(0, int(by * sy))
+            x2 = min(fw, int((bx + bw) * sx))
+            y2 = min(fh, int((by + bh) * sy))
+            # Yüz çoğunlukla üst %60 kısımdadır
+            y_face_end = min(y2, y1 + max(28, int((y2 - y1) * 0.65)))
+            if (x2 - x1) < 28 or (y_face_end - y1) < 28:
+                continue
+            crop = full_frame[y1:y_face_end, x1:x2]
+            try:
+                res = face_engine.identify_frame(crop)
+            except Exception:
+                continue
+            matches = res.get("matches") or []
+            if not matches:
+                continue
+            hit = max(matches, key=lambda m: float(m.get("similarity") or 0.0))
+            p_type = str(hit.get("profile_type") or "customer")
+            cid = str(hit.get("customer_id") or "")
+            dname = str(hit.get("display_name") or cid)
+            sim = float(hit.get("similarity") or 0.0)
+            self._face_matched_tracks[tr.track_id] = hit
+
+            if p_type == "staff":
+                was_staff = bool(getattr(tr, "is_staff", False))
+                tr.is_staff = True
+                tr.staff_id = cid
+                tr.staff_name = dname
+                tr.staff_score = sim
+                if not was_staff:
+                    tracker_res.setdefault("newly_identified_staff", []).append(tr)
+                    tracker_res.setdefault("staff_seen", []).append(tr)
+                    tracker_res["new_entries"] = [
+                        e for e in (tracker_res.get("new_entries") or []) if e.track_id != tr.track_id
+                    ]
+                # Yüksek güvenli yüz eşleşmesinde Tapo vücut/kıyafet imzasını otomatik geliştir
+                if sim >= 0.56 and (ts - self._last_body_enrich_epoch.get(cid, 0.0)) >= 90.0:
+                    full_crop = full_frame[y1:y2, x1:x2]
+                    if full_crop.size > 0:
+                        self._staff_bank.enroll(
+                            name=dname,
+                            crop_bgr=full_crop,
+                            role=str(hit.get("role") or "personel"),
+                            timestamp=now_str,
+                        )
+                        self._last_body_enrich_epoch[cid] = ts
+            elif p_type == "guest":
+                tr.customer_profile_id = cid
+                tr.customer_label = f"{dname} (Misafir)"
+                setattr(tr, "is_regular_guest", True)
+            else:
+                tr.customer_profile_id = cid
+                tr.customer_label = dname
+
+        # Artık aktif olmayan iz önbelleğini temizle
+        alive_ids = {t.track_id for t in active_tracks}
+        for tid in list(self._face_matched_tracks.keys()):
+            if tid not in alive_ids:
+                self._face_matched_tracks.pop(tid, None)
 
     def enroll_staff_from_bgr(
         self,
@@ -1087,6 +1376,7 @@ class TapoGuardianEngine:
         name: str,
         jpeg_bytes: bytes,
         role: str = "personel",
+        staff_id: Optional[str] = None,
     ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         import cv2
         import numpy as np
@@ -1094,11 +1384,25 @@ class TapoGuardianEngine:
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if img is None:
             return False, "Geçersiz JPEG görseli.", None
-        return self.enroll_staff_from_bgr(name=name, crop_bgr=img, role=role)
+        return self.enroll_staff_from_bgr(name=name, crop_bgr=img, role=role, staff_id=staff_id)
 
     def delete_staff(self, staff_id: str) -> bool:
         with self._lock:
-            return self._staff_bank.delete(staff_id)
+            target_name = None
+            for p in self._staff_bank.list_public():
+                if p.get("id") == staff_id:
+                    target_name = p.get("name")
+                    break
+            deleted_body = self._staff_bank.delete(staff_id)
+            deleted_face = False
+            vault = self._get_face_vault()
+            if vault is not None:
+                deleted_face = bool(vault.revoke_and_delete(staff_id))
+                if not deleted_face and target_name:
+                    for fp in vault.list_profiles():
+                        if str(fp.get("display_name") or "").lower() == str(target_name).lower():
+                            deleted_face = bool(vault.revoke_and_delete(fp["customer_id"])) or deleted_face
+            return bool(deleted_body or deleted_face)
 
     def recalibrate_ptz(self) -> Dict[str, Any]:
         """Oynar başlıklı kamera yeni konuma getirildiğinde referans kareyi hemen günceller."""
@@ -2048,6 +2352,9 @@ class TapoGuardianEngine:
                         })
                         self._save_events()
             broom_cleaning_now = ts <= self._broom_detected_until
+
+            # 1.5) Şifreli yüz kasası (Birdal, Emirhan, Ömer, sohbet misafirleri) ile eşleştir & kütüphaneyi otomatik geliştir
+            self._match_faces_on_tracks(frame, tracker_res, ts, now_str)
 
             with self._lock:
                 # Sonradan çalışan veya süpürge tutan olarak tanınan izlerin yanlış müşteri girişini geri al!

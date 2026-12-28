@@ -347,6 +347,21 @@ function createMainWindow() {
     return { action: 'deny' };
   });
 
+  // Allow local PC webcam access (video only) solely for trusted local desktop origin
+  mainWindow.webContents.session.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    try {
+      const reqUrl = (details && details.requestingUrl) || (webContents && webContents.getURL()) || '';
+      const isTrusted = allowedOrigin && new URL(reqUrl).origin === allowedOrigin;
+      const types = (details && Array.isArray(details.mediaTypes)) ? details.mediaTypes : [];
+      const videoOnly = types.length === 0 || types.every((t) => t === 'video');
+      if (isTrusted && permission === 'media' && videoOnly) {
+        callback(true);
+        return;
+      }
+    } catch (_) {}
+    callback(false);
+  });
+
   mainWindow.once('ready-to-show', () => {
     if (savedBounds.isMaximized) mainWindow.maximize();
     if (settingsStore.get('startFullscreen')) mainWindow.setFullScreen(true);

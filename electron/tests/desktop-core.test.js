@@ -473,3 +473,75 @@ test('LocalDesktopServer serves cleaning-confirmations without throwing Referenc
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('sharedOfflineSessionsPath allows another Windows user offline PIN login with restricted perms and _fetchLogin retries primary once', async () => {
+  const dirA = makeTempDir('gm-user-a-');
+  const dirB = makeTempDir('gm-user-b-');
+  const sharedPath = path.join(dirA, 'shared-offline-sessions.json');
+  try {
+    const settingsA = new SettingsStore(dirA);
+    const settingsB = new SettingsStore(dirB);
+    const serverA = new LocalDesktopServer({
+      settingsStore: settingsA,
+      sharedOfflineSessionsPath: sharedPath
+    });
+    serverA._saveOfflinePinSession('4321', {
+      ok: true,
+      token: 'tok-shared-test',
+      role: 'patron',
+      actor_name: 'Birdal',
+      is_master: true,
+      permissions: ['pos:sell', 'users:manage', 'settings:manage']
+    });
+
+    // Simulate a second Windows profile with empty per-user SettingsStore
+    const serverB = new LocalDesktopServer({
+      settingsStore: settingsB,
+      sharedOfflineSessionsPath: sharedPath
+    });
+    const ok = serverB._verifyOfflinePin('4321');
+    assert.ok(ok);
+    assert.equal(ok.offline_auth, true);
+    assert.equal(ok.actor_name, 'Birdal');
+    assert.ok(ok.permissions.includes('pos:sell'));
+    assert.ok(!ok.permissions.includes('users:manage'));
+    assert.equal(serverB._verifyOfflinePin('9999'), null);
+
+    // Expire the mirrored entry and verify it is rejected
+    const expired = JSON.parse(fs.readFileSync(sharedPath, 'utf8'));
+    for (const entry of Object.values(expired)) {
+      entry.expiresAt = Date.now() - 1000;
+    }
+    fs.writeFileSync(sharedPath, JSON.stringify(expired), 'utf8');
+    assert.equal(serverB._verifyOfflinePin('4321'), null);
+
+    // Verify _fetchLogin retries primary once when both primary and backup return 503
+    const primary = 'https://stok-satis-takip-3g6s.onrender.com';
+    const backup = 'https://stok-satis-takip.onrender.com';
+    const calls = [];
+    let primaryHits = 0;
+    const retryServer = new LocalDesktopServer({
+      settingsStore: settingsA,
+      fetchImpl: async (url) => {
+        calls.push(url);
+        if (url.startsWith(primary)) {
+          primaryHits++;
+          return primaryHits === 1
+            ? new Response('{}', { status: 503 })
+            : Response.json({ ok: true, token: 'recovered-tok' });
+        }
+        return new Response('{}', { status: 503 });
+      }
+    });
+    const res = await retryServer._fetchLogin(primary, '/api/gate/verify', { method: 'POST', body: '{}' });
+    assert.equal(res.status, 200);
+    assert.deepEqual(calls, [
+      primary + '/api/gate/verify',
+      backup + '/api/gate/verify',
+      primary + '/api/gate/verify'
+    ]);
+  } finally {
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});

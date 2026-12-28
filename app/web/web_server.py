@@ -297,14 +297,39 @@ def robots_txt():
     return "User-agent: *\nDisallow: /\n", 200, {"Content-Type": "text/plain"}
 
 
+_health_init_lock = threading.Lock()
+_health_init_inflight = False
+
+
+def _kick_background_firebase_init() -> None:
+    global _health_init_inflight
+    with _health_init_lock:
+        if _health_init_inflight:
+            return
+        _health_init_inflight = True
+
+    def _run() -> None:
+        global _health_init_inflight
+        try:
+            if cloud_db.ensure_firebase() and not cloud_db._hydration_completed:
+                cloud_db.ensure_initial_hydration()
+        except Exception as exc:
+            logger.debug("Arka plan Firebase/hydration başlatma uyarısı: %s", exc)
+        finally:
+            with _health_init_lock:
+                _health_init_inflight = False
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 @app.route("/ping", methods=["GET", "HEAD"])
 @app.route("/health", methods=["GET", "HEAD"])
 def health_ping():
-    """Render.com uyku önleyici (keep-alive) ve hafif, güvenli sunucu/bulut sağlık kontrolü.
+    """Render.com uyku önleyici (keep-alive) ve hafif, bloklamayan sunucu sağlık kontrolü.
     Health ve ping istekleri kesinlikle bildirim oluşturmaz."""
-    has_fb = bool(cloud_db.ensure_firebase())
-    if has_fb and not cloud_db._hydration_completed:
-        threading.Thread(target=cloud_db.ensure_initial_hydration, daemon=True).start()
+    has_fb = bool(cloud_db.firestore_db is not None)
+    if not has_fb or not cloud_db._hydration_completed:
+        _kick_background_firebase_init()
     return jsonify({
         "ok": True,
         "status": "ok",

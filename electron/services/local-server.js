@@ -38,7 +38,7 @@ const OFFLINE_FORBIDDEN_PATTERNS = [
   { method: 'POST', pattern: /^\/api\/day\/reopen/i, reason: 'İnternet yokken kapanan gün yeniden açılamaz.' }
 ];
 
-const OFFLINE_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours max offline session validity
+const OFFLINE_SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days offline session validity
 
 function readRequestBody(req, maxBytes = 10 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
@@ -66,6 +66,7 @@ class LocalDesktopServer {
     this.wakeUpService = options.wakeUpService;
     this.syncWorker = options.syncWorker;
     this.hardwareManager = options.hardwareManager || null;
+    this.sharedOfflineSessionsPath = options.sharedOfflineSessionsPath || null;
     this.fetchImpl = options.fetchImpl || global.fetch;
     this.preferredPort = options.preferredPort || 18420;
     this.isDev = Boolean(options.isDev);
@@ -169,6 +170,30 @@ class LocalDesktopServer {
     res.end(data);
   }
 
+  _readSharedOfflineSessions() {
+    if (!this.sharedOfflineSessionsPath) return {};
+    try {
+      if (!fs.existsSync(this.sharedOfflineSessionsPath)) return {};
+      const parsed = JSON.parse(fs.readFileSync(this.sharedOfflineSessionsPath, 'utf8'));
+      return (parsed && typeof parsed === 'object') ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  _writeSharedOfflineSessions(sessions) {
+    if (!this.sharedOfflineSessionsPath) return;
+    try {
+      const dir = path.dirname(this.sharedOfflineSessionsPath);
+      fs.mkdirSync(dir, { recursive: true });
+      const tmp = `${this.sharedOfflineSessionsPath}.tmp.${process.pid}.${Date.now()}`;
+      fs.writeFileSync(tmp, JSON.stringify(sessions, null, 2), 'utf8');
+      fs.renameSync(tmp, this.sharedOfflineSessionsPath);
+    } catch (_) {
+      // Best-effort mirror across Windows profiles
+    }
+  }
+
   _saveOfflinePinSession(pin, respJson) {
     if (!pin || !respJson || !respJson.ok || !respJson.token) return;
     const salt = crypto.randomBytes(16).toString('hex');
@@ -179,7 +204,7 @@ class LocalDesktopServer {
       try { sessions = JSON.parse(existingRaw) || {}; } catch (_) { sessions = {}; }
     }
     const roleKey = `${respJson.role || 'calisan'}:${(respJson.actor_name || 'user').toLowerCase()}`;
-    sessions[roleKey] = {
+    const entry = {
       salt,
       pinHash,
       token: respJson.token,
@@ -190,36 +215,57 @@ class LocalDesktopServer {
       expiresAt: Date.now() + OFFLINE_SESSION_TTL_MS,
       savedAt: new Date().toISOString()
     };
+    sessions[roleKey] = entry;
     this.settingsStore.setSecret('offline_pin_sessions', JSON.stringify(sessions));
+
+    if (this.sharedOfflineSessionsPath) {
+      const shared = this._readSharedOfflineSessions();
+      shared[roleKey] = entry;
+      this._writeSharedOfflineSessions(shared);
+    }
   }
 
-  _verifyOfflinePin(pin) {
-    const raw = this.settingsStore.getSecret('offline_pin_sessions');
-    if (!raw) return null;
-    let sessions = {};
-    try { sessions = JSON.parse(raw) || {}; } catch (_) { return null; }
+  _matchOfflineSessionEntry(pin, sessions) {
+    if (!sessions || typeof sessions !== 'object') return null;
     const now = Date.now();
     for (const entry of Object.values(sessions)) {
       if (!entry || !entry.salt || !entry.pinHash) continue;
       if (Number(entry.expiresAt || 0) < now) continue;
-      const calc = crypto.scryptSync(String(pin), entry.salt, 32).toString('hex');
-      if (crypto.timingSafeEqual(Buffer.from(calc, 'hex'), Buffer.from(entry.pinHash, 'hex'))) {
-        // Offline permissions are strictly bounded (never allow admin user/role mutation offline)
-        const restrictedPerms = (entry.permissions || []).filter(
-          (p) => !['users:manage', 'settings:manage', 'day:reopen'].includes(p)
-        );
-        return {
-          ok: true,
-          offline_auth: true,
-          token: entry.token,
-          role: entry.role,
-          is_master: Boolean(entry.is_master),
-          actor_name: entry.actor_name,
-          permissions: restrictedPerms,
-          offline_expires_at: new Date(entry.expiresAt).toISOString(),
-          message: `Çevrimdışı oturum doğrulandı (${entry.actor_name}). Yetkiler çevrimdışı güvenlik sınırındadır.`
-        };
-      }
+      try {
+        const calc = crypto.scryptSync(String(pin), entry.salt, 32).toString('hex');
+        if (crypto.timingSafeEqual(Buffer.from(calc, 'hex'), Buffer.from(entry.pinHash, 'hex'))) {
+          // Offline permissions are strictly bounded (never allow admin user/role mutation offline)
+          const restrictedPerms = (entry.permissions || []).filter(
+            (p) => !['users:manage', 'settings:manage', 'day:reopen'].includes(p)
+          );
+          return {
+            ok: true,
+            offline_auth: true,
+            token: entry.token,
+            role: entry.role,
+            is_master: Boolean(entry.is_master),
+            actor_name: entry.actor_name,
+            permissions: restrictedPerms,
+            offline_expires_at: new Date(entry.expiresAt).toISOString(),
+            message: `Çevrimdışı oturum doğrulandı (${entry.actor_name}). Yetkiler çevrimdışı güvenlik sınırındadır.`
+          };
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  _verifyOfflinePin(pin) {
+    const raw = this.settingsStore.getSecret('offline_pin_sessions');
+    if (raw) {
+      try {
+        const hit = this._matchOfflineSessionEntry(pin, JSON.parse(raw) || {});
+        if (hit) return hit;
+      } catch (_) {}
+    }
+    if (this.sharedOfflineSessionsPath) {
+      const sharedHit = this._matchOfflineSessionEntry(pin, this._readSharedOfflineSessions());
+      if (sharedHit) return sharedHit;
     }
     return null;
   }
@@ -362,7 +408,7 @@ class LocalDesktopServer {
       this._sendJson(res, 503, {
         ok: false,
         offline_auth_unavailable: true,
-        message: 'Gallus giriş sunucularına ulaşılamadı. Bu cihazda kullanılabilecek çevrimdışı oturum da bulunamadı.'
+        message: 'Bulut giriş sunucusu (Render) yanıt vermedi (uyanıyor olabilir) ve bu PIN için kayıtlı çevrimdışı oturum bulunamadı. 30-60 sn bekleyip tekrar deneyin.'
       });
       return true;
     }
@@ -711,29 +757,49 @@ class LocalDesktopServer {
     if (!backup) return request(renderBase, 25000);
 
     const isDefaultPrimary = renderBase === 'https://stok-satis-takip-3g6s.onrender.com';
-    const primaryTimeout = isDefaultPrimary ? 15000 : 4500;
-    const backupTimeout = isDefaultPrimary ? 18000 : 20000;
+    const primaryTimeout = isDefaultPrimary ? 45000 : 4500;
+    const backupTimeout = isDefaultPrimary ? 8000 : 20000;
 
     let primary;
+    let primaryErr = null;
     try {
       primary = await request(renderBase, primaryTimeout);
       if (!UNAVAILABLE.has(primary.status)) return primary;
-    } catch (_) {
+    } catch (err) {
+      primaryErr = err;
       // Only a network failure or upstream outage permits a second login attempt.
     }
+    let backupRes = null;
+    let backupErr = null;
     try {
-      const response = await request(backup, backupTimeout);
-      if (response.ok) {
-        const login = await response.clone().json().catch(() => null);
+      backupRes = await request(backup, backupTimeout);
+      if (backupRes.ok) {
+        const login = await backupRes.clone().json().catch(() => null);
         if (login?.ok && (login.token || login.user?.auth_token)) {
           this.settingsStore.update({renderUrl: backup});
         }
+        return backupRes;
       }
-      return response;
+      if (!UNAVAILABLE.has(backupRes.status)) return backupRes;
     } catch (error) {
-      if (primary) return primary;
-      throw error;
+      backupErr = error;
     }
+
+    // If both primary and backup are temporarily unavailable (cold start), try primary once more (20s).
+    if (isDefaultPrimary) {
+      try {
+        const retryRes = await request(renderBase, 20000);
+        if (!UNAVAILABLE.has(retryRes.status)) return retryRes;
+        return retryRes;
+      } catch (retryErr) {
+        if (primary) return primary;
+        if (backupRes) return backupRes;
+        throw retryErr || backupErr || primaryErr;
+      }
+    }
+    if (backupRes) return backupRes;
+    if (primary) return primary;
+    throw backupErr || primaryErr;
   }
 
   async _handleApiProxy(req, res, parsedUrl) {

@@ -514,6 +514,9 @@ async function bootstrap() {
     wakeUpService,
     syncWorker,
     hardwareManager,
+    sharedOfflineSessionsPath: process.platform === 'win32'
+      ? path.join(process.env.PROGRAMDATA || 'C:\\ProgramData', 'Gallus Mama POS', 'shared-offline-sessions.json')
+      : null,
     isDev: !app.isPackaged
   });
   serverRef = localServer;
@@ -572,7 +575,7 @@ async function bootstrap() {
       }
     });
   } catch (_) {}
-  wakeUpService.wake('app_start').catch(() => {});
+  wakeUpService.wake('app_start', { maxRetries: 4, timeoutMs: 30000 }).catch(() => {});
   wakeUpService.startHeartbeat();
   syncWorker.start(30000);
 }

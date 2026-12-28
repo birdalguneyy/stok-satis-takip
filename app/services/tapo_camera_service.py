@@ -2684,24 +2684,38 @@ class TapoGuardianEngine:
         alerts = self.evaluate_pending_pickups(now_epoch=ts)
         recording_tracks = tracker_res["active_tracks"]
         if self.desktop_recording:
-            if 0.008 <= global_motion_ratio <= 0.45 and (
-                self._recording_people_checked is None or ts - self._recording_people_checked >= 0.65
-            ):
-                if self._recording_person_detector is None:
-                    self._recording_person_detector = cv2.HOGDescriptor()
-                    self._recording_person_detector.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
-                sample = cv2.resize(small, (480, 270))
-                boxes, weights = self._recording_person_detector.detectMultiScale(
-                    sample, winStride=(8, 8), padding=(8, 8), scale=1.08,
-                )
-                self._recording_people = [
-                    tuple(round(int(coordinate) / 1.5) for coordinate in box)
-                    for box, confidence in zip(boxes, weights) if float(confidence) >= 0.42
+            if self._recording_person_detector is None:
+                if hasattr(cv2, "HOGDescriptor") and hasattr(cv2, "HOGDescriptor_getDefaultPeopleDetector"):
+                    hog = cv2.HOGDescriptor()
+                    hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+                    self._recording_person_detector = hog
+                else:
+                    # OpenCV 5.x removed legacy HOGDescriptor; use PersonAndBagTracker confirmed tracks directly.
+                    self._recording_person_detector = False
+            if self._recording_person_detector:
+                if 0.008 <= global_motion_ratio <= 0.45 and (
+                    self._recording_people_checked is None or ts - self._recording_people_checked >= 0.65
+                ):
+                    sample = cv2.resize(small, (480, 270))
+                    boxes, weights = self._recording_person_detector.detectMultiScale(
+                        sample, winStride=(8, 8), padding=(8, 8), scale=1.08,
+                    )
+                    self._recording_people = [
+                        tuple(round(int(coordinate) / 1.5) for coordinate in box)
+                        for box, confidence in zip(boxes, weights) if float(confidence) >= 0.42
+                    ]
+                    self._recording_people_checked = ts
+                if self._recording_people_checked is None or ts - self._recording_people_checked > 1.25:
+                    self._recording_people = []
+                recording_tracks = recording_person_tracks(recording_tracks, self._recording_people, ts)
+            else:
+                recording_tracks = [
+                    tr for tr in recording_tracks
+                    if tr.last_side == "inside"
+                    and (ts - tr.last_seen_epoch) <= 0.6
+                    and (ts - tr.first_seen_epoch) >= 0.6
+                    and tr.box[2] >= 14 and tr.box[3] >= 28
                 ]
-                self._recording_people_checked = ts
-            if self._recording_people_checked is None or ts - self._recording_people_checked > 1.25:
-                self._recording_people = []
-            recording_tracks = recording_person_tracks(recording_tracks, self._recording_people, ts)
 
         person_motion = False
         for track in recording_tracks:
@@ -2850,6 +2864,9 @@ class TapoGuardianEngine:
                     writer.write(image)
         except OSError:
             self._last_error = "E: diski kamera kaydı için kullanılamıyor."
+        except Exception as exc:
+            logger.exception("Desktop kamera hareket kaydı döngüsünde hata: %s", exc)
+            self._last_error = f"Kamera analiz hatası: {exc}"
         finally:
             finish()
 

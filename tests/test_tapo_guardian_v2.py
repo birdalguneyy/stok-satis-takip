@@ -499,3 +499,16 @@ class DesktopMotionRecordingTests(unittest.TestCase):
         summary = det.get_cleaning_summary()
         self.assertTrue(summary["cleaning_verified"]["floor"])
         self.assertEqual(summary["last_cleaned_at"]["floor"], "2026-12-28 18:40:00")
+
+    def test_v138_desktop_recording_process_frame_compatible_with_opencv5(self):
+        """OpenCV 5.x removed cv2.HOGDescriptor; desktop_recording must never crash with AttributeError."""
+        with tempfile.TemporaryDirectory() as td:
+            eng = TapoGuardianEngine(storage_dir=Path(td), desktop_recording=False)
+            eng.desktop_recording = True  # Test desktop_recording branch without requiring E: drive
+            bg = np.full((360, 640, 3), 80, dtype=np.uint8)
+            eng.process_bgr_frame(bg, now_epoch=100.0)
+            fg = bg.copy()
+            fg[90:300, 120:220] = (210, 140, 60)
+            res = eng.process_bgr_frame(fg, now_epoch=101.0)
+            self.assertIn("motion_for_recording", res)
+            self.assertIn("cleaning_detected", res)

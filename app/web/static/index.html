@@ -13069,13 +13069,30 @@
       }, 500);
     }
 
+    let gatePinSubmitting = false;
+
     async function submitGatePin() {
+      if (gatePinSubmitting) return;
+      gatePinSubmitting = true;
+      const errEl = document.getElementById('gate-pin-error');
+      const wakeTimer = setTimeout(() => {
+        if (errEl) {
+          errEl.style.color = '#F59E0B';
+          errEl.innerText = '⏳ Bulut sunucusu uyanıyor, lütfen bekleyin...';
+          errEl.style.display = 'block';
+        }
+      }, 2500);
       try {
         const res = await fetch('/api/gate/verify', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ pin: gatePinCurrent })
         });
+        clearTimeout(wakeTimer);
+        if (errEl) {
+          errEl.style.color = '';
+          errEl.style.display = 'none';
+        }
         let json = null;
         try { json = await res.json(); } catch (_) { json = null; }
         if (res.ok && json && json.ok) {
@@ -13107,7 +13124,12 @@
           showGateError((json && json.message) || fallbackMsg);
         }
       } catch (err) {
+        clearTimeout(wakeTimer);
+        if (errEl) errEl.style.color = '';
         showGateError("Bağlantı hatası! Lütfen tekrar deneyiniz.");
+      } finally {
+        clearTimeout(wakeTimer);
+        gatePinSubmitting = false;
       }
     }
 

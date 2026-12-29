@@ -19,6 +19,43 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 
+def _grant_windows_users_modify(target: Path) -> None:
+    """Windows'ta tüm yerel kullanıcıların ortak klasöre/SQLite dosyasına yazabilmesi için Modify izni verir."""
+    if os.name != "nt":
+        return
+    try:
+        import subprocess
+
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(
+            ["icacls", str(target), "/grant", "*S-1-5-32-545:(OI)(CI)M", "/T", "/C", "/Q"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            creationflags=flags,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def _is_sqlite_dir_writable(target: Path) -> bool:
+    """Klasörün ve mevcut stok_satis.db (-wal/-shm) dosyalarının gerçekten yazılabilir olduğunu doğrular."""
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        probe = target / ".write_probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        for fname in ("stok_satis.db", "stok_satis.db-wal", "stok_satis.db-shm"):
+            fp = target / fname
+            if fp.exists():
+                with fp.open("r+b"):
+                    pass
+        return True
+    except OSError:
+        return False
+
+
 def _resolve_shared_data_dir(explicit: str = "") -> Path:
     if explicit and explicit.strip():
         target = Path(explicit.strip()).resolve()
@@ -27,14 +64,14 @@ def _resolve_shared_data_dir(explicit: str = "") -> Path:
     program_data = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "Gallus Mama POS" / "local_backend_data"
     try:
         program_data.mkdir(parents=True, exist_ok=True)
-        probe = program_data / ".write_probe"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink(missing_ok=True)
-        return program_data
+        _grant_windows_users_modify(program_data.parent)
+        if _is_sqlite_dir_writable(program_data):
+            return program_data
     except OSError:
-        fallback = Path(os.environ.get("APPDATA", str(Path.home()))) / "Gallus Mama POS" / "local_backend_data"
-        fallback.mkdir(parents=True, exist_ok=True)
-        return fallback
+        pass
+    fallback = Path(os.environ.get("APPDATA", str(Path.home()))) / "Gallus Mama POS" / "local_backend_data"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
 
 
 def _is_port_in_use(host: str, port: int) -> bool:
@@ -83,6 +120,8 @@ def main() -> None:
         has_firebase = bool(cloud_db.ensure_firebase())
     except Exception:
         has_firebase = False
+
+    _grant_windows_users_modify(data_dir)
 
     if has_firebase:
         def _hydrate() -> None:

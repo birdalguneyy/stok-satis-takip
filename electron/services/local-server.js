@@ -184,13 +184,18 @@ class LocalDesktopServer {
 
   _writeSharedOfflineSessions(sessions) {
     if (!this.sharedOfflineSessionsPath) return;
+    let tmp = null;
     try {
       const dir = path.dirname(this.sharedOfflineSessionsPath);
       fs.mkdirSync(dir, { recursive: true });
-      const tmp = `${this.sharedOfflineSessionsPath}.tmp.${process.pid}.${Date.now()}`;
+      tmp = `${this.sharedOfflineSessionsPath}.tmp.${process.pid}.${Date.now()}`;
       fs.writeFileSync(tmp, JSON.stringify(sessions, null, 2), 'utf8');
       fs.renameSync(tmp, this.sharedOfflineSessionsPath);
+      tmp = null;
     } catch (_) {
+      if (tmp) {
+        try { fs.unlinkSync(tmp); } catch (__) {}
+      }
       // Best-effort mirror across Windows profiles
     }
   }

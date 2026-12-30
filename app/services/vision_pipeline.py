@@ -1233,6 +1233,7 @@ def analyze_cleaning_tool_near_person(
     *,
     lower_motion_xs: Optional[List[float]] = None,
     mid_motion_xs: Optional[List[float]] = None,
+    stationary_person: bool = True,
 ) -> Dict[str, Any]:
     """Kişinin yanında süpürge, paspas, elektrikli süpürge veya silme hareketi olup olmadığını çoklu ipucu ile tespit eder.
 
@@ -1271,14 +1272,14 @@ def analyze_cleaning_tool_near_person(
     else:
         edges_masked = edges
 
-    # İpucu 1: Uzun saplı süpürge / paspas çizgisi + uç başlık
+    # İpucu 1: Uzun saplı süpürge / paspas çizgisi + gerçek yatay başlık kenarı
     lines = cv2.HoughLinesP(
         edges_masked,
         rho=1,
         theta=np.pi / 180.0,
-        threshold=20,
-        minLineLength=max(26, int(ph * 0.36)),
-        maxLineGap=10,
+        threshold=26,
+        minLineLength=max(30, int(ph * 0.44)),
+        maxLineGap=8,
     )
     if lines is not None:
         segments = np.reshape(lines, (-1, 4))
@@ -1287,7 +1288,7 @@ def analyze_cleaning_tool_near_person(
             dx, dy = abs(lower[0] - upper[0]), lower[1] - upper[1]
             length = math.hypot(dx, dy)
             angle = math.degrees(math.atan2(dy, max(1, dx)))
-            if length < max(26, ph * 0.42) or not 16 <= angle <= 82:
+            if length < max(30, ph * 0.44) or not 20 <= angle <= 76:
                 continue
             grip_x, grip_y = x1 + upper[0], y1 + upper[1]
             tip_x, tip_y = x1 + lower[0], y1 + lower[1]
@@ -1295,8 +1296,20 @@ def analyze_cleaning_tool_near_person(
                 continue
             if tip_y < py + ph * 0.68:
                 continue
-            if px + pw * 0.25 <= tip_x <= px + pw * 0.75 and length < ph * 0.60:
+            # Bacak/gövde ortasındaki dikey kıyafet kenarlarını süpürge sapı sanma
+            if px + pw * 0.18 <= tip_x <= px + pw * 0.82 and length < ph * 0.65:
                 continue
+
+            # Statik raf/kapı çizgilerini elemek için sap boyunca yeterli hareketli piksel olmalı
+            if roi_fg is not None:
+                n_pts = 10
+                xs = np.linspace(upper[0], lower[0], n_pts).astype(int)
+                ys = np.linspace(upper[1], lower[1], n_pts).astype(int)
+                xs = np.clip(xs, 0, roi_fg.shape[1] - 1)
+                ys = np.clip(ys, 0, roi_fg.shape[0] - 1)
+                fg_ratio = float(np.mean(roi_fg[ys, xs] > 0))
+                if fg_ratio < 0.35:
+                    continue
 
             radius = max(8, round(pw * 0.34))
             head_edges = edges_masked[
@@ -1307,30 +1320,20 @@ def analyze_cleaning_tool_near_person(
                 head_edges.size > 0
                 and int(np.count_nonzero(head_edges, axis=1).max()) >= max(8, round(pw * 0.24))
             )
-            has_floor_fg = False
-            if roi_fg is not None:
-                fg_band = roi_fg[
-                    max(0, lower[1] - 6):lower[1] + 10,
-                    max(0, lower[0] - radius):lower[0] + radius + 1,
-                ]
-                if fg_band.size > 0 and float(np.mean(fg_band > 0)) >= 0.28:
-                    has_floor_fg = True
-
-            if has_head_edges or has_floor_fg:
-                tool_name = "mop" if has_floor_fg and not has_head_edges else "broom"
+            if has_head_edges:
                 conf = min(0.98, 0.72 + (length / max(1.0, float(ph))) * 0.22)
-                return {"detected": True, "tool_type": tool_name, "confidence": round(conf, 2)}
+                return {"detected": True, "tool_type": "broom", "confidence": round(conf, 2)}
 
-    # İpucu 2: Zemin seviyesinde ileri-geri süpürme / paspas salınımı + yatay zemin aparatı
-    if lower_motion_xs and len(lower_motion_xs) >= 5:
-        osc, span = _count_oscillations(lower_motion_xs, min_step=max(2.5, pw * 0.06))
-        if osc >= 2 and span >= max(10.0, pw * 0.26):
+    # İpucu 2: Zemin seviyesinde ileri-geri süpürme / paspas salınımı (yalnızca kişi yürüyüp geçmiyorsa)
+    if stationary_person and lower_motion_xs and len(lower_motion_xs) >= 5:
+        osc, span = _count_oscillations(lower_motion_xs, min_step=max(3.0, pw * 0.08))
+        if osc >= 2 and span >= max(10.0, pw * 0.28):
             return {"detected": True, "tool_type": "sweeping_motion", "confidence": min(0.90, 0.62 + osc * 0.08)}
 
     # İpucu 3: Masa/tezgah seviyesinde tekrarlı silme hareketi
-    if mid_motion_xs and len(mid_motion_xs) >= 6:
-        osc_m, span_m = _count_oscillations(mid_motion_xs, min_step=max(2.5, pw * 0.06))
-        if osc_m >= 3 and span_m >= max(10.0, pw * 0.24):
+    if stationary_person and mid_motion_xs and len(mid_motion_xs) >= 6:
+        osc_m, span_m = _count_oscillations(mid_motion_xs, min_step=max(3.0, pw * 0.08))
+        if osc_m >= 3 and span_m >= max(10.0, pw * 0.26):
             return {"detected": True, "tool_type": "wiping", "confidence": min(0.86, 0.58 + osc_m * 0.07)}
 
     return {"detected": False, "tool_type": None, "confidence": 0.0}
@@ -1723,19 +1726,22 @@ class PersonAndBagTracker:
                 tr.staff_name = match["name"]
                 tr.staff_score = score
 
-        # Süpürge / paspas / silme (temizlik aracı) kontrolü -> temizlik yapan kişide yanlış alarmı engelle ve temizlik olarak kaydet!
+        # Süpürge / paspas / silme (temizlik aracı) kontrolü -> yürüyen müşterilerde yanlış pozitif üretme!
+        walk_speed = math.hypot(tr.velocity[0], tr.velocity[1])
+        is_stationary = walk_speed < max(6.0, bw * 0.14)
         clean_probe = analyze_cleaning_tool_near_person(
             frame_bgr, fg_mask, box,
-            lower_motion_xs=tr.lower_motion_xs,
-            mid_motion_xs=tr.mid_motion_xs,
+            lower_motion_xs=tr.lower_motion_xs if is_stationary else None,
+            mid_motion_xs=tr.mid_motion_xs if is_stationary else None,
+            stationary_person=is_stationary,
         )
         if clean_probe["detected"]:
-            tr.broom_frames = min(8, tr.broom_frames + 2)
+            tr.broom_frames = min(10, tr.broom_frames + 1)
             tr.cleaning_tool_type = clean_probe["tool_type"]
             tr.cleaning_confidence = max(tr.cleaning_confidence, float(clean_probe["confidence"]))
         else:
-            tr.broom_frames = max(0, tr.broom_frames - 1)
-        tr.holding_broom = tr.broom_frames >= 3
+            tr.broom_frames = max(0, tr.broom_frames - 2)
+        tr.holding_broom = tr.broom_frames >= 5
         if tr.holding_broom:
             tr.suspicion_score = 0.0
             tr.suspicion_reasons.clear()

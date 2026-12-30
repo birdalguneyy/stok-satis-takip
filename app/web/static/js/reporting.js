@@ -156,7 +156,7 @@
   body.setAttribute("aria-live", "polite");
   dialog.setAttribute("aria-label", "İşlem detayları");
   dialog.append(button("Paneli kapat", () => dialog.close()), detailBody);
-  header.append(el("h2", "Satış Raporları"), exports);
+  header.append(el("h2", "Hesap Kitap"), exports);
   for (const [key, label] of Object.entries(tabs)) nav.append(button(label, () => open(key)));
   const preset = select({today: "Bugün", yesterday: "Dün", this_week: "Bu hafta", last_week: "Geçen hafta",
     this_month: "Bu ay", last_month: "Geçen ay", last_30_days: "Son 30 gün", all: "Tüm zamanlar", custom: "Özel aralık"}, state.preset);
@@ -284,8 +284,210 @@
     return [...buckets.values()];
   }
 
+  async function buildHesapKitapWorkspace() {
+    const todayStr = dayNow();
+    const fetchJsonSafe = async (url) => {
+      try {
+        const r = await fetchWithAuth(url, { cache: "no-store" });
+        if (!r.ok) return null;
+        return await r.json();
+      } catch (_) { return null; }
+    };
+    const [salesData, cashSum, vaultData] = await Promise.all([
+      request("ledger", { preset: field.start?.value ? "custom" : "today", tx_type: "sale", page: 1, page_size: 150, sort: "ts", direction: "desc" }).catch(() => ({ rows: [] })),
+      fetchJsonSafe(`/api/cash-day/summary?business_date=${encodeURIComponent(todayStr)}`),
+      fetchJsonSafe(`/api/cash-day/lower-drawer`),
+    ]);
+
+    const wrap = el("div", null, "hk-workspace");
+    // --- LEFT: Expandable Single-Line Daily Sales + Bottom Totals Bar ---
+    const leftCard = el("section", null, "report-panel hk-sales-card");
+    const leftHead = el("div", null, "hk-card-head");
+    leftHead.append(el("h3", "🧾 Günlük Satışlar (Tek Satır · Detay için tıklayın)"));
+    leftCard.append(leftHead);
+
+    const salesRows = (salesData.rows || []).filter((r) => !r.is_cancelled && r.status !== "cancelled");
+    const listWrap = el("div", null, "hk-sales-list");
+
+    let posTotal = 0, cashTotal = 0, creditTotal = 0, ibanTotal = 0, grandTotal = 0;
+    const payLabel = (m) => ({ nakit: "💵 Nakit", kart: "💳 POS", veresiye: "📒 Veresiye", havale: "🏦 IBAN" })[String(m || "").toLowerCase()] || (m || "—");
+
+    if (!salesRows.length) {
+      listWrap.append(el("p", "Bugün henüz kayıtlı satış yok.", "report-muted hk-empty"));
+    } else {
+      for (const row of salesRows) {
+        const amt = Number(row.amount || row.total_amount || 0);
+        const pm = String(row.payment_method || "").toLowerCase();
+        grandTotal += amt;
+        if (pm === "kart") posTotal += amt;
+        else if (pm === "nakit") cashTotal += amt;
+        else if (pm === "veresiye") creditTotal += amt;
+        else if (pm === "havale") ibanTotal += amt;
+
+        const itemBox = el("div", null, "hk-sale-row-wrap");
+        const line = button("", async () => {
+          const isOpen = itemBox.classList.toggle("open");
+          chev.textContent = isOpen ? "▴" : "▾";
+          if (!isOpen || detailSlot.dataset.loaded === "1") return;
+          detailSlot.textContent = "Detay yükleniyor...";
+          try {
+            const detRes = await fetchWithAuth(`/api/reporting/detail/sale/${encodeURIComponent(row.entity_id || row.id)}`, { cache: "no-store" });
+            const det = await detRes.json();
+            detailSlot.dataset.loaded = "1";
+            detailSlot.replaceChildren();
+            const dObj = det.sale || det.detail || det;
+            const items = det.items || dObj.items || [];
+            if (items.length) {
+              const ul = el("ul", null, "hk-detail-items");
+              for (const it of items) {
+                ul.append(el("li", `${it.product_name || it.name || "Ürün"} — ${num(it.quantity)} ${it.unit || "adet"} × ${money(it.unit_price)} = ${money(it.subtotal)}`));
+              }
+              detailSlot.append(ul);
+            }
+            const meta = el("div", null, "hk-detail-meta");
+            const metaParts = [];
+            const custTxt = dObj.customer_name || row.customer || row.customer_name;
+            const staffTxt = dObj.created_by || row.staff || dObj.actor || row.actor;
+            const noteTxt = dObj.note || row.note;
+            if (custTxt) metaParts.push(`Müşteri: ${custTxt}`);
+            if (staffTxt) metaParts.push(`Kasiyer: ${staffTxt}`);
+            if (noteTxt) metaParts.push(`Not: ${noteTxt}`);
+            meta.textContent = metaParts.join(" · ") || "Fiş detayı görüntülendi.";
+            const printBtn = button("🖨️ Yazdır", (ev) => {
+              ev.stopPropagation();
+              if (typeof window.printReceiptSmart === "function") {
+                window.printReceiptSmart({
+                  id: row.entity_id || row.id,
+                  receipt_no: row.receipt_no || dObj.receipt_no,
+                  sold_at: row.ts || dObj.sold_at,
+                  payment_method: row.payment_method,
+                  customer_name: custTxt,
+                  note: noteTxt,
+                  total_amount: amt,
+                  items,
+                }, { force: true });
+              }
+            }, "hk-mini-btn");
+            detailSlot.append(meta, printBtn);
+          } catch (_) {
+            detailSlot.textContent = "Detay yüklenemedi.";
+          }
+        }, "hk-sale-line");
+
+        const hhmm = String(row.ts || "").replace("T", " ").slice(11, 16) || "—";
+        const rcpt = row.receipt_no ? `#${row.receipt_no}` : `#${row.entity_id || row.id || "-"}`;
+        const summary = String(row.product_summary || row.summary || row.title || "Satış");
+        const chev = el("span", "▾", "hk-chev");
+
+        line.append(
+          el("span", hhmm, "hk-col-time"),
+          el("span", rcpt, "hk-col-rcpt"),
+          el("span", payLabel(pm), "hk-col-pay"),
+          el("span", summary, "hk-col-sum"),
+          el("strong", money(amt), "hk-col-amt"),
+          chev
+        );
+        const detailSlot = el("div", null, "hk-sale-detail");
+        itemBox.append(line, detailSlot);
+        listWrap.append(itemBox);
+      }
+    }
+    leftCard.append(listWrap);
+
+    // Bottom totals bar: POS, Nakit, (Veresiye/IBAN if >0), Toplam
+    const totalsBar = el("div", null, "hk-totals-bar");
+    const addTot = (label, val, cls = "") => {
+      const box = el("div", null, `hk-tot-box ${cls}`);
+      box.append(el("small", label), el("strong", money(val)));
+      totalsBar.append(box);
+    };
+    addTot("💳 POS", posTotal, "hk-tot-pos");
+    addTot("💵 Nakit", cashTotal, "hk-tot-cash");
+    if (creditTotal > 0.005) addTot("📒 Veresiye", creditTotal);
+    if (ibanTotal > 0.005) addTot("🏦 IBAN", ibanTotal);
+    addTot("🧾 Toplam Satış", grandTotal, "hk-tot-grand");
+    leftCard.append(totalsBar);
+
+    // --- RIGHT: Öğle Sonu, Gün Sonu, Alt Çekmece & Kasa Kontrolü ---
+    const rightCol = el("div", null, "hk-right-col");
+
+    const cs = cashSum || {};
+    const midday = cs.midday || {};
+    const dayObj = cs.day || {};
+    const vaultBal = Number(vaultData?.balance ?? cs.lower_drawer_vault_balance ?? cs.total_lower_drawer_cash ?? 0);
+    const todayLowerIn = Number(cs.total_lower_drawer_cash ?? vaultData?.today_transferred ?? 0);
+    const todayLowerOut = Number(cs.lower_drawer_patron_withdrawals ?? vaultData?.today_patron_withdrawals ?? 0);
+    const upperCash = Number(cs.expected_cash ?? vaultData?.upper_drawer_cash ?? 0);
+
+    // Öğle Sonu card
+    const middayCard = el("section", null, "report-panel hk-side-card");
+    const mdDone = String(midday.status || dayObj.midday_status || "").toLowerCase() === "completed";
+    middayCard.append(
+      el("h3", "☀️ Öğle Sonu Raporu"),
+      defs([
+        ["Durum", mdDone ? "✅ Tamamlandı" : "⏳ Bekliyor"],
+        ["Alt Çekmece", money(Number(dayObj.midday_lower_drawer_cash || 0))],
+        ["Üst Çekmece", money(Number(dayObj.midday_upper_drawer_cash || 0))],
+        ["Fark", dayObj.midday_cash_diff != null ? money(Number(dayObj.midday_cash_diff)) : "—"],
+      ]),
+      button(mdDone ? "Öğle Raporunu Gör" : "☀️ Öğle Sonu Al", () => {
+        if (typeof window.openMiddayCloseModal === "function") window.openMiddayCloseModal();
+        else drill({}, "shifts");
+      }, "report-primary hk-full-btn")
+    );
+
+    // Gün Sonu card
+    const dayEndCard = el("section", null, "report-panel hk-side-card");
+    const dayClosed = Boolean(cs.is_closed);
+    dayEndCard.append(
+      el("h3", "🌙 Gün Sonu Raporu"),
+      defs([
+        ["Durum", dayClosed ? "🔒 Kapalı" : (cs.is_open ? "🟢 Açık" : "⚪ Açılmadı")],
+        ["Beklenen Kasa", money(upperCash)],
+        ["Beyan / Sayılan", dayObj.counted_cash != null ? money(Number(dayObj.counted_cash)) : "—"],
+        ["Fark", dayObj.cash_diff != null ? money(Number(dayObj.cash_diff)) : "—"],
+      ]),
+      button(dayClosed ? "Gün Sonu Raporları" : "📊 Gün Sonu Al", () => {
+        if (!dayClosed && typeof window.openDayCloseModal === "function") window.openDayCloseModal(false);
+        else drill({}, "shifts");
+      }, "hk-full-btn")
+    );
+
+    // Alt Çekmece & Kasa Kontrolü card (persistent balance memory!)
+    const vaultCard = el("section", null, "report-panel hk-side-card hk-vault-card");
+    const vaultHero = el("div", null, "hk-vault-hero");
+    vaultHero.append(el("small", "ALT ÇEKMECE HAFIZASI (BÜTÜN PARA)"), el("strong", money(vaultBal)));
+    const vaultActions = el("div", null, "hk-vault-actions");
+    vaultActions.append(
+      button("⬇️ Bütün Parayı Alt Çekmeceye Al", () => {
+        if (typeof window.openDrawerLimitTransferModal === "function") window.openDrawerLimitTransferModal();
+        else if (typeof window.openMiddayCloseModal === "function") window.openMiddayCloseModal();
+      }, "hk-btn-green hk-full-btn"),
+      button("💸 Alt Çekmeceden Para Aldı", () => {
+        if (typeof window.openPatronQuickWithdrawModal === "function") window.openPatronQuickWithdrawModal("lower");
+      }, "hk-btn-purple hk-full-btn"),
+      button("💵 Üst Çekmeceden Para Aldı", () => {
+        if (typeof window.openPatronQuickWithdrawModal === "function") window.openPatronQuickWithdrawModal("upper");
+      }, "hk-full-btn")
+    );
+    vaultCard.append(
+      el("h3", "⬇️ Alt Çekmece & Kasa Kontrolü"),
+      vaultHero,
+      defs([
+        ["Üst Çekmece (Kasa)", money(upperCash)],
+        ["Bugün Alınan (Bütün)", money(todayLowerIn)],
+        ["Patron Alt Çekmeceden", money(todayLowerOut)],
+      ]),
+      vaultActions
+    );
+
+    rightCol.append(vaultCard, middayCard, dayEndCard);
+    wrap.append(leftCard, rightCol);
+    return wrap;
+  }
+
   async function overview() {
-    const [data, charts] = await Promise.all([request("overview"), request("charts")]);
+    const [data, charts, hkWorkspace] = await Promise.all([request("overview"), request("charts"), buildHesapKitapWorkspace()]);
     const kpis = el("div", null, "report-kpis");
     const destinations = {
       cash_sales: {payment_method: "nakit", tx_type: "sale"}, pos_sales: {payment_method: "kart", tx_type: "sale"},
@@ -359,7 +561,7 @@
       const target = {shift: "shifts", product: "products", cash: "cash", audit: "staff"}[alert.entity] || "ledger";
       drill(alert.date ? {preset: "custom", start: alert.date, end: alert.date} : {}, target);
     }, "report-alert"));
-    return [kpis, ...(data.alerts.length ? [panel("Uyarılar", alerts)] : []), grid];
+    return [hkWorkspace, kpis, ...(data.alerts.length ? [panel("Uyarılar", alerts)] : []), grid];
   }
 
   function optionsRow(...nodes) {

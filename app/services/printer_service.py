@@ -4,6 +4,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
@@ -33,6 +34,91 @@ PAPER_DOTS = {
 }
 
 _PRINT_LOCK = threading.Lock()
+_RECENT_PRINTED_KEYS: Dict[str, float] = {}
+_PRINT_DEDUPE_TTL_SEC = 25.0
+
+
+def _sale_print_dedupe_key(sale_data: Dict[str, Any]) -> str:
+    receipt_no = str(sale_data.get("receipt_no") or "").strip()
+    sale_id = str(sale_data.get("sale_id") or sale_data.get("id") or "").strip()
+    if sale_id and sale_id != "TEST":
+        return f"sale:{sale_id}"
+    if receipt_no:
+        return f"rcpt:{receipt_no}"
+    return ""
+
+
+def _ascii_tr(text: str) -> str:
+    table = str.maketrans("çÇğĞıİöÖşŞüÜ₺—–·", "cCgGiIoOsSuU --.")
+    return str(text or "").translate(table).encode("ascii", errors="replace").decode("ascii")
+
+
+def _pad_lr(left: str, right: str, width: int = 48) -> str:
+    l_txt = _ascii_tr(left)
+    r_txt = _ascii_tr(right)
+    if len(l_txt) + len(r_txt) + 1 > width:
+        l_txt = l_txt[: max(1, width - len(r_txt) - 1)]
+    gap = max(1, width - len(l_txt) - len(r_txt))
+    return f"{l_txt}{' ' * gap}{r_txt}"
+
+
+def build_fast_escpos_sale_bytes(
+    sale_data: Dict[str, Any],
+    store_name: str = "SIPARIS BILGI FISI",
+    paper_width_mm: int = 80,
+    auto_cut: bool = True,
+) -> bytes:
+    """USB termal yazıcıların takılmaması için hafif ve anında yazdırılan ESC/POS metin akışı."""
+    width = 32 if int(paper_width_mm or 80) <= 58 else 48
+    sep = "-" * width
+    out = bytearray()
+    out.extend(b"\x1b@")       # Initialize
+    out.extend(b"\x1bt\x00")   # Code page PC437 (ASCII safe)
+    out.extend(b"\x1b3\x1e")   # Line spacing
+
+    out.extend(b"\x1ba\x01\x1bE\x01\x1d!\x01")
+    out.extend((_ascii_tr(store_name or "SIPARIS BILGI FISI") + "\n").encode("ascii"))
+    out.extend(b"\x1d!\x00\x1bE\x00")
+    out.extend(b"SIPARIS BILGI FISI (MALI DEGERI YOKTUR)\n")
+    out.extend((sep + "\n").encode("ascii"))
+
+    out.extend(b"\x1ba\x00")
+    rcpt = str(sale_data.get("receipt_no") or sale_data.get("sale_id") or sale_data.get("id") or "-")
+    sold_at = _fmt_datetime(sale_data.get("sold_at"))
+    is_ver = _is_veresiye_sale(sale_data)
+    ch_lbl = _channel_label(sale_data.get("channel"), is_veresiye=is_ver, payment_method=sale_data.get("payment_method"))
+    out.extend((_pad_lr(f"Fis No: {rcpt}", sold_at, width) + "\n").encode("ascii"))
+    out.extend((_pad_lr("Odeme:", ch_lbl, width) + "\n").encode("ascii"))
+    cust = str(sale_data.get("customer_name") or "").strip()
+    if cust:
+        out.extend((f"Musteri: {_ascii_tr(cust)}\n").encode("ascii"))
+    out.extend((sep + "\n").encode("ascii"))
+
+    items = sale_data.get("items") or []
+    for item in items:
+        name = _ascii_tr(str(item.get("product_name") or item.get("name") or "Urun"))
+        qty = float(item.get("quantity") or 1)
+        unit = _ascii_tr(str(item.get("unit") or "adet"))
+        price = float(item.get("unit_price") or 0)
+        subtotal = float(item.get("subtotal") or (qty * price))
+        out.extend((name[:width] + "\n").encode("ascii"))
+        detail = f"  {_fmt_qty(qty)} {unit} x {_fmt_money(price)}"
+        out.extend((_pad_lr(detail, f"{_fmt_money(subtotal).replace(chr(8378), str()).strip()} TL", width) + "\n").encode("ascii"))
+
+    out.extend((sep + "\n").encode("ascii"))
+    total = float(sale_data.get("total_amount") or 0)
+    out.extend(b"\x1bE\x01\x1d!\x01")
+    out.extend((_pad_lr("TOPLAM", f"{_fmt_money(total).replace(chr(8378), str()).strip()} TL", width) + "\n").encode("ascii"))
+    out.extend(b"\x1d!\x00\x1bE\x00")
+
+    note = str(sale_data.get("note") or "").strip()
+    if note:
+        out.extend((f"Not: {_ascii_tr(note)}\n").encode("ascii"))
+
+    out.extend(b"\x1ba\x01\nTesekkur ederiz!\n\n\n")
+    if auto_cut:
+        out.extend(b"\x1dV\x42\x00")
+    return bytes(out)
 
 
 def is_windows() -> bool:
@@ -663,18 +749,46 @@ def print_sale_receipt(
     if not printer_name:
         return False, "Bağlı 80mm yazıcı bulunamadı."
 
-    try:
-        img = render_receipt_image(
-            sale_data=sale_data,
-            store_name=settings.get("store_name", "SİPARİŞ BİLGİ FİŞİ"),
-            paper_width_mm=int(settings.get("paper_width_mm", 80)),
-        )
-        escpos_data = image_to_escpos_bytes(img, auto_cut=bool(settings.get("auto_cut", True)))
-    except Exception as exc:
-        logger.error("Fiş görseli oluşturulurken hata: %s", exc, exc_info=True)
-        return False, f"Fiş oluşturulamadı: {exc}"
+    dedupe_key = _sale_print_dedupe_key(sale_data)
+    now_mono = time.monotonic()
+    with _PRINT_LOCK:
+        stale = [k for k, ts_v in _RECENT_PRINTED_KEYS.items() if (now_mono - ts_v) > _PRINT_DEDUPE_TTL_SEC]
+        for k in stale:
+            _RECENT_PRINTED_KEYS.pop(k, None)
+        if not force and dedupe_key and dedupe_key in _RECENT_PRINTED_KEYS:
+            logger.info("Mükerrer yazdırma engellendi -> %s", dedupe_key)
+            return True, "Bu fiş az önce yazdırıldı (mükerrer engellendi)."
 
-    copies = 1 if force else max(1, min(int(settings.get("copies", 1)), 3))
+    try:
+        use_fast = bool(settings.get("fast_escpos", True))
+        if use_fast:
+            escpos_data = build_fast_escpos_sale_bytes(
+                sale_data=sale_data,
+                store_name=settings.get("store_name", "SİPARİŞ BİLGİ FİŞİ"),
+                paper_width_mm=int(settings.get("paper_width_mm", 80)),
+                auto_cut=bool(settings.get("auto_cut", True)),
+            )
+        else:
+            img = render_receipt_image(
+                sale_data=sale_data,
+                store_name=settings.get("store_name", "SİPARİŞ BİLGİ FİŞİ"),
+                paper_width_mm=int(settings.get("paper_width_mm", 80)),
+            )
+            escpos_data = image_to_escpos_bytes(img, auto_cut=bool(settings.get("auto_cut", True)))
+    except Exception as exc:
+        logger.warning("Hızlı ESC/POS oluşturulamadı, raster yedek deneniyor: %s", exc)
+        try:
+            img = render_receipt_image(
+                sale_data=sale_data,
+                store_name=settings.get("store_name", "SİPARİŞ BİLGİ FİŞİ"),
+                paper_width_mm=int(settings.get("paper_width_mm", 80)),
+            )
+            escpos_data = image_to_escpos_bytes(img, auto_cut=bool(settings.get("auto_cut", True)))
+        except Exception as exc2:
+            logger.error("Fiş görseli oluşturulurken hata: %s", exc2, exc_info=True)
+            return False, f"Fiş oluşturulamadı: {exc2}"
+
+    copies = 1 if force else max(1, min(int(settings.get("copies", 1)), 2))
     with _PRINT_LOCK:
         last_ok, last_msg = False, ""
         for _ in range(copies):
@@ -682,6 +796,8 @@ def print_sale_receipt(
             if not last_ok:
                 logger.warning("Fiş yazdırma hatası (%s): %s", printer_name, last_msg)
                 return False, last_msg
+        if dedupe_key:
+            _RECENT_PRINTED_KEYS[dedupe_key] = time.monotonic()
     logger.info("80mm fiş yazdırıldı -> %s (Fiş #%s)", printer_name, sale_data.get("receipt_no") or sale_data.get("sale_id") or sale_data.get("id"))
     return True, last_msg
 

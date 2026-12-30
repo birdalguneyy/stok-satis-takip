@@ -36,6 +36,7 @@ from app.database.cloud_db import CloudDatabase
 from app.services.ai_package_service import AIPackageService
 from app.services.forecast_service import ForecastService
 from app.services.printer_service import (
+    _is_test_environment as is_printer_test_env,
     is_windows as is_printer_supported,
     list_printers,
     load_printer_settings,
@@ -1506,19 +1507,27 @@ def record_sale():
                     float(it.get("subtotal", float(it.get("unit_price", 0)) * float(it.get("quantity", 1))))
                     for it in items
                 )
-                print_sale_receipt_async(
-                    {
-                        "sale_id": created_sale_id or latest_sale.get("id"),
-                        "receipt_no": created_receipt_no or latest_sale.get("receipt_no"),
-                        "sold_at": (created_row["sold_at"] if created_row else None) or latest_sale.get("sold_at") or sold_at,
-                        "channel": channel,
-                        "customer_name": customer_name,
-                        "note": note,
-                        "total_amount": total_override if total_override is not None else round(calc_tot, 2),
-                        "items": latest_sale.get("items") or items,
-                    }
+                will_server_print = bool(
+                    is_printer_supported()
+                    and not is_printer_test_env()
+                    and load_printer_settings().get("enabled", True)
+                    and resolve_printer_name()
                 )
+                if will_server_print:
+                    print_sale_receipt_async(
+                        {
+                            "sale_id": created_sale_id or latest_sale.get("id"),
+                            "receipt_no": created_receipt_no or latest_sale.get("receipt_no"),
+                            "sold_at": (created_row["sold_at"] if created_row else None) or latest_sale.get("sold_at") or sold_at,
+                            "channel": channel,
+                            "customer_name": customer_name,
+                            "note": note,
+                            "total_amount": total_override if total_override is not None else round(calc_tot, 2),
+                            "items": latest_sale.get("items") or items,
+                        }
+                    )
             except Exception as e_prt:
+                will_server_print = False
                 logger.warning("80mm fiş yazdırma tetikleme uyarısı: %s", e_prt)
             try:
                 if "_tapo_guardian" in globals() and _tapo_guardian is not None:
@@ -1539,6 +1548,7 @@ def record_sale():
         resp_data = {
             "ok": ok,
             "server_saved": bool(ok),
+            "server_printed": bool(locals().get("will_server_print", False)),
             "sale_id": created_sale_id,
             "receipt_no": created_receipt_no,
             "message": msg,
@@ -1663,22 +1673,31 @@ def record_online_sale():
             )
             try:
                 latest_sale = recent_sales[0] if recent_sales else {}
-                print_sale_receipt_async(
-                    {
-                        "sale_id": latest_sale.get("id"),
-                        "receipt_no": latest_sale.get("receipt_no") or online_receipt_no,
-                        "sold_at": latest_sale.get("sold_at") or sold_at,
-                        "channel": "internet",
-                        "customer_name": platform,
-                        "note": f"İnternet ({platform})",
-                        "total_amount": round(unit_price * qty, 2),
-                        "items": latest_sale.get("items") or cart_items,
-                    }
+                will_server_print_online = bool(
+                    is_printer_supported()
+                    and not is_printer_test_env()
+                    and load_printer_settings().get("enabled", True)
+                    and resolve_printer_name()
                 )
+                if will_server_print_online:
+                    print_sale_receipt_async(
+                        {
+                            "sale_id": latest_sale.get("id"),
+                            "receipt_no": latest_sale.get("receipt_no") or online_receipt_no,
+                            "sold_at": latest_sale.get("sold_at") or sold_at,
+                            "channel": "internet",
+                            "customer_name": platform,
+                            "note": f"İnternet ({platform})",
+                            "total_amount": round(unit_price * qty, 2),
+                            "items": latest_sale.get("items") or cart_items,
+                        }
+                    )
             except Exception as e_prt:
+                will_server_print_online = False
                 logger.warning("İnternet satışı 80mm fiş yazdırma uyarısı: %s", e_prt)
         resp_data = {
             "ok": ok,
+            "server_printed": bool(locals().get("will_server_print_online", False)),
             "message": f"🌐 {qty} adet '{prod['name']}' internet satışı başarıyla kaydedildi." if ok else msg,
             "product_name": prod["name"],
             "remaining_stock": max(0, current_stock - qty),
@@ -2362,7 +2381,9 @@ def handle_cash_movements():
         category = str(data.get("category", "genel")).strip().lower() or "genel"
 
         # Rol yetki kontrolü: Patron çekimi ve nakit çıkış sadece Patron'a, nakit giriş (para üstü vb.) Çalışan'a da açık
-        if category == "patron_cekis":
+        if str(data.get("source") or "").strip().lower() == "lower" and category == "patron_cekis":
+            category = "patron_alt_cekmece"
+        if category in ("patron_cekis", "patron_alt_cekmece"):
             denied = enforce_permission("cash:patron_withdraw", "PATRON_CASH_WITHDRAW")
             if denied:
                 return denied
@@ -3662,22 +3683,33 @@ def pos_quick_patron_withdraw_route():
             "amount": val_check["value"],
         }), (409 if val_check["requires_confirmation"] else 400)
 
-    desc = str(data.get("note") or data.get("description") or "").strip() or "Patron kasadan nakit aldı"
+    source = str(data.get("source") or "upper").strip().lower()
+    is_lower = source == "lower"
+    cat = "patron_alt_cekmece" if is_lower else "patron_cekis"
+    default_desc = "Patron alt çekmeceden nakit aldı" if is_lower else "Patron üst çekmeceden (kasadan) nakit aldı"
+    desc = str(data.get("note") or data.get("description") or "").strip() or default_desc
     ok, msg, mov = cloud_db.add_cash_movement(
         movement_type="kasa_cikis",
-        category="patron_cekis",
+        category=cat,
         amount=val_check["value"],
         description=desc,
         user_id=user_id,
         actor=actor,
     )
+    vault_bal = None
     if ok:
+        vault_bal = cloud_db.get_lower_drawer_vault(user_id=user_id)["balance"]
+        msg = (
+            f"⬇️ Alt çekmeceden {val_check['value']:.2f} ₺ Patron nakit çıkışı kaydedildi (Kalan alt çekmece: {vault_bal:.2f} ₺)."
+            if is_lower
+            else f"💵 Üst çekmeceden {val_check['value']:.2f} ₺ Patron nakit çıkışı kaydedildi."
+        )
         notify_data_change(user_id)
         try:
             mov_id = mov.get("id") if isinstance(mov, dict) else int(time.time() * 1000)
             _pw_kwargs = {
-                "title": f"💸 Patron Nakit Aldı — {val_check['value']:.2f} ₺",
-                "body": f"Kasadan {val_check['value']:.2f} ₺ patron nakit çıkışı yapıldı.\nKaydeden: {actor.get('name', 'Kullanıcı')}\nAçıklama: {desc}",
+                "title": (f"⬇️ Patron Alt Çekmeceden Nakit Aldı — {val_check['value']:.2f} ₺" if is_lower else f"💸 Patron Nakit Aldı — {val_check['value']:.2f} ₺"),
+                "body": f"{'Alt çekmeceden' if is_lower else 'Üst çekmeceden'} {val_check['value']:.2f} ₺ patron nakit çıkışı yapıldı.\nKaydeden: {actor.get('name', 'Kullanıcı')}\nAçıklama: {desc}",
                 "url": "/",
                 "tag": f"patron-withdraw-{mov_id}",
                 "user_id": user_id,
@@ -3689,7 +3721,40 @@ def pos_quick_patron_withdraw_route():
                 send_push_to_all(**_pw_kwargs)
         except Exception as _e_pw2:
             logger.debug(f"POS patron nakit çekim bildirimi uyarısı: {_e_pw2}")
-    return jsonify({"ok": ok, "message": msg, "movement": mov}), (200 if ok else 400)
+    return jsonify({"ok": ok, "message": msg, "source": ("lower" if is_lower else "upper"), "lower_drawer_vault_balance": vault_bal, "movement": mov}), (200 if ok else 400)
+
+
+@app.route("/api/cash-day/lower-drawer", methods=["GET"])
+def get_lower_drawer_vault_route():
+    user_id = get_current_user_id()
+    vault = cloud_db.get_lower_drawer_vault(user_id=user_id)
+    summary = cloud_db.get_cash_summary(user_id=user_id)
+    return jsonify({
+        "ok": True,
+        "balance": vault["balance"],
+        "updated_at": vault["updated_at"],
+        "history": vault["history"],
+        "today_transferred": summary.get("total_lower_drawer_cash", 0.0),
+        "today_patron_withdrawals": summary.get("lower_drawer_patron_withdrawals", 0.0),
+        "upper_drawer_cash": summary.get("expected_cash", 0.0),
+    })
+
+
+@app.route("/api/cash-day/lower-drawer/set", methods=["POST"])
+def set_lower_drawer_vault_route():
+    denied = enforce_permission("cash:patron_withdraw", "LOWER_DRAWER_SET")
+    if denied:
+        return denied
+    user_id = get_current_user_id()
+    actor = get_current_actor()
+    data = request.json or {}
+    val_check = validate_monetary_amount(data.get("balance"), field_label="Alt çekmece tutarı", allow_zero=True, confirm_high_amount=True)
+    if not val_check["ok"]:
+        return jsonify({"ok": False, "message": val_check["message"]}), 400
+    reason = str(data.get("reason") or "Patron alt çekmece bakiye kalibrasyonu").strip()
+    vault = cloud_db.set_lower_drawer_vault_balance(val_check["value"], reason=reason, actor=actor, user_id=user_id)
+    notify_data_change(user_id)
+    return jsonify({"ok": True, "message": f"✅ Alt çekmece bakiyesi {vault['balance']:.2f} ₺ olarak güncellendi.", **vault})
 
 
 @app.route("/api/pos/recent-sales/<int:sale_id>/update", methods=["POST"])

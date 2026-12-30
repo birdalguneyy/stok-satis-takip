@@ -6024,6 +6024,113 @@ class CloudDatabase:
             )
         return res
 
+    def _ensure_app_settings_table(self, conn) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT,
+                updated_at TEXT
+            )
+            """
+        )
+
+    def get_lower_drawer_vault(self, user_id: Optional[int] = None) -> Dict[str, Any]:
+        uid = self._resolve_user_id(user_id)
+        key = f"lower_drawer_vault_u{uid}"
+        with self.db.get_connection() as conn:
+            self._ensure_app_settings_table(conn)
+            row = conn.execute("SELECT value, updated_at FROM app_settings WHERE key = ?", (key,)).fetchone()
+        if not row or not row["value"]:
+            return {"balance": 0.0, "updated_at": None, "history": []}
+        try:
+            data = json.loads(row["value"])
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        return {
+            "balance": round(max(0.0, float(data.get("balance") or 0.0)), 2),
+            "updated_at": data.get("updated_at") or row["updated_at"],
+            "history": list(data.get("history") or [])[-50:],
+        }
+
+    def _save_lower_drawer_vault(self, uid: int, payload: Dict[str, Any]) -> Dict[str, Any]:
+        key = f"lower_drawer_vault_u{uid}"
+        now = get_turkey_now_str()
+        clean = {
+            "balance": round(max(0.0, float(payload.get("balance") or 0.0)), 2),
+            "updated_at": now,
+            "history": list(payload.get("history") or [])[-50:],
+        }
+        raw_val = json.dumps(clean, ensure_ascii=False)
+        with self.db.get_connection() as conn:
+            self._ensure_app_settings_table(conn)
+            conn.execute(
+                """
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, raw_val, now),
+            )
+        try:
+            self._sync_doc_to_cloud("settings", key, clean)
+        except Exception:
+            pass
+        return clean
+
+    def adjust_lower_drawer_vault(
+        self,
+        delta: float,
+        *,
+        reason: str = "",
+        source: str = "transfer",
+        actor: Optional[Dict[str, Any]] = None,
+        user_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        uid = self._resolve_user_id(user_id)
+        cur = self.get_lower_drawer_vault(user_id=uid)
+        old_bal = float(cur.get("balance") or 0.0)
+        new_bal = round(max(0.0, old_bal + float(delta or 0.0)), 2)
+        now = get_turkey_now_str()
+        entry = {
+            "time": now,
+            "source": str(source or "transfer"),
+            "delta": round(float(delta or 0.0), 2),
+            "balance_after": new_bal,
+            "reason": str(reason or "").strip()[:160],
+            "actor": str((actor or {}).get("name") or "Sistem"),
+        }
+        hist = list(cur.get("history") or [])
+        hist.append(entry)
+        return self._save_lower_drawer_vault(uid, {"balance": new_bal, "history": hist[-50:]})
+
+    def set_lower_drawer_vault_balance(
+        self,
+        balance: float,
+        *,
+        reason: str = "Patron bakiye düzeltmesi",
+        actor: Optional[Dict[str, Any]] = None,
+        user_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        uid = self._resolve_user_id(user_id)
+        cur = self.get_lower_drawer_vault(user_id=uid)
+        old_bal = float(cur.get("balance") or 0.0)
+        new_bal = round(max(0.0, float(balance or 0.0)), 2)
+        now = get_turkey_now_str()
+        entry = {
+            "time": now,
+            "source": "patron_set",
+            "delta": round(new_bal - old_bal, 2),
+            "balance_after": new_bal,
+            "reason": str(reason or "Patron bakiye düzeltmesi").strip()[:160],
+            "actor": str((actor or {}).get("name") or "Patron"),
+        }
+        hist = list(cur.get("history") or [])
+        hist.append(entry)
+        return self._save_lower_drawer_vault(uid, {"balance": new_bal, "history": hist[-50:]})
+
     def get_cash_summary(
         self,
         business_date: Optional[str] = None,
@@ -6149,6 +6256,7 @@ class CloudDatabase:
         credit_collections_cash = from_kurus(credit_collections_cash_k)
         credit_collections_pos = from_kurus(credit_collections_pos_k)
 
+        lower_drawer_patron_withdrawals = 0.0
         for m in movements:
             if str(m.get("status") or "active").lower() == "cancelled":
                 continue
@@ -6160,7 +6268,9 @@ class CloudDatabase:
             elif mt == "kasa_giris":
                 other_cash_in += amt
             elif mt == "kasa_cikis":
-                if cat == "patron_cekis":
+                if cat == "patron_alt_cekmece":
+                    lower_drawer_patron_withdrawals += amt
+                elif cat == "patron_cekis":
                     patron_withdrawals += amt
                 else:
                     other_cash_out += amt
@@ -6255,6 +6365,8 @@ class CloudDatabase:
             2,
         )
         drawer_limit_tl = self.get_cash_drawer_limit(user_id=uid)
+        lower_drawer_vault = self.get_lower_drawer_vault(user_id=uid)
+        net_today_lower = round(total_lower_drawer - lower_drawer_patron_withdrawals, 2)
         upper_drawer_alert = self.build_upper_drawer_alert(
             day,
             current_upper_cash=rec["expected_cash"],
@@ -6274,6 +6386,11 @@ class CloudDatabase:
             "upper_drawer_limit": drawer_limit_tl,
             "upper_drawer_alert": upper_drawer_alert,
             "total_lower_drawer_cash": total_lower_drawer,
+            "lower_drawer_patron_withdrawals": round(lower_drawer_patron_withdrawals, 2),
+            "net_today_lower_drawer_cash": net_today_lower,
+            "lower_drawer_vault_balance": lower_drawer_vault["balance"],
+            "lower_drawer_vault_updated_at": lower_drawer_vault["updated_at"],
+            "lower_drawer_vault_history": lower_drawer_vault["history"],
             "opening_amount": rec["opening_amount"],
             "cash_sales": rec["cash_sales"],
             "cash_sales_count": cash_sales_count,
@@ -6535,6 +6652,14 @@ class CloudDatabase:
                     conn=conn,
                 )
 
+        if clean_lower is not None and clean_lower > 0:
+            self.adjust_lower_drawer_vault(
+                clean_lower,
+                reason=f"{b_date} gün sonu alt çekmece aktarımı",
+                source="day_close",
+                actor=act,
+                user_id=uid,
+            )
         updated = self.get_cash_summary(business_date=b_date, user_id=uid)
         if updated.get("day"):
             self._sync_doc_to_cloud("cash_days", f"u{uid}_{b_date}", dict(updated["day"]))
@@ -6786,6 +6911,14 @@ class CloudDatabase:
                     conn=conn,
                 )
 
+        if clean_lower > 0:
+            self.adjust_lower_drawer_vault(
+                clean_lower,
+                reason=f"{b_date} öğle sonu alt çekmece aktarımı",
+                source="midday_close",
+                actor=act,
+                user_id=uid,
+            )
         updated_summary = self.get_cash_summary(business_date=b_date, user_id=uid)
         if updated_summary.get("day"):
             self._sync_doc_to_cloud("cash_days", f"u{uid}_{b_date}", dict(updated_summary["day"]))
@@ -6837,8 +6970,6 @@ class CloudDatabase:
                 snooze_dt = None
         is_snoozed = bool(snooze_dt is not None and cur < snooze_dt)
         snooze_rem = max(0, int((snooze_dt - cur).total_seconds())) if is_snoozed and snooze_dt else 0
-        should_prompt = bool(exceeded and not is_snoozed)
-
         transfers: List[Dict[str, Any]] = []
         raw_tf = (day or {}).get("drawer_transfers_json")
         if isinstance(raw_tf, str) and raw_tf.strip():
@@ -6849,14 +6980,36 @@ class CloudDatabase:
             except Exception:
                 transfers = []
 
-        alert_msg = (
-            f"⚠️ Kasada biriken nakit {clean_limit:,.0f} ₺ limitini aştı! Lütfen bütün parayı aşağıya (alt çekmeceye) alınız ve tüm paranın sayımını yapınız."
-            if exceeded
-            else ""
-        )
+        last_check_dt: Optional[datetime] = None
+        for ts_raw in (
+            (day or {}).get("opened_at"),
+            (day or {}).get("midday_closed_at"),
+            (transfers[-1].get("time") if transfers else None),
+        ):
+            s_val = str(ts_raw or "").strip()
+            if not s_val:
+                continue
+            try:
+                cand_dt = datetime.strptime(s_val.replace("T", " ")[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=TURKEY_TZ)
+                if last_check_dt is None or cand_dt > last_check_dt:
+                    last_check_dt = cand_dt
+            except Exception:
+                continue
+        mins_since_check = int((cur - last_check_dt).total_seconds() // 60) if last_check_dt else 0
+        periodic_check_due = bool(is_open and is_today and upper_val >= 100.0 and mins_since_check >= 120)
+        should_prompt = bool((exceeded or periodic_check_due) and not is_snoozed)
+
+        if exceeded:
+            alert_msg = f"⚠️ Kasada biriken nakit {clean_limit:,.0f} ₺ limitini aştı! Lütfen bütün parayı alt çekmeceye alınız ve sayımını yapınız."
+        elif periodic_check_due:
+            alert_msg = f"🕒 Son kasa kontrolünden {mins_since_check} dk geçti! Lütfen bütün parayı alt çekmeceye alınız ve üst çekmeceyi sayınız."
+        else:
+            alert_msg = ""
         res: Dict[str, Any] = {
             "limit_tl": clean_limit,
             "exceeded": exceeded,
+            "periodic_check_due": periodic_check_due,
+            "minutes_since_last_check": mins_since_check,
             "should_prompt": should_prompt,
             "is_snoozed": is_snoozed,
             "snoozed_until": snoozed_raw if is_snoozed else None,
@@ -7034,6 +7187,14 @@ class CloudDatabase:
                 conn=conn,
             )
 
+        if clean_transfer > 0:
+            self.adjust_lower_drawer_vault(
+                clean_transfer,
+                reason=clean_note or f"{b_date} gün içi alt çekmece aktarımı",
+                source="drawer_transfer",
+                actor=act,
+                user_id=uid,
+            )
         updated_summary = self.get_cash_summary(business_date=b_date, user_id=uid)
         if updated_summary.get("day"):
             self._sync_doc_to_cloud("cash_days", f"u{uid}_{b_date}", dict(updated_summary["day"]))
@@ -7629,6 +7790,15 @@ class CloudDatabase:
             "created_by_role": created_by_role,
             "created_at": now,
         }
+        if m_type == "kasa_cikis" and clean_cat == "patron_alt_cekmece":
+            vault_after = self.adjust_lower_drawer_vault(
+                -clean_amt,
+                reason=desc,
+                source="patron_withdraw_lower",
+                actor=act,
+                user_id=uid,
+            )
+            rec["lower_drawer_vault_balance"] = vault_after["balance"]
         self._sync_doc_to_cloud("cash_movements", f"u{uid}_cm{mid}", {**rec, "synced_to_cloud": 1})
         return True, f"Kasa hareketi kaydedildi ({clean_amt:.2f} ₺).", rec
 

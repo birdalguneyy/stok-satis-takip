@@ -195,22 +195,38 @@ class CameraAdapter {
     if (response.ok && !(await response.json()).shared_camera_ready) await this._pushVaultCredsToSidecar();
   }
 
+  _resolveVisionRuntimeWorker() {
+    const candidates = [
+      process.resourcesPath ? path.join(process.resourcesPath, 'vision_runtime', 'scripts', 'tapo_guardian_worker.py') : '',
+      path.resolve(__dirname, '..', '..', 'scripts', 'tapo_guardian_worker.py')
+    ].filter(Boolean);
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    return null;
+  }
+
   _resolveSidecarLaunch(recDir) {
     const args = ['--port', String(this.sidecarPort), '--storage-dir', recDir];
+    // Prefer GTX 1070 GPU Python runtime (E:\GallusVision\venv) when installed on this PC
+    const gpuPy = path.win32.resolve('E:/GallusVision/venv/Scripts/python.exe');
+    const workerScript = this._resolveVisionRuntimeWorker();
+    if (fs.existsSync(gpuPy) && workerScript) {
+      return { cmd: gpuPy, args: [workerScript, ...args], mode: 'gpu_python' };
+    }
     const packagedExe = process.resourcesPath
       ? path.join(process.resourcesPath, 'TapoGuardianWorker.exe')
       : '';
     if (packagedExe && fs.existsSync(packagedExe)) {
-      return { cmd: packagedExe, args };
+      return { cmd: packagedExe, args, mode: 'packaged_exe' };
     }
     const localBuiltExe = path.resolve(__dirname, '..', '..', 'build', 'TapoGuardianWorker.exe');
     if (fs.existsSync(localBuiltExe)) {
-      return { cmd: localBuiltExe, args };
+      return { cmd: localBuiltExe, args, mode: 'local_exe' };
     }
-    const workerScript = path.resolve(__dirname, '..', '..', 'scripts', 'tapo_guardian_worker.py');
     const pyExe = this._findPythonExecutable();
-    if (pyExe && fs.existsSync(workerScript)) {
-      return { cmd: pyExe, args: [workerScript, ...args] };
+    if (pyExe && workerScript) {
+      return { cmd: pyExe, args: [workerScript, ...args], mode: 'cpu_python' };
     }
     return null;
   }

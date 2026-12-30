@@ -65,3 +65,55 @@
 }
 
 .report-print-preview { width: 100%; height: 75vh; border: 1px solid var(--report-border); }
+
+
+/* --- Hesap Kitap Workspace (v1.4.0) --- */
+.hk-workspace { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(290px, 1fr); gap: 12px; align-items: start; }
+.hk-sales-card { display: flex; flex-direction: column; gap: 10px; padding: 14px; }
+.hk-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.hk-sales-list { max-height: 460px; overflow-y: auto; border: 1px solid var(--report-border); border-radius: 9px; background: #fff; }
+.hk-sale-row-wrap { border-bottom: 1px solid var(--report-border); }
+.hk-sale-row-wrap:last-child { border-bottom: 0; }
+#reporting-center .hk-sale-line {
+  width: 100%; border: 0; border-radius: 0; background: transparent;
+  display: grid; grid-template-columns: 48px 72px 96px minmax(0, 1fr) 92px 20px;
+  align-items: center; gap: 8px; padding: 8px 10px; text-align: left;
+}
+#reporting-center .hk-sale-line:hover { background: #f8fafc; }
+.hk-col-time, .hk-col-rcpt { font-weight: 700; color: #334155; font-size: .78rem; }
+.hk-col-pay { font-size: .76rem; white-space: nowrap; }
+.hk-col-sum { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #475569; font-size: .79rem; }
+.hk-col-amt { text-align: right; font-size: .84rem; color: #0f172a; white-space: nowrap; }
+.hk-chev { text-align: center; color: #64748b; font-size: .78rem; }
+.hk-sale-detail { display: none; padding: 8px 14px 12px; background: #f8fafc; border-top: 1px dashed var(--report-border); font-size: .79rem; }
+.hk-sale-row-wrap.open .hk-sale-detail { display: grid; gap: 6px; }
+.hk-detail-items { margin: 0; padding-left: 16px; display: grid; gap: 3px; color: #1e293b; }
+.hk-detail-meta { color: var(--report-muted); font-size: .75rem; }
+.hk-mini-btn { justify-self: start; padding: 5px 10px !important; font-weight: 700; }
+.hk-empty { padding: 18px; text-align: center; }
+
+.hk-totals-bar { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 6px; border-top: 2px solid #e2e8f0; }
+.hk-tot-box { flex: 1 1 110px; background: #f8fafc; border: 1px solid var(--report-border); border-radius: 9px; padding: 8px 11px; display: grid; gap: 2px; }
+.hk-tot-box small { font-size: .72rem; color: #64748b; font-weight: 700; }
+.hk-tot-box strong { font-size: 1.02rem; color: #0f172a; }
+.hk-tot-pos { border-left: 4px solid #2563eb; }
+.hk-tot-cash { border-left: 4px solid #16a34a; }
+.hk-tot-grand { background: #0f172a; border-color: #0f172a; }
+.hk-tot-grand small { color: #94a3b8; }
+.hk-tot-grand strong { color: #fff; font-size: 1.12rem; }
+
+.hk-right-col { display: grid; gap: 10px; }
+.hk-side-card { display: grid; gap: 8px; }
+.hk-vault-card { border-color: #10b981; background: linear-gradient(180deg, #ecfdf5, #ffffff); }
+.hk-vault-hero { background: #065f46; color: #fff; border-radius: 9px; padding: 10px 12px; display: grid; gap: 2px; }
+.hk-vault-hero small { font-size: .68rem; letter-spacing: .04em; opacity: .85; font-weight: 700; }
+.hk-vault-hero strong { font-size: 1.38rem; }
+.hk-vault-actions { display: grid; gap: 6px; }
+#reporting-center .hk-full-btn { width: 100%; font-weight: 800; padding: 8px 10px; }
+#reporting-center .hk-btn-green { background: #059669; color: #fff; border-color: #059669; }
+#reporting-center .hk-btn-purple { background: #7c3aed; color: #fff; border-color: #7c3aed; }
+
+@media (max-width: 960px) {
+  .hk-workspace { grid-template-columns: 1fr; }
+  #reporting-center .hk-sale-line { grid-template-columns: 44px 62px 84px minmax(0, 1fr) 80px 18px; gap: 5px; font-size: .74rem; }
+}

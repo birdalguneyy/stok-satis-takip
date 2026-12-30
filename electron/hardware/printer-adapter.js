@@ -12,6 +12,9 @@ class PrinterAdapter {
     this.getMainWindow = options.getMainWindow;
     this.lastError = null;
     this.lastPrintedAt = null;
+    this._printChain = Promise.resolve();
+    this._recentJobs = new Map();
+    this._dedupeTtlMs = 15000;
   }
 
   async listPrinters() {
@@ -94,33 +97,24 @@ class PrinterAdapter {
   }
 
   async _printWithDriverSafeRetry(webContents, resolvedName, useSilent) {
-    const attempts = [];
-    if (resolvedName) {
-      // Attempt 1: Native POS-80 driver defaults (no custom margins object — prevents "invalid printer settings")
-      attempts.push({ silent: useSilent, printBackground: true, deviceName: resolvedName });
-      // Attempt 2: Explicit default margins
-      attempts.push({ silent: useSilent, printBackground: true, deviceName: resolvedName, margins: { marginType: 'default' } });
-    } else {
-      attempts.push({ silent: useSilent, printBackground: true });
-      attempts.push({ silent: useSilent, printBackground: true, margins: { marginType: 'default' } });
+    const primaryOpts = resolvedName
+      ? { silent: useSilent, printBackground: true, deviceName: resolvedName }
+      : { silent: useSilent, printBackground: true };
+    const first = await this._runWebContentsPrint(webContents, primaryOpts);
+    if (first.success) {
+      return { ok: true, printer: resolvedName || 'Varsayılan' };
     }
-    // Attempt 3: Default system printer fallback if named device failed
-    if (resolvedName) {
-      attempts.push({ silent: useSilent, printBackground: true });
-    }
-
-    let lastFailure = 'Yazdırma iptal edildi veya başarısız oldu.';
-    for (const opts of attempts) {
-      const res = await this._runWebContentsPrint(webContents, opts);
-      if (res.success) {
-        return { ok: true, printer: opts.deviceName || resolvedName || 'Varsayılan' };
+    const reason = String(first.failureReason || 'Yazdırma iptal edildi veya başarısız oldu.');
+    const low = reason.toLowerCase();
+    // Only fall back to default system printer when named device is invalid; never blindly retry cancelled/timeout jobs.
+    if (resolvedName && (low.includes('invalid') || low.includes('not found') || low.includes('unknown'))) {
+      const fb = await this._runWebContentsPrint(webContents, { silent: useSilent, printBackground: true });
+      if (fb.success) {
+        return { ok: true, printer: 'Varsayılan' };
       }
-      lastFailure = res.failureReason || lastFailure;
-      if (String(lastFailure).toLowerCase().includes('cancelled') || String(lastFailure).toLowerCase().includes('canceled')) {
-        break;
-      }
+      return { ok: false, message: fb.failureReason || reason };
     }
-    return { ok: false, message: lastFailure };
+    return { ok: false, message: reason };
   }
 
   _toAsciiTr(text) {
@@ -296,14 +290,51 @@ Write-Output $res
           if (!err && out.startsWith('OK:')) {
             resolve({ ok: true, printer: printerName, message: `Bilgi fişi doğrudan yazdırıldı (${printerName}).` });
           } else {
-            resolve({ ok: false, message: out || String(stderr || (err && err.message) || 'RAW yazdırma hatası') });
+            const timedOut = Boolean(err && (err.killed || err.code === 'ETIMEDOUT' || /timed? ?out/i.test(String(err.message || ''))));
+            resolve({ ok: false, timedOut, message: out || String(stderr || (err && err.message) || 'RAW yazdırma hatası') });
           }
         }
       );
     });
   }
 
+  _jobDedupeKey(options = {}) {
+    const rd = options.receiptData;
+    if (!rd || typeof rd !== 'object') return '';
+    const rec = String(rd.receiptNo || rd.receipt_no || '').trim();
+    const sid = String(rd.saleId || rd.sale_id || rd.id || '').trim();
+    if (rec) return `rec:${rec}`;
+    if (sid) return `id:${sid}`;
+    return '';
+  }
+
   async printCurrentPage(options = {}) {
+    const force = Boolean(options.force);
+    const dedupeKey = force ? '' : this._jobDedupeKey(options);
+    if (dedupeKey) {
+      const now = Date.now();
+      for (const [k, ts] of this._recentJobs.entries()) {
+        if (now - ts > this._dedupeTtlMs) this._recentJobs.delete(k);
+      }
+      if (this._recentJobs.has(dedupeKey)) {
+        return { ok: true, deduplicated: true, message: 'Bu fiş zaten yazdırıldı (çift yazdırma engellendi).' };
+      }
+      this._recentJobs.set(dedupeKey, now);
+    }
+
+    const run = async () => {
+      const res = await this._executePrintJob(options);
+      if (!res.ok && !res.timedOut && dedupeKey) {
+        this._recentJobs.delete(dedupeKey);
+      }
+      return res;
+    };
+    const next = this._printChain.then(run, run);
+    this._printChain = next.catch(() => {});
+    return next;
+  }
+
+  async _executePrintJob(options = {}) {
     const win = this.getMainWindow && this.getMainWindow();
     if (!win || win.isDestroyed()) {
       return { ok: false, message: 'Yazdırma penceresi hazır değil.' };
@@ -325,6 +356,10 @@ Write-Output $res
           return rawRes;
         }
         this.lastError = rawRes.message;
+        // If PowerShell/Spooler timed out AFTER submitting the job, never fall back to BrowserWindow.print() (avoids double prints).
+        if (rawRes.timedOut) {
+          return rawRes;
+        }
       }
     }
 

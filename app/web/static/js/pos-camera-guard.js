@@ -323,9 +323,11 @@
       bottomBar.innerHTML = `
         <div class="gm-bar-group">
           <span style="font-weight:800; color:#7dd3fc; white-space:nowrap;">🛡️ AI Kamera</span>
-          <span class="gm-bar-chip">🟢 Giren Kişi Sayısı: <b id="gm-bar-entries">0</b></span>
-          <span class="gm-bar-chip">🚶 Geçen Kişi Sayısı: <b id="gm-bar-passerby">0</b></span>
-          <span class="gm-bar-chip gm-bar-clean-good" id="gm-bar-clean-chip">✨ Temizlik Yüzdesi: <b id="gm-bar-clean">%95</b></span>
+          <span class="gm-bar-chip" id="gm-bar-gpu-chip" style="display:none; border-color:#38bdf8; color:#7dd3fc;">⚡ GPU</span>
+          <span class="gm-bar-chip">🟢 Giren: <b id="gm-bar-entries">0</b></span>
+          <span class="gm-bar-chip">🚶 Geçen: <b id="gm-bar-passerby">0</b></span>
+          <span class="gm-bar-chip" id="gm-bar-unrcpt-chip">🧾 Fişsiz: <b id="gm-bar-unrcpt">%0</b></span>
+          <span class="gm-bar-chip gm-bar-clean-good" id="gm-bar-clean-chip">✨ Temizlik: <b id="gm-bar-clean">%95</b></span>
           <span class="gm-bar-chip" id="gm-bar-broom-chip" style="display:none; border-color:#34d399; color:#6ee7b7;">🧹 Süpürge Algılandı (Temizlik Modu)</span>
         </div>
         <div class="gm-bar-group">
@@ -849,7 +851,14 @@
     const stack = document.getElementById('gm-pos-prompt-stack');
     if (!stack) return;
 
-    const visible = activePrompts.slice(0, 3);
+    let seenReceipt = false;
+    const visible = activePrompts.filter((p) => {
+      if (p.kind === 'receipt_check_prompt') {
+        if (seenReceipt) return false;
+        seenReceipt = true;
+      }
+      return true;
+    }).slice(0, 3);
     if (!visible.length) {
       stack.innerHTML = '';
       return;
@@ -875,7 +884,13 @@
         : '';
 
       let buttonsHtml = '';
-      if (p.kind === 'no_purchase_exit_prompt') {
+      if (p.kind === 'receipt_check_prompt') {
+        buttonsHtml = `
+          ${playBtnHtml}
+          <button type="button" class="gm-guard-btn ok" data-pid="${escHtml(p.id)}" data-dec="will_enter_sale">✅ Fiş Kesildi</button>
+          <button type="button" class="gm-guard-btn" data-pid="${escHtml(p.id)}" data-dec="confirmed_no_purchase">👋 Almadan Çıktı</button>
+        `;
+      } else if (p.kind === 'no_purchase_exit_prompt') {
         buttonsHtml = `
           ${playBtnHtml}
           <button type="button" class="gm-guard-btn ok" data-pid="${escHtml(p.id)}" data-dec="confirmed_no_purchase">✅ Evet, Almadan Çıktı</button>
@@ -952,10 +967,24 @@
     const elCleanChip = document.getElementById('gm-bar-clean-chip');
     const elBroom = document.getElementById('gm-bar-broom-chip');
     const elSiren = document.getElementById('gm-bar-siren-btn');
+    const elGpu = document.getElementById('gm-bar-gpu-chip');
+    const elUnrcpt = document.getElementById('gm-bar-unrcpt');
+    const elUnrcptChip = document.getElementById('gm-bar-unrcpt-chip');
+    const unrcptRate = Number(latestStats.unreceipted_exit_rate_pct || 0);
+    const gpuOn = Boolean(latestStats.gpu_active);
+    const gpuFps = Number(latestStats.gpu_fps || 0);
 
     if (elEntries) elEntries.textContent = String(entries);
     if (elPasser) elPasser.textContent = String(passer);
     if (elClean) elClean.textContent = `%${cleanScore}`;
+    if (elGpu) {
+      elGpu.style.display = gpuOn ? 'inline-flex' : 'none';
+      if (gpuOn) elGpu.textContent = gpuFps > 0 ? `⚡ GPU ${Math.round(gpuFps)} FPS` : '⚡ GPU';
+    }
+    if (elUnrcpt) elUnrcpt.textContent = `%${Math.round(unrcptRate)}`;
+    if (elUnrcptChip) {
+      elUnrcptChip.className = 'gm-bar-chip ' + (unrcptRate <= 0 ? 'gm-bar-clean-good' : (unrcptRate < 15 ? 'gm-bar-clean-warn' : 'gm-bar-clean-bad'));
+    }
     if (elCleanChip) {
       elCleanChip.className = 'gm-bar-chip ' + (cleanScore >= 75 ? 'gm-bar-clean-good' : (cleanScore >= 55 ? 'gm-bar-clean-warn' : 'gm-bar-clean-bad'));
     }
@@ -1041,7 +1070,7 @@
           <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; border-bottom:1px solid #334155; padding-bottom:10px;">
             <div>
               <div style="font-size:1.05rem; font-weight:800;">🛡️ AI Kamera Güvenlik Merkezi — Sadık Müşteriler, Çalışan Hafızası & Ortam Temizliği</div>
-              <div style="font-size:0.75rem; color:#94a3b8;">Hareketle başlayan kısa kayıtlar · Otomatik uyarılar sessiz</div>
+              <div style="font-size:0.75rem; color:#94a3b8;">Motor: ${escHtml(st.vision_engine || 'CPU Tapo Tracker')} · Hedef: %0 Fişsiz Çıkış · Sessiz kontrol</div>
             </div>
             <div style="display:flex; gap:6px;">
               ${st.continuous_alarm_active ? `<button type="button" class="gm-guard-btn alarm" id="gm-ai-stop-siren">🔇 Sürekli Alarmı Sustur</button>` : ''}
@@ -1055,6 +1084,7 @@
             <div class="gm-ai-kpi"><b style="color:#34d399;">%${Number(clean.environment_cleanliness_score ?? 95).toFixed(0)}</b><span>Temizlik Yüzdesi</span></div>
             <div class="gm-ai-kpi"><b>${Number(st.matched_sales || 0)}</b><span>Fiş Eşleşen Müşteri</span></div>
             <div class="gm-ai-kpi"><b>${Number(st.detected_products_count || 0)}</b><span>Oto. Tespit Ürün</span></div>
+            <div class="gm-ai-kpi"><b style="color:${Number(st.unreceipted_exit_rate_pct || 0) <= 0 ? '#34d399' : '#fbbf24'};">%${Number(st.unreceipted_exit_rate_pct || 0).toFixed(0)}</b><span>Fişsiz Çıkış Oranı</span></div>
             <div class="gm-ai-kpi"><b style="color:#f87171;">${Number(st.stolen_alarms || st.unpaid_alarms || 0)}</b><span>Hırsızlık / Fişsiz Alarm</span></div>
           </div>
 

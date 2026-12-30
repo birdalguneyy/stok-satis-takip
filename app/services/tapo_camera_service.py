@@ -249,6 +249,10 @@ class TapoGuardianEngine:
         self._face_init_attempted: bool = False
         self._face_matched_tracks: Dict[int, Dict[str, Any]] = {}
         self._last_body_enrich_epoch: Dict[str, float] = {}
+        self._gpu_analyzer: Any = None
+        self._gpu_init_attempted: bool = False
+        self._gpu_metrics: Dict[str, Any] = {}
+        self._last_receipt_check_epoch: float = 0.0
         self._frame_quality: Dict[str, Any] = {"lighting_quality": "İyi", "tamper_suspected": False}
         self._live_crowd: Dict[str, Any] = {"customers": 0, "staff": 0, "crowd_level": "Sakin"}
         self._active_motion_session: Optional[Dict[str, Any]] = None
@@ -573,6 +577,12 @@ class TapoGuardianEngine:
                 "ptz_status": self._ptz_tracker.status(),
                 "auto_layout": self._scene_detector.get_layout_summary(),
                 "hardware_accel": dict(self._hw_info),
+                "vision_engine": self._gpu_metrics.get("vision_engine") or "CPU Tapo Tracker",
+                "gpu_active": self._gpu_analyzer is not None,
+                "gpu_fps": float(self._gpu_metrics.get("gpu_fps") or 0.0),
+                "receipted_customer_exits": int(self._gpu_metrics.get("receipted_customer_exits") or daily.get("matched_sales") or 0),
+                "unreceipted_customer_exits": int(self._gpu_metrics.get("unreceipted_customer_exits") or 0),
+                "unreceipted_exit_rate_pct": float(self._gpu_metrics.get("unreceipted_exit_rate_pct") or 0.0),
                 "daily_stats": daily,
                 "config": self.get_public_config(),
             }
@@ -630,6 +640,12 @@ class TapoGuardianEngine:
                 "recording_dir": str(self.storage_dir.resolve()),
                 "motion_record_duration_seconds": float(self._config.get("motion_record_duration_seconds") or 180.0),
                 "hardware_accel": dict(self._hw_info),
+                "vision_engine": self._gpu_metrics.get("vision_engine") or "CPU Tapo Tracker",
+                "gpu_active": self._gpu_analyzer is not None,
+                "gpu_fps": float(self._gpu_metrics.get("gpu_fps") or 0.0),
+                "receipted_customer_exits": int(self._gpu_metrics.get("receipted_customer_exits") or 0),
+                "unreceipted_customer_exits": int(self._gpu_metrics.get("unreceipted_customer_exits") or 0),
+                "unreceipted_exit_rate_pct": float(self._gpu_metrics.get("unreceipted_exit_rate_pct") or 0.0),
             }
 
     def list_customer_profiles(self, limit: int = 80) -> List[Dict[str, Any]]:
@@ -988,6 +1004,33 @@ class TapoGuardianEngine:
             logger.debug("YuNet+SFace yüz tanıma motoru başlatılamadı: %s", exc)
             return None
         return self._face_engine
+
+    def _get_gpu_analyzer(self) -> Any:
+        if self._gpu_analyzer is not None:
+            return self._gpu_analyzer
+        if self._gpu_init_attempted:
+            return None
+        self._gpu_init_attempted = True
+        if os.getenv("DISABLE_GPU_VISION", "").strip().lower() in ("1", "true", "yes"):
+            return None
+        import sys as _sys
+        if ("unittest" in _sys.modules) or ("pytest" in _sys.modules):
+            return None
+        try:
+            from app.vision.live_gpu_analyzer import LiveGpuAnalyzer, is_gpu_vision_available
+            if not is_gpu_vision_available():
+                return None
+            vault = self._get_face_vault()
+            self._gpu_analyzer = LiveGpuAnalyzer(
+                face_vault=vault,
+                match_window_sec=float(self._config.get("sale_match_window_seconds") or 300.0),
+                camera_id=str(self._config.get("camera_model") or "cam_main"),
+            )
+            logger.info("GPU canlı analiz motoru aktif edildi: %s", self._gpu_analyzer.people_model_name)
+        except Exception as exc:
+            logger.debug("GPU canlı analiz motoru başlatılamadı (CPU yedek devrede): %s", exc)
+            return None
+        return self._gpu_analyzer
 
     def list_staff(self) -> List[Dict[str, Any]]:
         with self._lock:
@@ -1512,6 +1555,16 @@ class TapoGuardianEngine:
         rec_no = str(receipt_no or f"#{sale_id}")
 
         with self._lock:
+            if self._gpu_analyzer is not None:
+                try:
+                    self._gpu_analyzer.record_sale(
+                        sale_id=sale_id,
+                        receipt_no=rec_no,
+                        total_amount=float(total_amount or 0.0),
+                        sold_ts=ts,
+                    )
+                except Exception as exc:
+                    logger.debug("GPU satış kaydı aktarılamadı: %s", exc)
             snap_rel = self._save_snapshot_bytes(self._latest_jpeg, f"fis_{sale_id}", sold_str)
             sale_info = {
                 "sale_id": sale_id,
@@ -2321,7 +2374,7 @@ class TapoGuardianEngine:
                 "crowd_level": str(tracker_res.get("crowd_level") or "Sakin"),
             }
             if tracker_res.get("broom_detected"):
-                self._broom_detected_until = max(self._broom_detected_until, ts + 20.0)
+                self._broom_detected_until = max(self._broom_detected_until, ts + 6.0)
                 self._active_cleaning_tool = tracker_res.get("cleaning_tool_type") or "broom"
                 self._cleaning_confidence = float(tracker_res.get("cleaning_confidence") or 0.80)
                 self._scene_detector.mark_tool_cleaning(
@@ -2352,6 +2405,52 @@ class TapoGuardianEngine:
                         })
                         self._save_events()
             broom_cleaning_now = ts <= self._broom_detected_until
+
+            # 1.4) GTX 1070 GPU canlı analiz hattı (YOLO11s + ByteTrack + OIV7 poşet + fiş kontrol)
+            gpu_an = self._get_gpu_analyzer()
+            if gpu_an is not None and not broom_cleaning_now:
+                try:
+                    gpu_an.update_entry_line(door_x, inside_side="left" if str(self._person_tracker.outside_side) == "right" else "right")
+                    gpu_res = gpu_an.process_frame(frame, now_epoch=ts)
+                    with self._lock:
+                        self._gpu_metrics = {
+                            "vision_engine": gpu_res.get("vision_engine"),
+                            "gpu_fps": gpu_res.get("gpu_fps", 0.0),
+                            "total_customer_exits": gpu_res.get("total_customer_exits", 0),
+                            "receipted_customer_exits": gpu_res.get("receipted_customer_exits", 0),
+                            "unreceipted_customer_exits": gpu_res.get("unreceipted_customer_exits", 0),
+                            "unreceipted_exit_rate_pct": gpu_res.get("unreceipted_exit_rate_pct", 0.0),
+                        }
+                        for r_al in (gpu_res.get("receipt_alerts") or []):
+                            if (ts - self._last_receipt_check_epoch) < 10.0:
+                                continue
+                            self._last_receipt_check_epoch = ts
+                            snap_rc = self._save_snapshot_bytes(cur_jpeg, "fis_kontrol", now_str)
+                            # Aynı anda en fazla 1 açık fiş kontrol uyarısı tut (gürültüsüz ekran)
+                            for old_pr in self._pos_prompts:
+                                if not old_pr.get("resolved") and old_pr.get("kind") == "receipt_check_prompt":
+                                    old_pr["resolved"] = True
+                                    old_pr["resolved_at"] = now_str
+                                    old_pr["decision"] = "superseded"
+                            c_lbl = str(r_al.get("customer_label") or "Müşteri")
+                            conf_pct = round(float(r_al.get("confidence") or 0.65) * 100)
+                            self._push_pos_prompt_locked({
+                                "id": f"rcpt_chk_{uuid.uuid4().hex[:8]}",
+                                "kind": "receipt_check_prompt",
+                                "severity": "warning",
+                                "beep_count": 0,
+                                "occurred_at": now_str,
+                                "epoch": ts,
+                                "customer_label": c_lbl,
+                                "confidence_pct": conf_pct,
+                                "snapshot_rel": snap_rc,
+                                "clip_rel": (self._active_motion_session or {}).get("clip_rel"),
+                                "resolved": False,
+                                "title": "🧾 Fiş Kontrol Et",
+                                "question": f"{c_lbl} çıkış yaptı ve eşleşen fiş görünmüyor (Güven: %{conf_pct}). Lütfen kontrol edin.",
+                            })
+                except Exception as exc:
+                    logger.debug("GPU canlı analiz kare hatası: %s", exc)
 
             # 1.5) Şifreli yüz kasası (Birdal, Emirhan, Ömer, sohbet misafirleri) ile eşleştir & kütüphaneyi otomatik geliştir
             self._match_faces_on_tracks(frame, tracker_res, ts, now_str)

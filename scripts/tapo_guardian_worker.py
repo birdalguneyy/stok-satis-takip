@@ -141,6 +141,21 @@ def main() -> None:
                 date = (qs.get("date") or [None])[0]
                 self._send_json(200, {"ok": True, "clips": engine.list_cleaning_clips(date_filter=date)})
                 return
+            if p == "/api/camera/activity":
+                date = (qs.get("date") or [None])[0] or None
+                kind = (qs.get("kind") or ["all"])[0] or "all"
+                self._send_json(200, engine.get_activity_timeline(date_filter=date, kind=kind))
+                return
+            if p == "/api/camera/recordings":
+                date = (qs.get("date") or [None])[0] or None
+                self._send_json(200, engine.list_continuous_recordings(date_filter=date))
+                return
+            if p == "/api/camera/sale-evidence":
+                sid = (qs.get("sale_id") or [None])[0] or None
+                rno = (qs.get("receipt_no") or [None])[0] or None
+                sat = (qs.get("sold_at") or [None])[0] or None
+                self._send_json(200, engine.find_sale_evidence(sale_id=sid, receipt_no=rno, sold_at=sat))
+                return
             if p == "/api/camera/bag-dataset/summary":
                 mgr = _get_bag_dataset()
                 if mgr is None:
@@ -181,19 +196,53 @@ def main() -> None:
                 self.wfile.write(jpg)
                 return
             if p.startswith("/api/camera/media/"):
-                rel = p[len("/api/camera/media/"):].lstrip("/")
+                from urllib.parse import unquote
+                rel = unquote(p[len("/api/camera/media/"):]).lstrip("/")
                 safe_target = (engine.storage_dir / rel).resolve()
                 if not safe_target.is_relative_to(engine.storage_dir.resolve()) or not safe_target.is_file():
                     self._send_json(404, {"ok": False, "message": "Kayıt dosyası bulunamadı."})
                     return
-                import shutil
+                file_size = safe_target.stat().st_size
                 mime, _ = mimetypes.guess_type(str(safe_target))
-                self.send_response(200)
-                self.send_header("Content-Type", mime or "application/octet-stream")
-                self.send_header("Content-Length", str(safe_target.stat().st_size))
+                content_type = mime or "application/octet-stream"
+                range_hdr = self.headers.get("Range")
+                start_byte, end_byte = 0, max(0, file_size - 1)
+                is_partial = False
+                if range_hdr and range_hdr.startswith("bytes=") and file_size > 0:
+                    spec = range_hdr[6:].split(",")[0].strip()
+                    parts = spec.split("-", 1)
+                    try:
+                        if parts[0]:
+                            start_byte = max(0, min(file_size - 1, int(parts[0])))
+                            end_byte = max(start_byte, min(file_size - 1, int(parts[1]))) if (len(parts) > 1 and parts[1]) else (file_size - 1)
+                        elif len(parts) > 1 and parts[1]:
+                            suffix = max(1, int(parts[1]))
+                            start_byte = max(0, file_size - suffix)
+                            end_byte = file_size - 1
+                        is_partial = True
+                    except ValueError:
+                        is_partial = False
+                length_to_send = max(0, (end_byte - start_byte) + 1) if file_size > 0 else 0
+                self.send_response(206 if is_partial else 200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Accept-Ranges", "bytes")
+                if is_partial:
+                    self.send_header("Content-Range", f"bytes {start_byte}-{end_byte}/{file_size}")
+                self.send_header("Content-Length", str(length_to_send))
                 self.end_headers()
-                with safe_target.open("rb") as source:
-                    shutil.copyfileobj(source, self.wfile)
+                if length_to_send > 0:
+                    try:
+                        with safe_target.open("rb") as source:
+                            source.seek(start_byte)
+                            remaining = length_to_send
+                            while remaining > 0:
+                                chunk = source.read(min(65536, remaining))
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                                remaining -= len(chunk)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
                 return
             self._send_json(404, {"ok": False, "message": "Not Found"})
 
@@ -250,6 +299,13 @@ def main() -> None:
                 return
             if p == "/api/camera/clean-reference":
                 self._send_json(200, engine.capture_clean_reference())
+                return
+            if p == "/api/camera/staff/rename":
+                res = engine.rename_staff(
+                    staff_id=str(body.get("staff_id") or ""),
+                    new_name=str(body.get("name") or body.get("new_name") or ""),
+                )
+                self._send_json(200 if res.get("ok") else 400, res)
                 return
             if p == "/api/camera/screenshot":
                 ss = engine.capture_evidence_screenshots(

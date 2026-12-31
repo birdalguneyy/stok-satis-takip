@@ -1099,19 +1099,27 @@ class LocalDesktopServer {
           const isBody = !['GET', 'HEAD'].includes(m);
           const bodyBuf = isBody ? await readRequestBody(req) : Buffer.alloc(0);
           try {
+            const fwdHeaders = isBody ? { 'Content-Type': req.headers['content-type'] || 'application/json' } : {};
+            if (req.headers.range) {
+              fwdHeaders['Range'] = req.headers.range;
+            }
             const camRes = await this.fetchImpl(`${camOrigin}${pathname}${parsedUrl.search || ''}`, {
               method: m,
-              headers: isBody ? { 'Content-Type': req.headers['content-type'] || 'application/json' } : {},
+              headers: fwdHeaders,
               body: isBody && bodyBuf.length ? bodyBuf : undefined
             });
             if (this.hardwareManager.camera && !this.hardwareManager.camera.sidecarReady) {
               this.hardwareManager.camera.sidecarReady = true;
             }
             const ct = camRes.headers.get('content-type') || 'application/json; charset=utf-8';
-            if (pathname.startsWith('/api/camera/media/') && camRes.ok && camRes.body) {
+            if (pathname.startsWith('/api/camera/media/') && (camRes.status === 200 || camRes.status === 206) && camRes.body) {
               const headers = {'Content-Type': ct, 'Cache-Control': 'no-store'};
               const size = camRes.headers.get('content-length');
+              const acceptRanges = camRes.headers.get('accept-ranges');
+              const contentRange = camRes.headers.get('content-range');
               if (size) headers['Content-Length'] = size;
+              if (acceptRanges) headers['Accept-Ranges'] = acceptRanges;
+              if (contentRange) headers['Content-Range'] = contentRange;
               res.writeHead(camRes.status, headers);
               const stream = Readable.fromWeb(camRes.body);
               stream.on('error', () => res.destroy());

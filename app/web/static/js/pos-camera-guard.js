@@ -324,19 +324,24 @@
         <div class="gm-bar-group">
           <span style="font-weight:800; color:#7dd3fc; white-space:nowrap;">🛡️ AI Kamera</span>
           <span class="gm-bar-chip" id="gm-bar-gpu-chip" style="display:none; border-color:#38bdf8; color:#7dd3fc;">⚡ GPU</span>
-          <span class="gm-bar-chip">🟢 Giren: <b id="gm-bar-entries">0</b></span>
+          <span class="gm-bar-chip" id="gm-bar-entries-chip" style="cursor:pointer;" title="Saat saat giren kişileri ve raf hareketlerini gör">🟢 Giren: <b id="gm-bar-entries">0</b></span>
+          <span class="gm-bar-chip" id="gm-bar-exits-chip" style="cursor:pointer;" title="Saat saat çıkan kişileri ve fiş kontrolünü gör">🚪 Çıkan: <b id="gm-bar-exits">0</b></span>
           <span class="gm-bar-chip">🚶 Geçen: <b id="gm-bar-passerby">0</b></span>
           <span class="gm-bar-chip" id="gm-bar-unrcpt-chip">🧾 Fişsiz: <b id="gm-bar-unrcpt">%0</b></span>
           <span class="gm-bar-chip gm-bar-clean-good" id="gm-bar-clean-chip">✨ Temizlik: <b id="gm-bar-clean">%95</b></span>
           <span class="gm-bar-chip" id="gm-bar-broom-chip" style="display:none; border-color:#34d399; color:#6ee7b7;">🧹 Süpürge Algılandı (Temizlik Modu)</span>
         </div>
         <div class="gm-bar-group">
+          <button type="button" class="gm-bar-btn" id="gm-bar-recordings-btn" style="background:#7c3aed;">📹 Kayıtlar</button>
           <button type="button" class="gm-bar-btn" id="gm-bar-staff-enroll" style="background:#059669;">👤+ Çalışan Kaydı</button>
           <button type="button" class="gm-bar-btn" id="gm-bar-siren-btn" style="background:#334155;">🔔 Siren: Sakin</button>
           <button type="button" class="gm-bar-btn" id="gm-bar-open-panel">📊 AI Kamera Paneli</button>
         </div>
       `;
       document.body.appendChild(bottomBar);
+      bottomBar.querySelector('#gm-bar-entries-chip')?.addEventListener('click', () => openActivityTimelineModal('entry'));
+      bottomBar.querySelector('#gm-bar-exits-chip')?.addEventListener('click', () => openActivityTimelineModal('exit'));
+      bottomBar.querySelector('#gm-bar-recordings-btn')?.addEventListener('click', openContinuousRecordingsModal);
       bottomBar.querySelector('#gm-bar-staff-enroll')?.addEventListener('click', openStaffEnrollModal);
       bottomBar.querySelector('#gm-bar-open-panel')?.addEventListener('click', openGuardDashboardModal);
       bottomBar.querySelector('#gm-bar-siren-btn')?.addEventListener('click', () => {
@@ -380,14 +385,15 @@
     }
   }
 
-  function openEvidencePlayer({ title, subtitle, clipRel, snapshotRel, cropRel }) {
+  function openEvidencePlayer({ title, subtitle, clipRel, startSec, snapshotRel, cropRel }) {
     ensureContainers();
     const pm = document.getElementById('gm-evidence-player-modal');
     if (!pm) return;
     pm.classList.add('open');
 
+    const seekSec = Math.max(0, Number(startSec || 0));
     const videoHtml = clipRel
-      ? `<video controls autoplay playsinline style="width:100%; max-height:420px; border-radius:10px; background:#000; border:1px solid #475569;" src="/api/camera/media/${encodeURI(clipRel)}"></video>`
+      ? `<video id="gm-ev-video" controls autoplay playsinline style="width:100%; max-height:420px; border-radius:10px; background:#000; border:1px solid #475569;" src="/api/camera/media/${encodeURI(clipRel)}"></video>`
       : `<div style="padding:18px; background:#1e293b; border-radius:10px; text-align:center; color:#cbd5e1; font-size:0.84rem;">📹 Olay klibi hazırlanıyor veya yalnızca anlık kanıt görselleri mevcut.</div>`;
 
     const imgsHtml = (snapshotRel || cropRel)
@@ -411,7 +417,256 @@
       </div>
     `;
     pm.querySelector('#gm-ev-player-close')?.addEventListener('click', closeEvidencePlayer);
+    const vEl = pm.querySelector('#gm-ev-video');
+    if (vEl && seekSec > 0) {
+      vEl.addEventListener('loadedmetadata', () => {
+        try { vEl.currentTime = Math.min(seekSec, Math.max(0, (vEl.duration || seekSec) - 1)); vEl.play().catch(() => {}); } catch (_) {}
+      }, { once: true });
+    }
   }
+
+  async function openSaleCameraVideo({ saleId, receiptNo, soldAt, label } = {}) {
+    try {
+      const qs = new URLSearchParams();
+      if (saleId != null) qs.set('sale_id', String(saleId));
+      if (receiptNo) qs.set('receipt_no', String(receiptNo));
+      if (soldAt) qs.set('sold_at', String(soldAt));
+      const res = await cameraFetch(`/api/camera/sale-evidence?${qs.toString()}`, { cache: 'no-store' });
+      const data = await res.json();
+      if (!res.ok || !data || !data.matched) {
+        if (typeof window.showToast === 'function') window.showToast(data?.message || 'Bu satış için kayıtlı kamera görüntüsü bulunamadı.');
+        else alert(data?.message || 'Bu satış için kayıtlı kamera görüntüsü bulunamadı.');
+        return;
+      }
+      openEvidencePlayer({
+        title: `Satış Anı Kamera Kaydı (${label || receiptNo || saleId || ''})`,
+        subtitle: data.summary || String(data.occurred_at || soldAt || ''),
+        clipRel: data.clip_rel,
+        startSec: data.start_sec || 0,
+        snapshotRel: data.snapshot_rel
+      });
+    } catch (_) {
+      if (typeof window.showToast === 'function') window.showToast('Kamera kaydı yüklenemedi.');
+    }
+  }
+
+  async function openActivityTimelineModal(initialKind = 'all', dateOverride = '') {
+    ensureContainers();
+    const pm = document.getElementById('gm-evidence-player-modal');
+    if (!pm) return;
+    pm.classList.add('open');
+    pm.innerHTML = `<div class="gm-ai-dialog" style="width:min(940px, 100%);">⏳ Saatlik giriş, çıkış ve raf hareketleri yükleniyor...</div>`;
+
+    try {
+      const qs = new URLSearchParams({ kind: initialKind || 'all' });
+      if (dateOverride) qs.set('date', dateOverride);
+      const res = await cameraFetch(`/api/camera/activity?${qs.toString()}`, { cache: 'no-store' });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data?.message || 'Aktivite verisi alınamadı.');
+
+      const sum = data.summary || {};
+      const dates = Array.isArray(data.available_dates) ? data.available_dates : [data.date];
+      const kinds = [
+        ['all', 'Tümü'],
+        ['entry', `🟢 Girişler (${sum.entries || 0})`],
+        ['exit', `🚪 Çıkışlar (${sum.exits || 0})`],
+        ['shelf', `📦 Raf Alımları (${sum.shelves || 0})`],
+        ['unpaid', `⚠️ Fişsiz / Alarm (${sum.unpaid || 0})`]
+      ];
+      const kindBadge = (ev) => {
+        if (ev.kind === 'customer_entry') return '<span style="color:#34d399; font-weight:800;">🟢 Giriş</span>';
+        if (ev.kind === 'customer_exit') return ev.receipt_cut ? '<span style="color:#38bdf8; font-weight:800;">🚪 Çıkış (Fişli)</span>' : '<span style="color:#fbbf24; font-weight:800;">🚪 Çıkış (Fişsiz)</span>';
+        if (ev.kind === 'shelf_pickup') return '<span style="color:#c084fc; font-weight:800;">📦 Raf Alımı</span>';
+        return '<span style="color:#f87171; font-weight:800;">🚨 Alarm</span>';
+      };
+
+      const hoursHtml = (data.hours || []).length
+        ? data.hours.map((h) => `
+          <div class="gm-ai-section" style="margin-bottom:10px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px; border-bottom:1px solid #334155; padding-bottom:6px;">
+              <b style="font-size:0.92rem; color:#7dd3fc;">🕒 ${escHtml(h.label)}</b>
+              <div style="font-size:0.74rem; color:#cbd5e1; display:flex; gap:10px;">
+                <span>🟢 ${h.entries} Giriş</span>
+                <span>🚪 ${h.exits} Çıkış</span>
+                <span>📦 ${h.shelves} Raf</span>
+                ${h.unpaid > 0 ? `<span style="color:#fbbf24; font-weight:800;">⚠️ ${h.unpaid} Fişsiz</span>` : ''}
+              </div>
+            </div>
+            <div style="display:flex; flex-direction:column; gap:6px;">
+              ${(h.items || []).map((ev, idx) => {
+                const snap = ev.snapshot_rel || ev.after_snapshot_rel || ev.before_snapshot_rel || '';
+                const hasMedia = Boolean(ev.clip_rel || snap);
+                return `
+                  <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; background:#0f172a; border:1px solid #334155; border-radius:8px; padding:6px 9px;">
+                    <div style="display:flex; align-items:center; gap:9px; min-width:0;">
+                      ${snap ? `<img src="/api/camera/media/${encodeURI(snap)}" class="gm-avatar-thumb">` : '<span style="width:44px; text-align:center;">📷</span>'}
+                      <div style="min-width:0;">
+                        <div style="font-size:0.78rem; display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                          <b>${escHtml(String(ev.occurred_at || '').slice(11, 19))}</b>
+                          ${kindBadge(ev)}
+                          ${ev.receipt_no ? `<span style="color:#34d399; font-weight:700;">Fiş #${escHtml(ev.receipt_no)}</span>` : ''}
+                        </div>
+                        <div style="font-size:0.73rem; color:#94a3b8; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escHtml(ev.summary || ev.customer_label || '')}</div>
+                      </div>
+                    </div>
+                    ${hasMedia ? `<button type="button" class="gm-guard-btn play" data-act-clip="${escHtml(ev.clip_rel || '')}" data-act-off="${Math.max(0, Number(ev.clip_offset_sec || 0) - 5)}" data-act-snap="${escHtml(snap)}" data-act-title="${escHtml(ev.occurred_at || '')}" data-act-sub="${escHtml(ev.summary || '')}">🎬 O Anı İzle</button>` : ''}
+                  </div>`;
+              }).join('')}
+            </div>
+          </div>`).join('')
+        : `<div class="gm-ai-section" style="text-align:center; color:#94a3b8; padding:24px;">Seçilen tarihte bu filtreye ait hareket bulunamadı.</div>`;
+
+      pm.innerHTML = `
+        <div class="gm-ai-dialog" style="width:min(960px, 100%);">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; border-bottom:1px solid #334155; padding-bottom:10px; margin-bottom:10px;">
+            <div>
+              <div style="font-weight:800; font-size:1.05rem;">🕒 Saatlik Giriş / Çıkış & Raf Hareketleri</div>
+              <div style="font-size:0.76rem; color:#94a3b8;">Giren, çıkan, raftan ürün alımı ve fişsiz çıkış kontrollerini saat saat inceleyin.</div>
+            </div>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <select id="gm-act-date" style="padding:6px 9px; border-radius:7px; border:1px solid #475569; background:#020617; color:#fff; font-size:0.78rem;">
+                ${dates.map((d) => `<option value="${escHtml(d)}" ${d === data.date ? 'selected' : ''}>${escHtml(d)}</option>`).join('')}
+              </select>
+              <button type="button" class="gm-guard-btn" id="gm-act-close">✕ Kapat</button>
+            </div>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px;">
+            ${kinds.map(([k, lbl]) => `<button type="button" class="gm-guard-btn ${data.kind === k || (k === 'all' && !data.kind) ? 'ok' : ''}" data-act-kind="${k}">${escHtml(lbl)}</button>`).join('')}
+          </div>
+          ${hoursHtml}
+        </div>
+      `;
+      pm.querySelector('#gm-act-close')?.addEventListener('click', closeEvidencePlayer);
+      pm.querySelector('#gm-act-date')?.addEventListener('change', (e) => openActivityTimelineModal(initialKind, e.target.value));
+      pm.querySelectorAll('[data-act-kind]').forEach((b) => {
+        b.addEventListener('click', () => openActivityTimelineModal(b.getAttribute('data-act-kind'), data.date));
+      });
+      pm.querySelectorAll('[data-act-clip]').forEach((b) => {
+        b.addEventListener('click', () => openEvidencePlayer({
+          title: `Olay Anı (${b.getAttribute('data-act-title')})`,
+          subtitle: b.getAttribute('data-act-sub') || '',
+          clipRel: b.getAttribute('data-act-clip') || null,
+          startSec: Number(b.getAttribute('data-act-off') || 0),
+          snapshotRel: b.getAttribute('data-act-snap') || null
+        }));
+      });
+    } catch (err) {
+      pm.innerHTML = `<div class="gm-ai-dialog" style="width:min(600px,100%);"><div style="color:#f87171; margin-bottom:10px;">⚠️ ${escHtml(err.message)}</div><button type="button" class="gm-guard-btn" id="gm-act-close">Kapat</button></div>`;
+      pm.querySelector('#gm-act-close')?.addEventListener('click', closeEvidencePlayer);
+    }
+  }
+
+  async function openContinuousRecordingsModal(dateOverride = '') {
+    ensureContainers();
+    const pm = document.getElementById('gm-evidence-player-modal');
+    if (!pm) return;
+    pm.classList.add('open');
+    pm.innerHTML = `<div class="gm-ai-dialog" style="width:min(1040px, 100%);">⏳ Sürekli kayıtlar ve hareketli dakikalar yükleniyor...</div>`;
+
+    try {
+      const qs = new URLSearchParams();
+      if (dateOverride) qs.set('date', dateOverride);
+      const res = await cameraFetch(`/api/camera/recordings?${qs.toString()}`, { cache: 'no-store' });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data?.message || 'Kayıt listesi alınamadı.');
+
+      const segs = Array.isArray(data.segments) ? data.segments : [];
+      const dates = Array.isArray(data.available_dates) ? data.available_dates : [data.date];
+      const tagLabel = (t) => ({ entry: '🟢 Giriş', exit: '🚪 Çıkış', shelf: '📦 Raf', sale: '🧾 Satış', cleaning: '🧹 Temizlik' })[t] || t;
+
+      const allMinutes = [];
+      segs.forEach((s, si) => {
+        (s.motion_minutes || []).forEach((m) => {
+          allMinutes.push({ ...m, segIdx: si, clip_rel: s.clip_rel });
+        });
+      });
+      allMinutes.sort((a, b) => String(b.minute || '').localeCompare(String(a.minute || '')));
+
+      let activeClipRel = segs[0]?.clip_rel || '';
+      pm.innerHTML = `
+        <div class="gm-ai-dialog" style="width:min(1060px, 100%);">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; border-bottom:1px solid #334155; padding-bottom:10px; margin-bottom:12px;">
+            <div>
+              <div style="font-weight:800; font-size:1.05rem;">📹 Sürekli Kamera Kayıtları — Dakika Dakika Hareket Zaman Çizelgesi</div>
+              <div style="font-size:0.76rem; color:#94a3b8;">Hareket algılanan herhangi bir dakikaya tıklayın; kayıt doğrudan o saniyeden açılır.</div>
+            </div>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <select id="gm-rec-date" style="padding:6px 9px; border-radius:7px; border:1px solid #475569; background:#020617; color:#fff; font-size:0.78rem;">
+                ${dates.map((d) => `<option value="${escHtml(d)}" ${d === data.date ? 'selected' : ''}>${escHtml(d)}</option>`).join('')}
+              </select>
+              <button type="button" class="gm-guard-btn" id="gm-rec-close">✕ Kapat</button>
+            </div>
+          </div>
+          ${segs.length ? `
+          <div style="display:grid; grid-template-columns:minmax(220px, 0.9fr) minmax(0, 2fr); gap:12px; align-items:start;">
+            <div style="display:flex; flex-direction:column; gap:6px; max-height:460px; overflow-y:auto;">
+              <div style="font-size:0.75rem; font-weight:800; color:#94a3b8;">Kayıt Dilimleri (${segs.length})</div>
+              ${segs.map((s, idx) => `
+                <button type="button" class="gm-guard-btn ${idx === 0 ? 'ok' : ''}" style="text-align:left; padding:8px 10px;" data-seg-idx="${idx}">
+                  <div style="font-weight:800; font-size:0.8rem;">${escHtml(String(s.started_at || '').slice(11, 16))} – ${escHtml(String(s.ended_at || '').slice(11, 16))} ${s.active ? '<span style="color:#fde68a;">● Canlı</span>' : ''}</div>
+                  <div style="font-size:0.7rem; opacity:0.85;">${(s.motion_minutes || []).length} hareketli dk · ${Math.max(1, Math.round(Number(s.duration_sec || 0) / 60))} dk kayıt</div>
+                </button>
+              `).join('')}
+            </div>
+            <div>
+              <video id="gm-rec-video" controls playsinline style="width:100%; max-height:360px; border-radius:10px; background:#000; border:1px solid #475569;" src="/api/camera/media/${encodeURI(activeClipRel)}"></video>
+              <div style="margin-top:10px;">
+                <div style="font-size:0.78rem; font-weight:800; color:#7dd3fc; margin-bottom:6px;">⏱️ Hareket Algılanan Dakikalar (${allMinutes.length}) — Tıklayınca o dakikada açılır</div>
+                <div style="display:flex; flex-wrap:wrap; gap:6px; max-height:140px; overflow-y:auto;">
+                  ${allMinutes.length ? allMinutes.map((m) => `
+                    <button type="button" class="gm-guard-btn" style="background:${(m.events || []).length ? '#1e3a8a' : '#1e293b'}; border:1px solid ${(m.events || []).length ? '#3b82f6' : '#475569'}; font-size:0.73rem;" data-min-clip="${escHtml(m.clip_rel)}" data-min-off="${Math.max(0, Number(m.offset_sec || 0))}">
+                      <b>${escHtml(m.minute)}</b>${(m.events || []).length ? ' · ' + m.events.map(tagLabel).join(' ') : ' · Hareket'}
+                    </button>
+                  `).join('') : '<span style="font-size:0.76rem; color:#94a3b8;">Bu tarihte henüz hareketli dakika işaretlenmedi.</span>'}
+                </div>
+              </div>
+            </div>
+          </div>` : `<div class="gm-ai-section" style="text-align:center; color:#94a3b8; padding:26px;">Seçili tarihte (${escHtml(data.date)}) sürekli kamera kaydı bulunamadı.</div>`}
+        </div>
+      `;
+      pm.querySelector('#gm-rec-close')?.addEventListener('click', closeEvidencePlayer);
+      pm.querySelector('#gm-rec-date')?.addEventListener('change', (e) => openContinuousRecordingsModal(e.target.value));
+
+      const playAt = (clipRel, offsetSec) => {
+        const vEl = pm.querySelector('#gm-rec-video');
+        if (!vEl || !clipRel) return;
+        const targetSrc = `/api/camera/media/${encodeURI(clipRel)}`;
+        const seekNow = () => {
+          try { vEl.currentTime = Math.max(0, Math.min(Number(offsetSec || 0), Math.max(0, (vEl.duration || offsetSec) - 1))); vEl.play().catch(() => {}); } catch (_) {}
+        };
+        if (activeClipRel !== clipRel) {
+          activeClipRel = clipRel;
+          vEl.src = targetSrc;
+          vEl.addEventListener('loadedmetadata', seekNow, { once: true });
+        } else {
+          seekNow();
+        }
+      };
+
+      pm.querySelectorAll('[data-seg-idx]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const s = segs[Number(b.getAttribute('data-seg-idx'))];
+          if (!s) return;
+          pm.querySelectorAll('[data-seg-idx]').forEach((x) => x.classList.remove('ok'));
+          b.classList.add('ok');
+          playAt(s.clip_rel, 0);
+        });
+      });
+      pm.querySelectorAll('[data-min-clip]').forEach((b) => {
+        b.addEventListener('click', () => {
+          playAt(b.getAttribute('data-min-clip'), Number(b.getAttribute('data-min-off') || 0));
+        });
+      });
+    } catch (err) {
+      pm.innerHTML = `<div class="gm-ai-dialog" style="width:min(600px,100%);"><div style="color:#f87171; margin-bottom:10px;">⚠️ ${escHtml(err.message)}</div><button type="button" class="gm-guard-btn" id="gm-rec-close">Kapat</button></div>`;
+      pm.querySelector('#gm-rec-close')?.addEventListener('click', closeEvidencePlayer);
+    }
+  }
+
+  window.openGallusCameraEvidencePlayer = openEvidencePlayer;
+  window.openGallusSaleCameraVideo = openSaleCameraVideo;
+  window.openGallusActivityTimeline = openActivityTimelineModal;
+  window.openGallusRecordingsModal = openContinuousRecordingsModal;
 
   let staffLiveTimer = null;
   let staffEnrollRunning = false;
@@ -962,6 +1217,7 @@
     const toolLabel = toolMap[latestStats.active_cleaning_tool] || '🧹 Süpürge / Temizlik Algılandı';
 
     const elEntries = document.getElementById('gm-bar-entries');
+    const elExits = document.getElementById('gm-bar-exits');
     const elPasser = document.getElementById('gm-bar-passerby');
     const elClean = document.getElementById('gm-bar-clean');
     const elCleanChip = document.getElementById('gm-bar-clean-chip');
@@ -975,6 +1231,7 @@
     const gpuFps = Number(latestStats.gpu_fps || 0);
 
     if (elEntries) elEntries.textContent = String(entries);
+    if (elExits) elExits.textContent = String(Number(latestStats.customer_exits || 0));
     if (elPasser) elPasser.textContent = String(passer);
     if (elClean) elClean.textContent = `%${cleanScore}`;
     if (elGpu) {
@@ -1145,13 +1402,15 @@
                   const faceBadge = sf.face_enrolled ? ` · 🧠 Yüz x${Number(sf.face_poses_stored || 1)}` : '';
                   const bodyBadge = Number(sf.body_poses_stored || 0) > 0 ? ` · 🧍 Vücut x${Number(sf.body_poses_stored)}` : '';
                   const autoBadge = Number(sf.auto_enriched_count || 0) > 0 ? ` · ♻ Oto +${Number(sf.auto_enriched_count)}` : '';
+                  const autoStaffTag = sf.auto_learned ? ' <span style="background:#065f46; color:#6ee7b7; padding:1px 5px; border-radius:4px; font-size:0.66rem; font-weight:800;">🤖 Oto-Tanındı</span>' : '';
                   return `
                   <div style="display:flex; align-items:center; gap:8px; background:#0f172a; border:1px solid #334155; border-radius:9px; padding:6px 10px;">
                     ${sf.photo_rel ? `<img src="/api/camera/media/${encodeURI(sf.photo_rel)}" class="gm-avatar-thumb" data-zoom-img="${escHtml(sf.photo_rel)}" data-zoom-title="${escHtml(sf.name)}">` : '<span style="font-size:1.3rem;">👤</span>'}
                     <div style="font-size:0.75rem;">
-                      <b>${escHtml(sf.name)}</b> <span style="color:#38bdf8;">[${pt}]</span>
+                      <b>${escHtml(sf.name)}</b> <span style="color:#38bdf8;">[${pt}]</span>${autoStaffTag}
                       <div style="color:#94a3b8; font-size:0.7rem;">${escHtml(sf.role || '')}${faceBadge}${bodyBadge}${autoBadge}</div>
                     </div>
+                    <button type="button" class="gm-guard-btn" data-rename-staff="${escHtml(sf.id)}" data-rename-cur="${escHtml(sf.name)}" style="padding:3px 7px; font-size:0.69rem;">✏️ İsim</button>
                     <button type="button" class="gm-guard-btn sale" data-enrich-tapo="${escHtml(sf.id)}" data-enrich-name="${escHtml(sf.name)}" data-enrich-role="${escHtml(sf.role || 'personel')}" data-enrich-type="${escHtml(sf.profile_type || 'staff')}" style="padding:3px 7px; font-size:0.69rem;">+ Tapo Açı</button>
                     <button type="button" class="gm-guard-btn alarm" data-del-staff="${escHtml(sf.id)}" style="padding:3px 7px; font-size:0.7rem;">Sil</button>
                   </div>`;
@@ -1252,6 +1511,20 @@
             initialRole: btn.getAttribute('data-enrich-role'),
             initialProfileType: btn.getAttribute('data-enrich-type')
           });
+        });
+      });
+      modal.querySelectorAll('[data-rename-staff]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const sid = btn.getAttribute('data-rename-staff');
+          const cur = btn.getAttribute('data-rename-cur') || '';
+          const nextName = window.prompt('Çalışanın yeni adını yazın:', cur);
+          if (!nextName || !nextName.trim()) return;
+          await cameraFetch('/api/camera/staff/rename', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ staff_id: sid, name: nextName.trim() })
+          });
+          openGuardDashboardModal();
         });
       });
       modal.querySelectorAll('[data-del-staff]').forEach((btn) => {

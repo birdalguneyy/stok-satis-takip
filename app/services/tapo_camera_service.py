@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from app.config import DATA_DIR, TURKEY_TZ, get_turkey_now, get_turkey_now_str
 from app.services.vision_pipeline import (
     AutoSceneLayoutDetector,
+    AutoStaffLearner,
     CustomerProfileBank,
     PTZZoneTracker,
     PersonAndBagTracker,
@@ -195,6 +196,8 @@ class TapoGuardianEngine:
         self.events_path = self.storage_dir / "tapo_tc71_events.json"
         self.staff_profiles_path = self.storage_dir / "staff_profiles.json"
         self.customer_profiles_path = self.storage_dir / "customer_profiles.json"
+        self.auto_staff_candidates_path = self.storage_dir / "auto_staff_candidates.json"
+        self._continuous_index_path = self.storage_dir / "continuous_recordings_index.json"
         self.on_theft_alert = on_theft_alert
 
         self._lock = threading.RLock()
@@ -203,6 +206,9 @@ class TapoGuardianEngine:
         if self.desktop_recording:
             self._apply_desktop_recording_policy(self._config)
         self._events: List[Dict[str, Any]] = self._load_events()
+        self._continuous_segments: List[Dict[str, Any]] = self._load_continuous_index()
+        self._active_segment: Optional[Dict[str, Any]] = None
+        self._last_index_flush_epoch: float = 0.0
         self._pending_pickups: List[Dict[str, Any]] = [
             e for e in self._events
             if e.get("kind") == "shelf_pickup" and e.get("status") in ("waiting_customer_exit", "waiting_receipt")
@@ -221,6 +227,7 @@ class TapoGuardianEngine:
             self.customer_profiles_path,
             similarity_threshold=0.78,
         )
+        self._auto_staff_learner = AutoStaffLearner(self.auto_staff_candidates_path)
         self._scene_detector = AutoSceneLayoutDetector()
         self._ptz_tracker = PTZZoneTracker()
         self._person_tracker = PersonAndBagTracker(
@@ -1486,6 +1493,254 @@ class TapoGuardianEngine:
                 logger.debug("Sistem açılış bildirimi callback uyarısı: %s", exc)
         return ev
 
+    def _load_continuous_index(self) -> List[Dict[str, Any]]:
+        if not self._continuous_index_path.is_file():
+            return []
+        try:
+            raw_txt = json.loads(self._continuous_index_path.read_text(encoding="utf-8"))
+            return raw_txt if isinstance(raw_txt, list) else []
+        except Exception:
+            return []
+
+    def _save_continuous_index_locked(self) -> None:
+        try:
+            self.storage_dir.mkdir(parents=True, exist_ok=True)
+            data = self._continuous_segments[-500:]
+            tmp = self._continuous_index_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self._continuous_index_path)
+        except Exception as exc:
+            logger.debug("Sürekli kayıt indeksi kaydedilemedi: %s", exc)
+
+    def _record_segment_minute(
+        self,
+        now_epoch: float,
+        timestamp_str: str,
+        *,
+        motion_score: float = 0.0,
+        event_tag: Optional[str] = None,
+    ) -> None:
+        with self._lock:
+            seg = self._active_segment
+            if not seg:
+                return
+            hhmm = str(timestamp_str or "")[11:16] or get_turkey_now_str("%H:%M")
+            mins = seg.setdefault("minutes", {})
+            entry = mins.get(hhmm)
+            offset_sec = max(0, int(now_epoch - float(seg.get("start_epoch") or now_epoch)))
+            if entry is None:
+                entry = {
+                    "minute": hhmm,
+                    "offset_sec": offset_sec,
+                    "motion_peak": round(float(motion_score or 0.0), 4),
+                    "events": [],
+                }
+                mins[hhmm] = entry
+            else:
+                entry["motion_peak"] = round(max(float(entry.get("motion_peak") or 0.0), float(motion_score or 0.0)), 4)
+            if event_tag and event_tag not in entry["events"]:
+                entry["events"].append(event_tag)
+            seg["end_epoch"] = now_epoch
+            seg["ended_at"] = timestamp_str
+            if (now_epoch - self._last_index_flush_epoch) >= 30.0:
+                self._last_index_flush_epoch = now_epoch
+                self._save_continuous_index_locked()
+
+    def _current_clip_ref(self, now_epoch: Optional[float] = None) -> Tuple[Optional[str], int]:
+        ts = float(now_epoch if now_epoch is not None else time.time())
+        seg = self._active_segment
+        if seg and seg.get("clip_rel"):
+            return str(seg["clip_rel"]), max(0, int(ts - float(seg.get("start_epoch") or ts)))
+        sess_clip = (self._active_motion_session or {}).get("clip_rel")
+        return (str(sess_clip), 0) if sess_clip else (None, 0)
+
+    def rename_staff(self, staff_id: str, new_name: str) -> Dict[str, Any]:
+        clean = str(new_name or "").strip()[:60]
+        if not staff_id or not clean:
+            return {"ok": False, "message": "Çalışan ID ve yeni isim zorunludur."}
+        with self._lock:
+            res = self._staff_bank.rename(staff_id, clean)
+            if not res:
+                return {"ok": False, "message": "Çalışan bulunamadı."}
+            return {"ok": True, "message": f"✅ Çalışan adı '{clean}' olarak güncellendi.", "staff": res}
+
+    def get_activity_timeline(self, *, date_filter: Optional[str] = None, kind: str = "all") -> Dict[str, Any]:
+        day_s = (str(date_filter).strip()[:10] if date_filter else get_turkey_now_str("%Y-%m-%d"))
+        allowed = {"customer_entry", "customer_exit", "shelf_pickup", "unpaid_exit_alarm", "product_stolen_alarm"}
+        kind_l = str(kind or "all").strip().lower()
+        with self._lock:
+            available_dates = sorted({str(e.get("occurred_at") or "")[:10] for e in self._events if len(str(e.get("occurred_at") or "")) >= 10}, reverse=True)
+            if day_s not in available_dates:
+                available_dates.insert(0, day_s)
+            day_evs = [
+                dict(e) for e in self._events
+                if str(e.get("occurred_at") or "")[:10] == day_s and e.get("kind") in allowed
+            ]
+        summary = {
+            "entries": sum(1 for e in day_evs if e.get("kind") == "customer_entry"),
+            "exits": sum(1 for e in day_evs if e.get("kind") == "customer_exit"),
+            "shelves": sum(1 for e in day_evs if e.get("kind") == "shelf_pickup"),
+            "unpaid": sum(1 for e in day_evs if (e.get("kind") == "customer_exit" and not e.get("receipt_cut")) or e.get("kind") in ("unpaid_exit_alarm", "product_stolen_alarm")),
+        }
+        if kind_l in ("entry", "entries", "customer_entry"):
+            day_evs = [e for e in day_evs if e.get("kind") == "customer_entry"]
+        elif kind_l in ("exit", "exits", "customer_exit"):
+            day_evs = [e for e in day_evs if e.get("kind") == "customer_exit"]
+        elif kind_l in ("shelf", "shelves", "shelf_pickup"):
+            day_evs = [e for e in day_evs if e.get("kind") == "shelf_pickup"]
+        elif kind_l in ("unpaid", "alarm", "alerts"):
+            day_evs = [e for e in day_evs if (e.get("kind") == "customer_exit" and not e.get("receipt_cut")) or e.get("kind") in ("unpaid_exit_alarm", "product_stolen_alarm")]
+
+        day_evs.sort(key=lambda x: str(x.get("occurred_at") or ""), reverse=True)
+        buckets: Dict[str, Dict[str, Any]] = {}
+        for ev in day_evs:
+            hh = str(ev.get("occurred_at") or "")[11:13] or "00"
+            h_key = f"{hh}:00"
+            b = buckets.setdefault(h_key, {
+                "hour": h_key,
+                "label": f"{hh}:00 – {hh}:59",
+                "entries": 0,
+                "exits": 0,
+                "shelves": 0,
+                "unpaid": 0,
+                "items": [],
+            })
+            k = ev.get("kind")
+            if k == "customer_entry":
+                b["entries"] += 1
+            elif k == "customer_exit":
+                b["exits"] += 1
+                if not ev.get("receipt_cut"):
+                    b["unpaid"] += 1
+            elif k == "shelf_pickup":
+                b["shelves"] += 1
+            elif k in ("unpaid_exit_alarm", "product_stolen_alarm"):
+                b["unpaid"] += 1
+            b["items"].append(ev)
+
+        hours_sorted = [buckets[k] for k in sorted(buckets.keys(), reverse=True)]
+        return {
+            "ok": True,
+            "date": day_s,
+            "kind": kind_l,
+            "available_dates": available_dates[:30],
+            "summary": summary,
+            "hours": hours_sorted,
+        }
+
+    def list_continuous_recordings(self, *, date_filter: Optional[str] = None) -> Dict[str, Any]:
+        day_s = (str(date_filter).strip()[:10] if date_filter else get_turkey_now_str("%Y-%m-%d"))
+        with self._lock:
+            all_segs = list(self._continuous_segments)
+            if self._active_segment and all(s.get("id") != self._active_segment.get("id") for s in all_segs):
+                all_segs.append(self._active_segment)
+            available_dates = sorted({str(s.get("date") or "")[:10] for s in all_segs if s.get("date")}, reverse=True)
+            if day_s not in available_dates:
+                available_dates.insert(0, day_s)
+            matched = []
+            for seg in all_segs:
+                if str(seg.get("date") or "")[:10] != day_s:
+                    continue
+                rel = str(seg.get("clip_rel") or "")
+                if not rel or not (self.storage_dir / rel).is_file():
+                    continue
+                raw_mins = seg.get("minutes") or {}
+                motion_mins = [dict(raw_mins[mk]) for mk in sorted(raw_mins.keys())]
+                matched.append({
+                    "id": seg.get("id"),
+                    "date": seg.get("date"),
+                    "clip_rel": rel,
+                    "started_at": seg.get("started_at"),
+                    "ended_at": seg.get("ended_at"),
+                    "start_epoch": seg.get("start_epoch"),
+                    "end_epoch": seg.get("end_epoch"),
+                    "duration_sec": max(0, int(float(seg.get("end_epoch") or seg.get("start_epoch") or 0) - float(seg.get("start_epoch") or 0))),
+                    "active": bool(self._active_segment and self._active_segment.get("id") == seg.get("id")),
+                    "motion_minutes": motion_mins,
+                })
+        matched.sort(key=lambda s: float(s.get("start_epoch") or 0.0), reverse=True)
+        return {
+            "ok": True,
+            "date": day_s,
+            "available_dates": available_dates[:30],
+            "segments": matched,
+        }
+
+    def find_sale_evidence(
+        self,
+        *,
+        sale_id: Optional[str] = None,
+        receipt_no: Optional[str] = None,
+        sold_at: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        sid = str(sale_id or "").strip()
+        rno = str(receipt_no or "").strip()
+        target_epoch: Optional[float] = None
+        if sold_at:
+            try:
+                norm = str(sold_at).replace("T", " ").strip()[:19]
+                dt = datetime.strptime(norm, "%Y-%m-%d %H:%M:%S").replace(tzinfo=TURKEY_TZ)
+                target_epoch = dt.timestamp()
+            except Exception:
+                target_epoch = None
+
+        with self._lock:
+            best_ev: Optional[Dict[str, Any]] = None
+            for ev in reversed(self._events):
+                if sid and str(ev.get("linked_sale_id") or "") == sid:
+                    best_ev = dict(ev)
+                    break
+                if rno and str(ev.get("receipt_no") or "") == rno:
+                    best_ev = dict(ev)
+                    break
+            if best_ev:
+                clip_rel = best_ev.get("clip_rel")
+                offset_sec = max(0, int(best_ev.get("clip_offset_sec") or 0) - 5) if best_ev.get("clip_offset_sec") is not None else 0
+                if clip_rel and (self.storage_dir / clip_rel).is_file():
+                    return {
+                        "ok": True,
+                        "matched": True,
+                        "source": "event",
+                        "clip_rel": clip_rel,
+                        "start_sec": offset_sec,
+                        "snapshot_rel": best_ev.get("sale_snapshot_rel") or best_ev.get("snapshot_rel"),
+                        "occurred_at": best_ev.get("occurred_at"),
+                        "summary": best_ev.get("summary") or "",
+                    }
+
+            if target_epoch is not None:
+                all_segs = list(self._continuous_segments)
+                if self._active_segment and all(s.get("id") != self._active_segment.get("id") for s in all_segs):
+                    all_segs.append(self._active_segment)
+                for seg in reversed(all_segs):
+                    s_ep = float(seg.get("start_epoch") or 0.0)
+                    e_ep = float(seg.get("end_epoch") or s_ep + 900.0)
+                    rel = str(seg.get("clip_rel") or "")
+                    if s_ep - 10.0 <= target_epoch <= e_ep + 30.0 and rel and (self.storage_dir / rel).is_file():
+                        return {
+                            "ok": True,
+                            "matched": True,
+                            "source": "continuous_segment",
+                            "clip_rel": rel,
+                            "start_sec": max(0, int(target_epoch - s_ep) - 5),
+                            "snapshot_rel": (best_ev or {}).get("sale_snapshot_rel") or (best_ev or {}).get("snapshot_rel"),
+                            "occurred_at": sold_at,
+                            "summary": f"Satış anı kaydı ({str(sold_at)[-8:]})",
+                        }
+
+            if best_ev and (best_ev.get("sale_snapshot_rel") or best_ev.get("snapshot_rel")):
+                return {
+                    "ok": True,
+                    "matched": True,
+                    "source": "snapshot_only",
+                    "clip_rel": None,
+                    "start_sec": 0,
+                    "snapshot_rel": best_ev.get("sale_snapshot_rel") or best_ev.get("snapshot_rel"),
+                    "occurred_at": best_ev.get("occurred_at"),
+                    "summary": best_ev.get("summary") or "",
+                }
+        return {"ok": False, "matched": False, "message": "Bu satış için kayıtlı kamera görüntüsü bulunamadı."}
+
     def cleanup_old_recordings(self, *, now_epoch: Optional[float] = None) -> int:
         """max_storage_days süresini aşan günlük video/snapshot klasörlerini temizler."""
         ts = float(now_epoch if now_epoch is not None else time.time())
@@ -1500,6 +1755,9 @@ class TapoGuardianEngine:
                 if child.is_dir() and re.match(r"^\d{4}-\d{2}-\d{2}$", child.name) and child.name < cutoff:
                     shutil.rmtree(child, ignore_errors=True)
                     removed += 1
+            with self._lock:
+                self._continuous_segments = [s for s in self._continuous_segments if str(s.get("date") or "") >= cutoff]
+                self._save_continuous_index_locked()
         except Exception:
             pass
         return removed
@@ -1641,6 +1899,7 @@ class TapoGuardianEngine:
                 self.stop_continuous_alarm(resolved_by=f"Fiş {rec_no}")
 
             # 2) Fiş için doğrudan kamera-fiş kaydı da oluştur (hangi fiş hangi müşteriye ait görünsün)
+            c_rel_now, c_off_now = self._current_clip_ref(ts)
             if not matched_motion:
                 self._events.append({
                     "id": f"cam_sale_{uuid.uuid4().hex[:10]}",
@@ -1657,11 +1916,13 @@ class TapoGuardianEngine:
                     "items_summary": items_summary,
                     "snapshot_rel": snap_rel,
                     "sale_snapshot_rel": snap_rel,
-                    "clip_rel": (self._active_motion_session or {}).get("clip_rel"),
+                    "clip_rel": c_rel_now,
+                    "clip_offset_sec": c_off_now,
                     "match_confidence": 0.90 if snap_rel else 0.70,
                     "status": "matched_sale",
                     "summary": f"🧾 Fiş Kesildi ({rec_no}) — Müşteri: {cust_display} · {sale_info['total_amount']:.2f} ₺",
                 })
+            self._record_segment_minute(ts, sold_str, event_tag="sale")
 
             # 3) Bekleyen raf ürün alımlarını ('waiting_customer_exit' veya 'waiting_receipt') zaman penceresine göre eşleştir!
             matched_pickups = 0
@@ -1747,7 +2008,8 @@ class TapoGuardianEngine:
                 "customer_name": None,
                 "before_snapshot_rel": before_rel,
                 "after_snapshot_rel": after_rel,
-                "clip_rel": clip_rel or (self._active_motion_session or {}).get("clip_rel"),
+                "clip_rel": clip_rel or self._current_clip_ref(ts)[0],
+                "clip_offset_sec": self._current_clip_ref(ts)[1],
                 "status": "waiting_customer_exit",
                 "summary": f"📦 Raftan Ürün Alındı ({shelf_name}) — Müşteri çıkışı ve fiş kesimi bekleniyor...",
             }
@@ -2408,10 +2670,14 @@ class TapoGuardianEngine:
 
             # 1.4) GTX 1070 GPU canlı analiz hattı (YOLO11s + ByteTrack + OIV7 poşet + fiş kontrol)
             gpu_an = self._get_gpu_analyzer()
+            gpu_handled_counting = False
+            gpu_res: Optional[Dict[str, Any]] = None
             if gpu_an is not None and not broom_cleaning_now:
                 try:
                     gpu_an.update_entry_line(door_x, inside_side="left" if str(self._person_tracker.outside_side) == "right" else "right")
                     gpu_res = gpu_an.process_frame(frame, now_epoch=ts)
+                    gpu_handled_counting = True
+                    c_rel_g, c_off_g = self._current_clip_ref(ts)
                     with self._lock:
                         self._gpu_metrics = {
                             "vision_engine": gpu_res.get("vision_engine"),
@@ -2421,6 +2687,48 @@ class TapoGuardianEngine:
                             "unreceipted_customer_exits": gpu_res.get("unreceipted_customer_exits", 0),
                             "unreceipted_exit_rate_pct": gpu_res.get("unreceipted_exit_rate_pct", 0.0),
                         }
+                        lbls_g = gpu_res.get("track_labels") or {}
+                        for gid in (gpu_res.get("new_entry_ids") or []):
+                            snap_ge = self._save_snapshot_bytes(cur_jpeg, "musteri_giris", now_str)
+                            cl_ge = lbls_g.get(str(gid)) or f"Müşteri #{gid}"
+                            self._events.append({
+                                "id": f"entry_g_{uuid.uuid4().hex[:10]}",
+                                "kind": "customer_entry",
+                                "camera_model": self._config.get("camera_model") or "Tapo TC71",
+                                "occurred_at": now_str,
+                                "epoch": ts,
+                                "track_id": gid,
+                                "customer_label": cl_ge,
+                                "receipt_cut": False,
+                                "snapshot_rel": snap_ge,
+                                "clip_rel": c_rel_g,
+                                "clip_offset_sec": c_off_g,
+                                "status": "customer_entered",
+                                "summary": f"🟢 Müşteri Dükkana Girdi ({cl_ge})",
+                            })
+                            self._record_segment_minute(ts, now_str, event_tag="entry")
+                        for gid in (gpu_res.get("new_exit_ids") or []):
+                            snap_gx = self._save_snapshot_bytes(cur_jpeg, "musteri_cikis", now_str)
+                            cl_gx = lbls_g.get(str(gid)) or f"Müşteri #{gid}"
+                            paid_gx = any(float(s.get("epoch") or 0.0) >= ts - 300.0 for s in self._recent_sales)
+                            self._events.append({
+                                "id": f"exit_g_{uuid.uuid4().hex[:10]}",
+                                "kind": "customer_exit",
+                                "camera_model": self._config.get("camera_model") or "Tapo TC71",
+                                "occurred_at": now_str,
+                                "epoch": ts,
+                                "track_id": gid,
+                                "customer_label": cl_gx,
+                                "receipt_cut": paid_gx,
+                                "snapshot_rel": snap_gx,
+                                "clip_rel": c_rel_g,
+                                "clip_offset_sec": c_off_g,
+                                "status": "customer_exited_paid" if paid_gx else "customer_exited_unpaid",
+                                "summary": f"🚪 Müşteri Çıkışı ({cl_gx}) — {'✅ Fiş kesildi' if paid_gx else '⚠️ Fiş kesilmedi'}",
+                            })
+                            self._record_segment_minute(ts, now_str, event_tag="exit")
+                        if gpu_res.get("new_entry_ids") or gpu_res.get("new_exit_ids"):
+                            self._save_events()
                         for r_al in (gpu_res.get("receipt_alerts") or []):
                             if (ts - self._last_receipt_check_epoch) < 10.0:
                                 continue
@@ -2466,6 +2774,31 @@ class TapoGuardianEngine:
                 for tr in tracker_res["active_tracks"]:
                     bx, by, bw_t, bh_t = tr.box
                     self._scene_detector.record_footpoint((bx + bw_t / 2.0) / float(w_s), min(0.99, (by + bh_t) / float(h_s)))
+                    if not tr.is_staff and not tr.holding_broom and tr.dwell_seconds >= 45.0 and tr.embedding is not None:
+                        auto_photo = self._save_person_portrait(tr.box, "staff_thumbs", f"auto_staff_{tr.track_id}") if tr.dwell_seconds >= 420.0 else None
+                        promoted = self._auto_staff_learner.observe_track(
+                            tr,
+                            now_epoch=ts,
+                            timestamp_str=now_str,
+                            photo_rel=auto_photo,
+                            staff_bank=self._staff_bank,
+                        )
+                        if promoted:
+                            self._events = [
+                                e for e in self._events
+                                if not (e.get("kind") == "customer_entry" and e.get("track_id") == tr.track_id)
+                            ]
+                            self._events.append({
+                                "id": f"autostaff_{uuid.uuid4().hex[:8]}",
+                                "kind": "auto_staff_learned",
+                                "occurred_at": now_str,
+                                "epoch": ts,
+                                "staff_id": promoted["id"],
+                                "staff_name": promoted["name"],
+                                "status": "staff_auto_learned",
+                                "summary": f"🤖 Yeni çalışan otomatik tanındı: {promoted['name']}",
+                            })
+                            self._save_events()
                     if not tr.is_staff and not tr.holding_broom and tr.customer_profile_id is None and tr.embedding is not None:
                         prof = self._customer_bank.identify_or_create(tr.embedding, timestamp=now_str)
                         tr.customer_profile_id = prof["id"]
@@ -2502,7 +2835,7 @@ class TapoGuardianEngine:
                         "summary": f"👤 Çalışan algılandı ({tr.staff_name}) — Müşteri sayımına eklenmedi.",
                     })
 
-                for tr in tracker_res["new_entries"]:
+                for tr in ([] if gpu_handled_counting else tracker_res["new_entries"]):
                     self._scene_detector.record_track_boundary_point(tr.centroid[0] / float(w_s), tr.centroid[1] / float(h_s))
                     snap_rel = self._save_snapshot_bytes(cur_jpeg, "musteri_giris", now_str)
                     if tr.customer_profile_id is None:
@@ -2527,10 +2860,12 @@ class TapoGuardianEngine:
                         "carrying_bag": tr.carrying_bag,
                         "receipt_cut": False,
                         "snapshot_rel": snap_rel,
-                        "clip_rel": (self._active_motion_session or {}).get("clip_rel"),
+                        "clip_rel": self._current_clip_ref(ts)[0],
+                        "clip_offset_sec": self._current_clip_ref(ts)[1],
                         "status": "customer_entered",
                         "summary": f"🟢 Müşteri Dükkana Girdi ({tr.customer_label or f'İz #{tr.track_id}'})",
                     })
+                    self._record_segment_minute(ts, now_str, event_tag="entry")
 
             # A track touching a shelf is not an incident on the desktop.
             if not self.desktop_recording:
@@ -2564,7 +2899,7 @@ class TapoGuardianEngine:
                     )
 
             # Dükkandan Çıkış: 1) Bir şey almadan çıktıysa POS'ta sor, 2) Raf teması varsa 2x BİP BİP + çalışan müdahale sayacı, 3) Ürün eksildiyse 3x BİP BİP BİP!
-            for tr in tracker_res["new_exits"]:
+            for tr in ([] if gpu_handled_counting else tracker_res["new_exits"]):
                 with self._lock:
                     self._scene_detector.record_track_boundary_point(tr.centroid[0] / float(w_s), tr.centroid[1] / float(h_s))
                     snap_rel = self._save_snapshot_bytes(cur_jpeg, "musteri_cikis", now_str)
@@ -2587,7 +2922,8 @@ class TapoGuardianEngine:
                         "shelf_ids": list(tr.shelf_ids),
                         "receipt_cut": has_paid,
                         "snapshot_rel": snap_rel,
-                        "clip_rel": (self._active_motion_session or {}).get("clip_rel"),
+                        "clip_rel": self._current_clip_ref(ts)[0],
+                        "clip_offset_sec": self._current_clip_ref(ts)[1],
                         "status": "customer_exited_paid" if has_paid else "customer_exited_unpaid",
                         "summary": (
                             f"🚪 Müşteri Çıkışı ({cust_lbl}) — "
@@ -2842,8 +3178,8 @@ class TapoGuardianEngine:
             "pickups": new_pickups,
             "exits": exits_triggered,
             "alerts": alerts + instant_alarms,
-            "customer_entries": len(tracker_res["new_entries"]),
-            "customer_exits": len(tracker_res["new_exits"]),
+            "customer_entries": len(gpu_res.get("new_entry_ids") or []) if (gpu_handled_counting and gpu_res) else len(tracker_res["new_entries"]),
+            "customer_exits": len(gpu_res.get("new_exit_ids") or []) if (gpu_handled_counting and gpu_res) else len(tracker_res["new_exits"]),
             "staff_seen": len(tracker_res["staff_seen"]),
             "bags_count": int(tracker_res["bags_count"]),
             "ptz_status": ptz_status,
@@ -2893,22 +3229,29 @@ class TapoGuardianEngine:
 
     def _record_desktop_motion(self, cap, cv2, fps):
         policy = MotionRecordingPolicy()
-        clip = None
-        writer = None
+        seg_writer = None
         last_frame = 0.0
+        segment_duration_sec = 900.0
+        last_cleaning_log_ep = 0.0
 
-        def finish():
-            nonlocal writer, clip
-            if writer is None:
+        def finish_segment():
+            nonlocal seg_writer
+            if seg_writer is None:
                 return
-            writer.release()
-            writer = None
-            path = self.storage_dir / clip["clip_rel"]
-            if path.is_file() and path.stat().st_size > 200:
-                with self._lock:
-                    self._events.append(clip)
-                    self._save_events()
-            clip = None
+            try:
+                seg_writer.release()
+            except Exception:
+                pass
+            seg_writer = None
+            with self._lock:
+                if self._active_segment:
+                    rel = self._active_segment.get("clip_rel") or ""
+                    p_file = self.storage_dir / rel
+                    if p_file.is_file() and p_file.stat().st_size > 200:
+                        self._save_continuous_index_locked()
+                    else:
+                        self._continuous_segments = [s for s in self._continuous_segments if s.get("id") != self._active_segment.get("id")]
+                    self._active_segment = None
 
         try:
             while not self._stop_event.is_set() and self._config.get("enabled"):
@@ -2928,46 +3271,82 @@ class TapoGuardianEngine:
                 if (not self._config.get("record_to_pc", True)
                     or not self.storage_dir.is_dir()
                     or self.storage_dir.resolve().drive.casefold() != "e:"):
-                    finish()
+                    finish_segment()
                     continue
                 self.cleanup_old_recordings(now_epoch=now)
-                if clip and (clip["mode"] != mode or now - clip["epoch"] >= 45):
-                    finish()
-                if mode and writer is None:
+
+                if self._active_segment and (now - float(self._active_segment.get("start_epoch") or now)) >= segment_duration_sec:
+                    finish_segment()
+
+                if seg_writer is None:
                     if shutil.disk_usage(self.storage_dir).free < 2 * 1024**3:
                         self._last_error = "E: diskinde 2 GB boş alan kalmadığı için kamera kaydı duraklatıldı."
                         continue
                     timestamp = get_turkey_now_str()
                     folder = self._day_folder(timestamp)
-                    name = f"{mode}_{timestamp[11:19].replace(':', '')}_{uuid.uuid4().hex[:8]}.webm"
+                    hhmmss = timestamp[11:19].replace(":", "")
+                    name = f"cont_{hhmmss}_{uuid.uuid4().hex[:6]}.webm"
                     candidate = cv2.VideoWriter(str(folder / name), cv2.VideoWriter_fourcc(*"VP80"), fps, (640, 360))
                     if not candidate.isOpened():
                         candidate.release()
-                        name = f"{mode}_{timestamp[11:19].replace(':', '')}_{uuid.uuid4().hex[:8]}.mp4"
+                        name = f"cont_{hhmmss}_{uuid.uuid4().hex[:6]}.mp4"
                         candidate = cv2.VideoWriter(str(folder / name), cv2.VideoWriter_fourcc(*"mp4v"), fps, (640, 360))
                     if not candidate.isOpened():
                         candidate.release()
                         self._last_error = "E: diskinde video dosyası açılamadı."
                         continue
-                    writer = candidate
-                    clip = {
-                        "id": uuid.uuid4().hex, "mode": mode, "epoch": now, "occurred_at": timestamp,
-                        "kind": "cleaning_clip" if mode == "cleaning" else "motion_clip",
+                    seg_writer = candidate
+                    seg = {
+                        "id": uuid.uuid4().hex[:12],
+                        "date": folder.name,
                         "clip_rel": f"{folder.name}/{name}",
-                        "summary": "Olası temizlik hareketi algılandı" if mode == "cleaning" else "Hareket algılandı",
+                        "started_at": timestamp,
+                        "ended_at": timestamp,
+                        "start_epoch": now,
+                        "end_epoch": now,
+                        "minutes": {},
                     }
                     with self._lock:
+                        self._active_segment = seg
+                        self._continuous_segments.append(seg)
                         if self._active_motion_session:
-                            self._active_motion_session["clip_rel"] = clip["clip_rel"]
-                if writer is not None:
-                    writer.write(image)
+                            self._active_motion_session["clip_rel"] = seg["clip_rel"]
+                        self._save_continuous_index_locked()
+
+                seg_writer.write(image)
+                ts_now_str = get_turkey_now_str()
+                if result.get("motion_for_recording") or result.get("motion"):
+                    self._record_segment_minute(now, ts_now_str, motion_score=1.0 if result.get("motion_for_recording") else 0.5)
+                if result.get("customer_entries"):
+                    self._record_segment_minute(now, ts_now_str, motion_score=1.0, event_tag="entry")
+                if result.get("customer_exits"):
+                    self._record_segment_minute(now, ts_now_str, motion_score=1.0, event_tag="exit")
+                if result.get("pickups"):
+                    self._record_segment_minute(now, ts_now_str, motion_score=1.0, event_tag="shelf")
+                if mode == "cleaning" and (now - last_cleaning_log_ep) >= 60.0:
+                    last_cleaning_log_ep = now
+                    c_rel, c_off = self._current_clip_ref(now)
+                    self._record_segment_minute(now, ts_now_str, motion_score=1.0, event_tag="cleaning")
+                    if c_rel:
+                        with self._lock:
+                            self._events.append({
+                                "id": uuid.uuid4().hex,
+                                "mode": "cleaning",
+                                "epoch": now,
+                                "occurred_at": ts_now_str,
+                                "kind": "cleaning_clip",
+                                "clip_rel": c_rel,
+                                "clip_offset_sec": c_off,
+                                "summary": "Süpürge / paspas ile temizlik algılandı",
+                            })
+                            self._save_events()
         except OSError:
             self._last_error = "E: diski kamera kaydı için kullanılamıyor."
         except Exception as exc:
-            logger.exception("Desktop kamera hareket kaydı döngüsünde hata: %s", exc)
+            logger.exception("Desktop kamera sürekli kayıt döngüsünde hata: %s", exc)
             self._last_error = f"Kamera analiz hatası: {exc}"
         finally:
-            finish()
+            finish_segment()
 
     def _worker_loop(self) -> None:
         try:

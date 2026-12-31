@@ -369,6 +369,20 @@
               }
             }, "hk-mini-btn");
             detailSlot.append(meta, printBtn);
+            if (desktop) {
+              const videoBtn = button("📹 Satış Anı Kaydını İzle", (ev) => {
+                ev.stopPropagation();
+                if (typeof window.openGallusSaleCameraVideo === "function") {
+                  window.openGallusSaleCameraVideo({
+                    saleId: row.entity_id || row.id,
+                    receiptNo: row.receipt_no || dObj.receipt_no,
+                    soldAt: row.ts || dObj.sold_at,
+                    label: row.receipt_no ? `#${row.receipt_no}` : `#${row.entity_id || row.id}`,
+                  });
+                }
+              }, "hk-mini-btn");
+              detailSlot.append(videoBtn);
+            }
           } catch (_) {
             detailSlot.textContent = "Detay yüklenemedi.";
           }
@@ -378,15 +392,32 @@
         const rcpt = row.receipt_no ? `#${row.receipt_no}` : `#${row.entity_id || row.id || "-"}`;
         const summary = String(row.product_summary || row.summary || row.title || "Satış");
         const chev = el("span", "▾", "hk-chev");
-
-        line.append(
+        const nodes = [
           el("span", hhmm, "hk-col-time"),
           el("span", rcpt, "hk-col-rcpt"),
           el("span", payLabel(pm), "hk-col-pay"),
           el("span", summary, "hk-col-sum"),
           el("strong", money(amt), "hk-col-amt"),
-          chev
-        );
+        ];
+        if (desktop) {
+          const vMini = button("📹", (ev) => {
+            ev.stopPropagation();
+            if (typeof window.openGallusSaleCameraVideo === "function") {
+              window.openGallusSaleCameraVideo({
+                saleId: row.entity_id || row.id,
+                receiptNo: row.receipt_no,
+                soldAt: row.ts,
+                label: rcpt,
+              });
+            }
+          }, "hk-mini-btn");
+          vMini.title = "Bu satışın kamera kaydını izle";
+          nodes.push(vMini);
+        } else {
+          nodes.push(el("span", ""));
+        }
+        nodes.push(chev);
+        line.append(...nodes);
         const detailSlot = el("div", null, "hk-sale-detail");
         itemBox.append(line, detailSlot);
         listWrap.append(itemBox);
@@ -907,6 +938,18 @@
       button("Tarih / saat", () => { dialog.close(); openEditSaleDatetimeModal(sale.id, sale.sold_at, sale.total_amount, sale.customer_name); }),
       button("Satışı iptal et", () => { dialog.close(); promptCancelRecord("sale", sale.id, sale.sold_at, sale.total_amount); }),
     );
+    if (desktop) {
+      actions.append(button("📹 Satış Anı Kaydını İzle", () => {
+        if (typeof window.openGallusSaleCameraVideo === "function") {
+          window.openGallusSaleCameraVideo({
+            saleId: sale.id,
+            receiptNo: sale.receipt_no,
+            soldAt: sale.sold_at,
+            label: sale.receipt_no ? `#${sale.receipt_no}` : `#${sale.id}`,
+          });
+        }
+      }));
+    }
     return [panel(`Satış #${sale.receipt_no || sale.id}`, defs([
       ["Zaman", sale.sold_at], ["Çalışan", sale.created_by], ["Müşteri", sale.customer_name],
       ["Durum", statusText(sale.status)], ["Tutar", money(sale.total_amount)], ["Maliyet", money(data.cost)],

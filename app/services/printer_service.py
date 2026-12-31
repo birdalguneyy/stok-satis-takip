@@ -74,48 +74,44 @@ def build_fast_escpos_sale_bytes(
     out = bytearray()
     out.extend(b"\x1b@")       # Initialize
     out.extend(b"\x1bt\x00")   # Code page PC437 (ASCII safe)
-    out.extend(b"\x1b3\x1e")   # Line spacing
+    out.extend(b"\x1b3\x14")   # Compact line spacing (20 dots)
 
-    out.extend(b"\x1ba\x01\x1bE\x01\x1d!\x01")
-    out.extend((_ascii_tr(store_name or "SIPARIS BILGI FISI") + "\n").encode("ascii"))
-    out.extend(b"\x1d!\x00\x1bE\x00")
-    out.extend(b"SIPARIS BILGI FISI (MALI DEGERI YOKTUR)\n")
-    out.extend((sep + "\n").encode("ascii"))
+    out.extend(b"\x1ba\x01\x1bE\x01")
+    out.extend((_ascii_tr(store_name or "GALLUS MAMA") + "\n").encode("ascii"))
+    out.extend(b"\x1bE\x00\x1ba\x00")
 
-    out.extend(b"\x1ba\x00")
     rcpt = str(sale_data.get("receipt_no") or sale_data.get("sale_id") or sale_data.get("id") or "-")
     sold_at = _fmt_datetime(sale_data.get("sold_at"))
     is_ver = _is_veresiye_sale(sale_data)
-    ch_lbl = _channel_label(sale_data.get("channel"), is_veresiye=is_ver, payment_method=sale_data.get("payment_method"))
-    out.extend((_pad_lr(f"Fis No: {rcpt}", sold_at, width) + "\n").encode("ascii"))
-    out.extend((_pad_lr("Odeme:", ch_lbl, width) + "\n").encode("ascii"))
+    ch_short = "VERESIYE" if is_ver else ("POS" if str(sale_data.get("payment_method") or "").lower() in ("kart", "pos") else ("INTERNET" if str(sale_data.get("channel") or "").lower() == "internet" else "NAKIT"))
+    out.extend((_pad_lr(f"#{rcpt} {sold_at}", ch_short, width) + "\n").encode("ascii"))
     cust = str(sale_data.get("customer_name") or "").strip()
     if cust:
-        out.extend((f"Musteri: {_ascii_tr(cust)}\n").encode("ascii"))
+        out.extend((f"Musteri: {_ascii_tr(cust)[:width - 9]}\n").encode("ascii"))
     out.extend((sep + "\n").encode("ascii"))
 
     items = sale_data.get("items") or []
     for item in items:
         name = _ascii_tr(str(item.get("product_name") or item.get("name") or "Urun"))
         qty = float(item.get("quantity") or 1)
-        unit = _ascii_tr(str(item.get("unit") or "adet"))
         price = float(item.get("unit_price") or 0)
         subtotal = float(item.get("subtotal") or (qty * price))
-        out.extend((name[:width] + "\n").encode("ascii"))
-        detail = f"  {_fmt_qty(qty)} {unit} x {_fmt_money(price)}"
-        out.extend((_pad_lr(detail, f"{_fmt_money(subtotal).replace(chr(8378), str()).strip()} TL", width) + "\n").encode("ascii"))
+        sub_str = f"{_fmt_money(subtotal).replace(chr(8378), str()).strip()} TL"
+        prefix = f"{_fmt_qty(qty)}x "
+        max_name = max(8, width - len(sub_str) - len(prefix) - 1)
+        out.extend((_pad_lr(f"{prefix}{name[:max_name]}", sub_str, width) + "\n").encode("ascii"))
 
     out.extend((sep + "\n").encode("ascii"))
     total = float(sale_data.get("total_amount") or 0)
-    out.extend(b"\x1bE\x01\x1d!\x01")
+    out.extend(b"\x1bE\x01")
     out.extend((_pad_lr("TOPLAM", f"{_fmt_money(total).replace(chr(8378), str()).strip()} TL", width) + "\n").encode("ascii"))
-    out.extend(b"\x1d!\x00\x1bE\x00")
+    out.extend(b"\x1bE\x00")
 
     note = str(sale_data.get("note") or "").strip()
     if note:
-        out.extend((f"Not: {_ascii_tr(note)}\n").encode("ascii"))
+        out.extend((f"Not: {_ascii_tr(note)[:width - 5]}\n").encode("ascii"))
 
-    out.extend(b"\x1ba\x01\nTesekkur ederiz!\n\n\n")
+    out.extend(b"\x1ba\x01Bilgi fisidir, mali degeri yoktur.\n\n")
     if auto_cut:
         out.extend(b"\x1dV\x42\x00")
     return bytes(out)
@@ -427,16 +423,16 @@ def render_receipt_image(
     pad_x = int(12 * scale)
     content_w = width - (pad_x * 2)
 
-    f_veresiye = _load_font(max(34, int(56 * scale)), bold=True)
-    f_title = _load_font(max(18, int(28 * scale)), bold=True)
-    f_badge = _load_font(max(16, int(23 * scale)), bold=True)
-    f_meta_b = _load_font(max(14, int(20 * scale)), bold=True)
-    f_meta = _load_font(max(14, int(20 * scale)), bold=False)
-    f_item_name = _load_font(max(15, int(21 * scale)), bold=True)
-    f_item_detail = _load_font(max(14, int(19 * scale)), bold=False)
-    f_item_price = _load_font(max(14, int(20 * scale)), bold=True)
-    f_total_lbl = _load_font(max(18, int(26 * scale)), bold=True)
-    f_footer = _load_font(max(13, int(18 * scale)), bold=False)
+    f_veresiye = _load_font(max(26, int(42 * scale)), bold=True)
+    f_title = _load_font(max(16, int(24 * scale)), bold=True)
+    f_badge = _load_font(max(13, int(18 * scale)), bold=True)
+    f_meta_b = _load_font(max(12, int(17 * scale)), bold=True)
+    f_meta = _load_font(max(12, int(16 * scale)), bold=False)
+    f_item_name = _load_font(max(12, int(17 * scale)), bold=True)
+    f_item_detail = _load_font(max(12, int(16 * scale)), bold=False)
+    f_item_price = _load_font(max(12, int(17 * scale)), bold=True)
+    f_total_lbl = _load_font(max(16, int(23 * scale)), bold=True)
+    f_footer = _load_font(max(11, int(14 * scale)), bold=False)
 
     # First pass: measure height on a scratch canvas
     scratch = Image.new("L", (width, 64), 255)
@@ -549,30 +545,23 @@ def render_receipt_image(
     commands.append(("dashed", (pad_x, y, width - pad_x, y)))
     y += 8
 
-    # Product Items
+    # Product Items (kompakt tek satır)
     for it in normalized_items:
-        for line in _wrap_text(m_draw, it["product_name"], f_item_name, content_w):
-            _, h = _text_size(line, f_item_name)
-            commands.append(("text", (pad_x, y, line, f_item_name, 0)))
-            y += h + 3
-
-        detail_left = f"  {_fmt_qty(it['quantity'])} {it['unit']} x {_fmt_money(it['unit_price'])}"
         detail_right = _fmt_money(it["subtotal"])
         drw, drh = _text_size(detail_right, f_item_price)
-        _, dlh = _text_size(detail_left, f_item_detail)
-        commands.append(("text", (pad_x, y, detail_left, f_item_detail, 0)))
+        left_txt = f"{_fmt_qty(it['quantity'])}x {it['product_name']}"
+        max_lw = max(80, content_w - drw - 10)
+        while len(left_txt) > 8 and _text_size(left_txt, f_item_name)[0] > max_lw:
+            left_txt = left_txt[:-2] + "."
+        _, dlh = _text_size(left_txt, f_item_name)
+        commands.append(("text", (pad_x, y, left_txt, f_item_name, 0)))
         commands.append(("text", (width - pad_x - drw, y, detail_right, f_item_price, 0)))
-        y += max(dlh, drh) + 8
+        y += max(dlh, drh) + 3
 
     # Divider before totals
+    y += 2
     commands.append(("line", (pad_x, y, width - pad_x, y, 2)))
-    y += 8
-
-    # Total item count
-    qty_lbl = f"Toplam Kalem: {len(normalized_items)}  ({ _fmt_qty(total_qty) } birim)"
-    _, qh = _text_size(qty_lbl, f_meta)
-    commands.append(("text", (pad_x, y, qty_lbl, f_meta, 0)))
-    y += qh + 6
+    y += 5
 
     # If custom total override / discount was applied
     if normalized_items and abs(calc_total - total_amount) >= 0.01:

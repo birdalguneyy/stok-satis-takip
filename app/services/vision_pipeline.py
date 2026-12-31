@@ -186,6 +186,7 @@ class StaffReIDBank:
                 "samples": p["samples"],
                 "poses_stored": len(p.get("embeddings") or [p.get("embedding")]),
                 "photo_rel": p.get("photo_rel"),
+                "auto_learned": bool(p.get("auto_learned", False)),
                 "created_at": p.get("created_at", ""),
                 "last_seen_at": p.get("last_seen_at", ""),
             }
@@ -202,6 +203,7 @@ class StaffReIDBank:
         timestamp: str = "",
         staff_id: Optional[str] = None,
         photo_rel: Optional[str] = None,
+        auto_learned: bool = False,
     ) -> Optional[Dict[str, Any]]:
         vec = embedding if embedding is not None else extract_person_embedding(crop_bgr)
         if vec is None:
@@ -233,6 +235,10 @@ class StaffReIDBank:
                     p["embeddings"] = gallery[-8:]
                 if photo_rel:
                     p["photo_rel"] = photo_rel
+                if auto_learned and "auto_learned" not in p:
+                    p["auto_learned"] = True
+                elif not auto_learned:
+                    p["auto_learned"] = False
                 p["samples"] = n + 1
                 p["last_seen_at"] = timestamp or p.get("last_seen_at", "")
                 self._save()
@@ -253,6 +259,7 @@ class StaffReIDBank:
             "embedding": vec_list,
             "embeddings": [vec_list],
             "photo_rel": photo_rel,
+            "auto_learned": bool(auto_learned),
             "samples": 1,
             "created_at": timestamp,
             "last_seen_at": timestamp,
@@ -268,6 +275,25 @@ class StaffReIDBank:
             "photo_rel": photo_rel,
             "updated": False,
         }
+
+    def rename(self, staff_id: str, new_name: str) -> Optional[Dict[str, Any]]:
+        clean = str(new_name or "").strip()[:60]
+        if not clean:
+            return None
+        for p in self._profiles:
+            if p["id"] == staff_id:
+                p["name"] = clean
+                p["auto_learned"] = False
+                self._save()
+                return {
+                    "id": p["id"],
+                    "name": p["name"],
+                    "role": p["role"],
+                    "samples": p["samples"],
+                    "photo_rel": p.get("photo_rel"),
+                    "auto_learned": False,
+                }
+        return None
 
     def delete(self, staff_id: str) -> bool:
         before = len(self._profiles)
@@ -1277,8 +1303,8 @@ def analyze_cleaning_tool_near_person(
         edges_masked,
         rho=1,
         theta=np.pi / 180.0,
-        threshold=26,
-        minLineLength=max(30, int(ph * 0.44)),
+        threshold=28,
+        minLineLength=max(32, int(ph * 0.46)),
         maxLineGap=8,
     )
     if lines is not None:
@@ -1288,7 +1314,7 @@ def analyze_cleaning_tool_near_person(
             dx, dy = abs(lower[0] - upper[0]), lower[1] - upper[1]
             length = math.hypot(dx, dy)
             angle = math.degrees(math.atan2(dy, max(1, dx)))
-            if length < max(30, ph * 0.44) or not 20 <= angle <= 76:
+            if length < max(32, ph * 0.46) or not 20 <= angle <= 76:
                 continue
             grip_x, grip_y = x1 + upper[0], y1 + upper[1]
             tip_x, tip_y = x1 + lower[0], y1 + lower[1]
@@ -1308,7 +1334,7 @@ def analyze_cleaning_tool_near_person(
                 xs = np.clip(xs, 0, roi_fg.shape[1] - 1)
                 ys = np.clip(ys, 0, roi_fg.shape[0] - 1)
                 fg_ratio = float(np.mean(roi_fg[ys, xs] > 0))
-                if fg_ratio < 0.35:
+                if fg_ratio < 0.40:
                     continue
 
             radius = max(8, round(pw * 0.34))
@@ -1318,7 +1344,7 @@ def analyze_cleaning_tool_near_person(
             ]
             has_head_edges = (
                 head_edges.size > 0
-                and int(np.count_nonzero(head_edges, axis=1).max()) >= max(8, round(pw * 0.24))
+                and int(np.count_nonzero(head_edges, axis=1).max()) >= max(8, round(pw * 0.25))
             )
             if has_head_edges:
                 conf = min(0.98, 0.72 + (length / max(1.0, float(ph))) * 0.22)
@@ -1398,6 +1424,157 @@ class TrackedPerson:
     suspicion_reasons: List[str] = field(default_factory=list)
 
 
+class AutoStaffLearner:
+    """Sık ve uzun süre içeride kalan, fiş almayan tekrarlı kişileri otomatik çalışan olarak öğrenir."""
+
+    def __init__(
+        self,
+        candidates_path: Path,
+        *,
+        similarity_threshold: float = 0.78,
+        min_dwell_to_observe_sec: float = 45.0,
+        promote_dwell_sec: float = 480.0,
+        promote_sessions: int = 2,
+        single_session_promote_sec: float = 600.0,
+    ) -> None:
+        self.candidates_path = Path(candidates_path)
+        self.similarity_threshold = float(similarity_threshold)
+        self.min_dwell_to_observe_sec = float(min_dwell_to_observe_sec)
+        self.promote_dwell_sec = float(promote_dwell_sec)
+        self.promote_sessions = int(promote_sessions)
+        self.single_session_promote_sec = float(single_session_promote_sec)
+        self._candidates: List[Dict[str, Any]] = self._load()
+        self._track_state: Dict[int, Dict[str, Any]] = {}
+
+    def _load(self) -> List[Dict[str, Any]]:
+        if not self.candidates_path.is_file():
+            return []
+        try:
+            raw = json.loads(self.candidates_path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, list) else []
+        except Exception:
+            return []
+
+    def _save(self) -> None:
+        try:
+            self.candidates_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.candidates_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._candidates[-40:], ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.candidates_path)
+        except Exception as exc:
+            logger.debug("Oto-çalışan adayları kaydedilemedi: %s", exc)
+
+    def observe_track(
+        self,
+        tr: TrackedPerson,
+        *,
+        now_epoch: float,
+        timestamp_str: str = "",
+        photo_rel: Optional[str] = None,
+        staff_bank: Optional[StaffReIDBank] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if tr.is_staff or tr.has_receipt or tr.holding_broom:
+            return None
+        if tr.dwell_seconds < self.min_dwell_to_observe_sec or tr.embedding is None:
+            return None
+        vec = tr.embedding.astype(np.float32)
+        norm = float(np.linalg.norm(vec))
+        if norm < 1e-6:
+            return None
+        vec = vec / norm
+
+        day_s = str(timestamp_str or "")[:10] or "unknown"
+        tstate = self._track_state.get(tr.track_id)
+        if tstate is None:
+            tstate = {"last_dwell": 0.0, "candidate_id": None}
+            self._track_state[tr.track_id] = tstate
+            if len(self._track_state) > 200:
+                oldest = next(iter(self._track_state))
+                self._track_state.pop(oldest, None)
+
+        dwell_delta = max(0.0, float(tr.dwell_seconds) - float(tstate["last_dwell"]))
+        is_new_session = tstate["candidate_id"] is None
+        cand: Optional[Dict[str, Any]] = None
+        if tstate["candidate_id"]:
+            cand = next((c for c in self._candidates if c.get("id") == tstate["candidate_id"]), None)
+
+        if cand is None:
+            best_c = None
+            best_sim = 0.0
+            for c in self._candidates:
+                if c.get("promoted"):
+                    continue
+                cv_vec = np.array(c.get("embedding") or [], dtype=np.float32)
+                if cv_vec.size == vec.size:
+                    sim = cosine_similarity(vec, cv_vec)
+                    if sim > best_sim:
+                        best_sim = sim
+                        best_c = c
+            if best_c is not None and best_sim >= self.similarity_threshold:
+                cand = best_c
+            else:
+                cand = {
+                    "id": f"ast_{uuid.uuid4().hex[:8]}",
+                    "embedding": [round(float(x), 6) for x in vec],
+                    "total_dwell_sec": 0.0,
+                    "sessions_count": 0,
+                    "days_seen": [],
+                    "last_seen_at": timestamp_str,
+                    "promoted": False,
+                    "staff_id": None,
+                }
+                self._candidates.append(cand)
+
+        tstate["candidate_id"] = cand["id"]
+        tstate["last_dwell"] = float(tr.dwell_seconds)
+        if is_new_session:
+            cand["sessions_count"] = int(cand.get("sessions_count") or 0) + 1
+        cand["total_dwell_sec"] = round(float(cand.get("total_dwell_sec") or 0.0) + dwell_delta, 2)
+        if day_s not in (cand.get("days_seen") or []):
+            cand.setdefault("days_seen", []).append(day_s)
+        cand["last_seen_at"] = timestamp_str or cand.get("last_seen_at", "")
+
+        old_v = np.array(cand["embedding"], dtype=np.float32)
+        merged = 0.85 * old_v + 0.15 * vec
+        mn = float(np.linalg.norm(merged))
+        if mn > 1e-6:
+            cand["embedding"] = [round(float(x), 6) for x in (merged / mn)]
+
+        tot_dwell = float(cand["total_dwell_sec"])
+        sess_cnt = int(cand["sessions_count"])
+        should_promote = (
+            not cand.get("promoted")
+            and staff_bank is not None
+            and (
+                (tot_dwell >= self.promote_dwell_sec and sess_cnt >= self.promote_sessions)
+                or tot_dwell >= self.single_session_promote_sec
+            )
+        )
+        if should_promote:
+            existing_auto = sum(1 for p in staff_bank.list_public() if p.get("auto_learned") or str(p.get("name", "")).startswith("Oto-Çalışan"))
+            label = f"Oto-Çalışan #{existing_auto + 1}"
+            enrolled = staff_bank.enroll(
+                name=label,
+                embedding=np.array(cand["embedding"], dtype=np.float32),
+                role="oto-personel",
+                timestamp=timestamp_str,
+                photo_rel=photo_rel,
+                auto_learned=True,
+            )
+            if enrolled:
+                cand["promoted"] = True
+                cand["staff_id"] = enrolled["id"]
+                tr.is_staff = True
+                tr.staff_id = enrolled["id"]
+                tr.staff_name = enrolled["name"]
+                tr.staff_score = 0.90
+                self._save()
+                return enrolled
+        if is_new_session or dwell_delta >= 30.0:
+            self._save()
+        return None
+
+
 class PersonAndBagTracker:
     """MOG2 + centroid/mesafe tabanlı kişi takibi, poşet eşleştirme ve kapı geçiş yönü sayımı."""
 
@@ -1427,12 +1604,36 @@ class PersonAndBagTracker:
         self.tracks: Dict[int, TrackedPerson] = {}
         self._prev_mean_luma: Optional[float] = None
         self._flicker_cooldown: int = 0
+        self._recent_entry_records: List[Dict[str, Any]] = []
+        self._recent_exit_records: List[Dict[str, Any]] = []
+        self.door_hysteresis_norm: float = 0.04
+        self.crossing_cooldown_sec: float = 5.0
 
-    def _side_of_door(self, cx: float, frame_w: int) -> str:
+    def _side_of_door(self, cx: float, frame_w: int, prev_side: Optional[str] = None) -> str:
         line_x = self.door_line_x_norm * frame_w
+        band = self.door_hysteresis_norm * frame_w if prev_side is not None else 0.0
         if self.outside_side == "right":
+            if prev_side == "inside" and cx < line_x + band:
+                return "inside"
+            if prev_side == "outside" and cx > line_x - band:
+                return "outside"
             return "outside" if cx >= line_x else "inside"
+        if prev_side == "inside" and cx > line_x - band:
+            return "inside"
+        if prev_side == "outside" and cx < line_x + band:
+            return "outside"
         return "outside" if cx <= line_x else "inside"
+
+    def _is_duplicate_crossing(self, records: List[Dict[str, Any]], tr: TrackedPerson, now_epoch: float) -> bool:
+        records[:] = [r for r in records if (now_epoch - float(r["epoch"])) <= self.crossing_cooldown_sec]
+        for r in records:
+            dist = math.hypot(tr.centroid[0] - r["cx"], tr.centroid[1] - r["cy"])
+            if dist <= 55.0:
+                if tr.embedding is None or r.get("emb") is None:
+                    return True
+                if cosine_similarity(tr.embedding, r["emb"]) >= 0.72:
+                    return True
+        return False
 
     def update(
         self,
@@ -1608,7 +1809,7 @@ class PersonAndBagTracker:
                 tr.reclassified_as_staff = True
                 newly_identified_staff.append(tr)
 
-            cur_side = self._side_of_door(tr.centroid[0], w)
+            cur_side = self._side_of_door(tr.centroid[0], w, prev_side=tr.last_side)
             if cur_side == "inside":
                 tr.ever_inside = True
                 tr.inside_frames += 1
@@ -1616,19 +1817,28 @@ class PersonAndBagTracker:
                 tr.outside_frames += 1
 
             prev_side = tr.last_side
-            if prev_side is not None and cur_side != prev_side:
+            realistic_box = (tr.box[2] >= 16 and tr.box[3] >= 36)
+            if prev_side is not None and cur_side != prev_side and realistic_box:
                 if prev_side == "outside" and cur_side == "inside":
                     if tr.is_staff or tr.holding_broom:
                         staff_seen.append(tr)
-                    elif not tr.counted_entry:
-                        tr.counted_entry = True
-                        new_entries.append(tr)
+                    elif not tr.counted_entry and tr.inside_frames >= 2:
+                        if not self._is_duplicate_crossing(self._recent_entry_records, tr, now_epoch):
+                            tr.counted_entry = True
+                            self._recent_entry_records.append({
+                                "epoch": now_epoch, "cx": tr.centroid[0], "cy": tr.centroid[1], "emb": tr.embedding
+                            })
+                            new_entries.append(tr)
                 elif prev_side == "inside" and cur_side == "outside":
                     if tr.is_staff or tr.holding_broom:
                         staff_seen.append(tr)
-                    elif not tr.counted_exit:
-                        tr.counted_exit = True
-                        new_exits.append(tr)
+                    elif not tr.counted_exit and tr.outside_frames >= 2:
+                        if not self._is_duplicate_crossing(self._recent_exit_records, tr, now_epoch):
+                            tr.counted_exit = True
+                            self._recent_exit_records.append({
+                                "epoch": now_epoch, "cx": tr.centroid[0], "cy": tr.centroid[1], "emb": tr.embedding
+                            })
+                            new_exits.append(tr)
             tr.last_side = cur_side
 
             # Dükkandan çıkmadan önce usulsüz hareket analizi:
@@ -1726,22 +1936,20 @@ class PersonAndBagTracker:
                 tr.staff_name = match["name"]
                 tr.staff_score = score
 
-        # Süpürge / paspas / silme (temizlik aracı) kontrolü -> yürüyen müşterilerde yanlış pozitif üretme!
-        walk_speed = math.hypot(tr.velocity[0], tr.velocity[1])
-        is_stationary = walk_speed < max(6.0, bw * 0.14)
+        # Canlı takipte yalnızca fiziksel süpürge/paspas sap+başlık algılaması kullan (el/ayak salınımı yanlış alarm vermesin!)
         clean_probe = analyze_cleaning_tool_near_person(
             frame_bgr, fg_mask, box,
-            lower_motion_xs=tr.lower_motion_xs if is_stationary else None,
-            mid_motion_xs=tr.mid_motion_xs if is_stationary else None,
-            stationary_person=is_stationary,
+            lower_motion_xs=None,
+            mid_motion_xs=None,
+            stationary_person=False,
         )
-        if clean_probe["detected"]:
-            tr.broom_frames = min(10, tr.broom_frames + 1)
+        if clean_probe["detected"] and clean_probe["tool_type"] == "broom":
+            tr.broom_frames = min(12, tr.broom_frames + 1)
             tr.cleaning_tool_type = clean_probe["tool_type"]
             tr.cleaning_confidence = max(tr.cleaning_confidence, float(clean_probe["confidence"]))
         else:
             tr.broom_frames = max(0, tr.broom_frames - 2)
-        tr.holding_broom = tr.broom_frames >= 5
+        tr.holding_broom = tr.broom_frames >= 6
         if tr.holding_broom:
             tr.suspicion_score = 0.0
             tr.suspicion_reasons.clear()

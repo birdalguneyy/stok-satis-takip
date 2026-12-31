@@ -144,32 +144,24 @@ class PrinterAdapter {
     const pushBytes = (...arr) => chunks.push(Buffer.from(arr));
     const pushLine = (s = '') => chunks.push(Buffer.from(this._toAsciiTr(s) + '\n', 'ascii'));
 
-    // ESC @ (Init printer)
-    pushBytes(0x1b, 0x40);
+    // ESC @ (Init printer) + compact line spacing (20 dots)
+    pushBytes(0x1b, 0x40, 0x1b, 0x33, 0x14);
 
     if (data.isVeresiye) {
-      // Center + inverted + double size
-      pushBytes(0x1b, 0x61, 0x01, 0x1d, 0x42, 0x01, 0x1d, 0x21, 0x11, 0x1b, 0x45, 0x01);
+      pushBytes(0x1b, 0x61, 0x01, 0x1d, 0x42, 0x01, 0x1b, 0x45, 0x01);
       pushLine('  VERESIYE  ');
-      pushBytes(0x1b, 0x45, 0x00, 0x1d, 0x21, 0x00, 0x1d, 0x42, 0x00);
+      pushBytes(0x1b, 0x45, 0x00, 0x1d, 0x42, 0x00);
     }
 
-    // Center bold title
-    pushBytes(0x1b, 0x61, 0x01, 0x1b, 0x45, 0x01, 0x1d, 0x21, 0x01);
-    pushLine(data.title || 'SIPARIS BILGI FISI');
-    pushBytes(0x1d, 0x21, 0x00);
-    if (data.channelText) {
-      pushLine(`[ ${data.channelText} ]`);
-    }
+    // Compact center bold title
+    pushBytes(0x1b, 0x61, 0x01, 0x1b, 0x45, 0x01);
+    pushLine(data.title || 'GALLUS MAMA');
     pushBytes(0x1b, 0x45, 0x00, 0x1b, 0x61, 0x00);
 
-    pushLine(this._padLR(data.saleId ? `Fis No: #${data.saleId}` : 'Siparis Fisi', data.dateStr || '', W));
-    if (data.customerName) pushLine(`Musteri: ${data.customerName}`);
-    if (data.noteText) pushLine(`Not: ${data.noteText}`);
-    pushLine('='.repeat(W));
-    pushBytes(0x1b, 0x45, 0x01);
-    pushLine(this._padLR('URUN', 'TUTAR', W));
-    pushBytes(0x1b, 0x45, 0x00);
+    const chShort = data.isVeresiye ? 'VERESIYE' : String(data.channelText || 'NAKIT').replace(/MAĞAZA SATIŞI|MAGAZA SATISI/gi, '').replace(/[()]/g, '').trim() || 'NAKIT';
+    pushLine(this._padLR(`${data.saleId ? '#' + data.saleId : 'Fis'} ${data.dateStr || ''}`.trim(), chShort, W));
+    if (data.customerName) pushLine(`Musteri: ${String(data.customerName).slice(0, W - 9)}`);
+    if (data.noteText) pushLine(`Not: ${String(data.noteText).slice(0, W - 5)}`);
     pushLine('-'.repeat(W));
 
     const items = Array.isArray(data.items) ? data.items : [];
@@ -177,34 +169,23 @@ class PrinterAdapter {
       const name = String(it.product_name || 'Urun').trim() || 'Urun';
       const qty = Number(it.quantity || 1);
       const qtyStr = Number.isInteger(qty) ? String(qty) : qty.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
-      const unit = String(it.unit || 'adet').trim() || 'adet';
-      const unitPrice = Number(it.unit_price || 0).toFixed(2);
-      const sub = Number(it.subtotal != null ? it.subtotal : Math.round(qty * Number(it.unit_price || 0) * 100) / 100).toFixed(2);
-      pushBytes(0x1b, 0x45, 0x01);
-      pushLine(name.slice(0, W));
-      pushBytes(0x1b, 0x45, 0x00);
-      pushLine(this._padLR(`  ${qtyStr} ${unit} x ${unitPrice} TL`, `${sub} TL`, W));
+      const sub = `${Number(it.subtotal != null ? it.subtotal : Math.round(qty * Number(it.unit_price || 0) * 100) / 100).toFixed(2)} TL`;
+      const prefix = `${qtyStr}x `;
+      const maxName = Math.max(8, W - sub.length - prefix.length - 1);
+      pushLine(this._padLR(`${prefix}${name.slice(0, maxName)}`, sub, W));
     }
 
-    pushLine('='.repeat(W));
-    const totalQty = Number(data.totalQty || items.length);
-    const tQtyStr = Number.isInteger(totalQty) ? String(totalQty) : totalQty.toFixed(2);
-    pushLine(`Toplam Kalem: ${items.length} (${tQtyStr} birim)`);
+    pushLine('-'.repeat(W));
     if (data.hasDiff) {
-      pushLine(this._padLR('Ara Toplam:', `${Number(data.calcTotal || 0).toFixed(2)} TL`, W));
       pushLine(this._padLR(Number(data.diff || 0) < 0 ? 'Indirim:' : 'Fark:', `${Number(data.diff || 0).toFixed(2)} TL`, W));
     }
 
-    // Bold double-height total
-    pushBytes(0x1b, 0x45, 0x01, 0x1d, 0x21, 0x01);
-    pushLine(this._padLR('GENEL TOPLAM', `${Number(data.totalAmount || 0).toFixed(2)} TL`, W));
-    pushBytes(0x1d, 0x21, 0x00, 0x1b, 0x45, 0x00);
+    pushBytes(0x1b, 0x45, 0x01);
+    pushLine(this._padLR('TOPLAM', `${Number(data.totalAmount || 0).toFixed(2)} TL`, W));
+    pushBytes(0x1b, 0x45, 0x00);
 
-    pushLine('-'.repeat(W));
     pushBytes(0x1b, 0x61, 0x01);
     pushLine('Bilgi fisidir, mali degeri yoktur.');
-    pushLine('');
-    pushLine('');
     pushLine('');
     pushLine('');
     pushBytes(0x1b, 0x61, 0x00);

@@ -2275,6 +2275,42 @@ class CloudDatabase:
         """Arka plan servisi için SADECE gönderilmemiş verileri Firestore'a aktarır (0 READ)."""
         return self.sync_offline_data_with_firebase(user_id=user_id, allow_pull=False)
 
+    @staticmethod
+    def can_reach_firebase_host(timeout_sec: float = 2.0) -> bool:
+        import socket
+        try:
+            with socket.create_connection(("firestore.googleapis.com", 443), timeout=float(timeout_sec)):
+                return True
+        except OSError:
+            return False
+
+    def get_pending_cloud_sync_counts(self, user_id: Optional[int] = None) -> Dict[str, int]:
+        tables = (
+            "users", "categories", "products", "sales", "expenses",
+            "cash_movements", "shift_reports", "sale_refunds", "crm_customers",
+            "farm_customers", "farm_egg_sales", "farm_feed_purchases",
+        )
+        counts: Dict[str, int] = {}
+        total = 0
+        try:
+            with self.db.get_connection() as conn:
+                for tbl in tables:
+                    try:
+                        q = f"SELECT COUNT(*) AS c FROM {tbl} WHERE synced_to_cloud = 0"
+                        params: List[Any] = []
+                        if user_id is not None and tbl != "users":
+                            q += " AND (user_id = ? OR user_id IS NULL)"
+                            params.append(user_id)
+                        c = int(conn.execute(q, params).fetchone()["c"] or 0)
+                    except Exception:
+                        c = 0
+                    counts[tbl] = c
+                    total += c
+        except Exception:
+            pass
+        counts["total_pending"] = total
+        return counts
+
     def sync_offline_data_with_firebase(
         self,
         user_id: Optional[int] = None,
@@ -2311,11 +2347,9 @@ class CloudDatabase:
             to_push: List[tuple[str, str, str, int, Dict[str, Any]]] = []
             with self.db.get_connection() as conn:
                 unsynced_exists = False
-                for tbl in ["shift_reports", "cash_movements", "users", "categories", "products", "sales", "expenses", "farm_customers", "farm_egg_sales", "farm_feed_purchases"]:
+                for tbl in ["shift_reports", "cash_movements", "users", "categories", "products", "sales", "expenses", "crm_customers", "sale_refunds", "farm_customers", "farm_egg_sales", "farm_feed_purchases"]:
                     try:
                         q = f"SELECT 1 FROM {tbl} WHERE synced_to_cloud = 0"
-                        if tbl == "cash_movements":
-                            q += " AND edited_at IS NOT NULL"
                         params = []
                         if user_id is not None and tbl != "users":
                             q += " AND (user_id = ? OR user_id IS NULL)"
@@ -2395,7 +2429,7 @@ class CloudDatabase:
                     local_id = payload.pop("id")
                     to_push.append(("audit_logs", "audit_logs", payload["event_uuid"], local_id, payload))
 
-                movements_sql = "SELECT * FROM cash_movements WHERE synced_to_cloud = 0 AND edited_at IS NOT NULL"
+                movements_sql = "SELECT * FROM cash_movements WHERE synced_to_cloud = 0"
                 if user_id is not None:
                     movements_sql += " AND (user_id = ? OR user_id IS NULL)"
                 for movement in conn.execute(movements_sql, [user_id] if user_id is not None else []):
@@ -2455,6 +2489,34 @@ class CloudDatabase:
                     es_dict["synced_to_cloud"] = 1
                     to_push.append(("farm_egg_sales", "farm_egg_sales", f"u{es_uid}_es{es_id}", es_id, es_dict))
 
+                # 5.2b CRM CUSTOMERS & SALE REFUNDS
+                try:
+                    crm_q = "SELECT * FROM crm_customers WHERE synced_to_cloud = 0"
+                    crm_p = [user_id] if user_id is not None else []
+                    if user_id is not None:
+                        crm_q += " AND (user_id = ? OR user_id IS NULL)"
+                    for cc in conn.execute(crm_q, crm_p).fetchall():
+                        cc_dict = dict(cc)
+                        cc_id = cc_dict["id"]
+                        cc_uid = cc_dict.get("user_id") or 1
+                        cc_dict["synced_to_cloud"] = 1
+                        to_push.append(("crm_customers", "crm_customers", f"u{cc_uid}_crm{cc_id}", cc_id, cc_dict))
+                except Exception:
+                    pass
+                try:
+                    sr_q = "SELECT * FROM sale_refunds WHERE synced_to_cloud = 0"
+                    sr_p = [user_id] if user_id is not None else []
+                    if user_id is not None:
+                        sr_q += " AND (user_id = ? OR user_id IS NULL)"
+                    for sr in conn.execute(sr_q, sr_p).fetchall():
+                        sr_dict = dict(sr)
+                        sr_id = sr_dict["id"]
+                        sr_uid = sr_dict.get("user_id") or 1
+                        sr_dict["synced_to_cloud"] = 1
+                        to_push.append(("sale_refunds", "sale_refunds", f"u{sr_uid}_sr{sr_id}", sr_id, sr_dict))
+                except Exception:
+                    pass
+
                 # 5.3 FARM FEED PURCHASES
                 fp_query = "SELECT * FROM farm_feed_purchases WHERE synced_to_cloud = 0"
                 fp_params = [user_id] if user_id is not None else []
@@ -2502,6 +2564,36 @@ class CloudDatabase:
                             )
                         else:
                             conn.execute(f"UPDATE {table_name} SET synced_to_cloud = 1 WHERE id = ?", (row_id,))
+
+            # 5.9 PUSH RECENT CASH DAYS & LOWER DRAWER VAULT WHEN OFFLINE DATA EXISTS
+            if unsynced_exists and failed_count == 0:
+                try:
+                    cutoff_d = (get_turkey_now() - timedelta(days=3)).strftime("%Y-%m-%d")
+                    with self.db.get_connection() as conn:
+                        recent_days = [
+                            dict(r) for r in conn.execute(
+                                "SELECT * FROM cash_days WHERE business_date >= ?", (cutoff_d,)
+                            ).fetchall()
+                        ]
+                        self._ensure_app_settings_table(conn)
+                        vault_rows = [
+                            dict(r) for r in conn.execute(
+                                "SELECT key, value, updated_at FROM app_settings WHERE key LIKE 'lower_drawer_vault_%'"
+                            ).fetchall()
+                        ]
+                    for cd in recent_days:
+                        cd_uid = cd.get("user_id") or 1
+                        cd_dt = str(cd.get("business_date") or "")[:10]
+                        if cd_dt:
+                            self._sync_doc_to_cloud("cash_days", f"u{cd_uid}_{cd_dt}", cd)
+                    for vr in vault_rows:
+                        try:
+                            v_pay = json.loads(vr["value"]) if vr.get("value") else {}
+                            self._sync_doc_to_cloud("settings", str(vr["key"]), v_pay)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
 
             # 6. PUSH GEMINI API KEY IF LOCAL EXISTS AND RECORDS CHANGED
             key_file = DATA_DIR / "gemini_key.txt"

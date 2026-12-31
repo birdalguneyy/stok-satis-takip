@@ -478,6 +478,7 @@ async function bootstrap() {
 
   localBackendManager = new LocalBackendManager({ port: 18431, userDataDir });
   localBackendManager.start().catch(() => {});
+  localBackendManager.startHealthMonitor(20000);
   await localBackendManager.waitUntilReady(4500).catch(() => {});
 
   updaterService = new UpdaterService({

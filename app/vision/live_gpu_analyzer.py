@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from app.vision.bag_tracker import HybridBagEngine, OIV7_BAG_MODEL
+from app.vision.cv_enhancements import BagHandoverDetector, KalmanCentroidSmoother, probe_installed_cv_libraries
 from app.vision.face_recognition import CustomerFaceVault, FaceRecognitionEngine, SFACE_MODEL_NAME, YUNET_MODEL_NAME
 from app.vision.gpu_runtime import probe_gpu_runtime
 from app.vision.people_tracker import DEFAULT_MODELS_DIR, DEFAULT_YOLO_CONFIG_DIR, EntryLine, YoloByteTrackPeopleCounter
@@ -101,10 +102,15 @@ class LiveGpuAnalyzer:
         self._track_entry_ts: Dict[int, float] = {}
         self._track_has_new_bag: Dict[int, bool] = {}
         self._track_bag_conf: Dict[int, float] = {}
+        self._track_bag_handover_ts: Dict[int, float] = {}
+        self._recent_exit_history: List[Dict[str, Any]] = []
         self._total_customer_exits = 0
         self._receipted_customer_exits = 0
         self._unreceipted_customer_exits = 0
         self._fps = 0.0
+        self.centroid_smoother = KalmanCentroidSmoother()
+        self.handover_detector = BagHandoverDetector()
+        self.vision_libraries = probe_installed_cv_libraries()
 
     def update_entry_line(self, x_norm: float, inside_side: str = "left") -> None:
         with self._lock:
@@ -130,6 +136,31 @@ class LiveGpuAnalyzer:
             sold_ts=float(sold_ts if sold_ts is not None else time.time()),
             cashier_name=cashier_name,
         )
+
+    def record_late_sale(
+        self,
+        *,
+        sale_id: str | int,
+        receipt_no: str,
+        total_amount: float,
+        item_count: int = 1,
+        sold_ts: Optional[float] = None,
+        match_window_sec: float = 600.0,
+    ) -> Optional[Dict[str, Any]]:
+        ts = float(sold_ts if sold_ts is not None else time.time())
+        self.record_sale(sale_id=sale_id, receipt_no=receipt_no, total_amount=total_amount, item_count=item_count, sold_ts=ts)
+        with self._lock:
+            self._recent_exit_history = [x for x in self._recent_exit_history if (ts - float(x.get("exit_ts") or 0.0)) <= max(1800.0, match_window_sec)]
+            for ex in reversed(self._recent_exit_history):
+                if not ex.get("matched") and -15.0 <= (ts - float(ex.get("exit_ts") or 0.0)) <= match_window_sec:
+                    ex["matched"] = True
+                    ex["receipt_no"] = receipt_no
+                    ex["sale_id"] = sale_id
+                    if self._unreceipted_customer_exits > 0:
+                        self._unreceipted_customer_exits -= 1
+                    self._receipted_customer_exits += 1
+                    return dict(ex)
+        return None
 
     def _run_face_pass(self, frame_bgr: np.ndarray, active_tracks: List[Dict[str, Any]]) -> None:
         if self.face_engine is None or not self.face_engine.vault.list_profiles():
@@ -173,12 +204,26 @@ class LiveGpuAnalyzer:
             self._fps = float(people_res.get("inference_fps") or 0.0)
             active_tracks = people_res.get("active_tracks") or []
 
+            for tr in active_tracks:
+                tid = int(tr["track_id"])
+                bx = tr["bbox"]
+                cx, cy = (float(bx[0]) + float(bx[2])) * 0.5, (float(bx[1]) + float(bx[3])) * 0.5
+                sx, sy = self.centroid_smoother.smooth(tid, cx, cy)
+                tr["smoothed_centroid"] = (sx, sy)
+
             for tid in people_res.get("new_entries") or []:
                 self._track_entry_ts[int(tid)] = ts
 
             if self.face_engine is not None and active_tracks and (ts - self._last_face_ts) >= self.face_interval_sec:
                 self._last_face_ts = ts
                 self._run_face_pass(frame_bgr, active_tracks)
+
+            new_bag_handovers: List[Dict[str, Any]] = []
+            staff_bboxes = [
+                tuple(int(v) for v in tr["bbox"])
+                for tr in active_tracks
+                if int(tr["track_id"]) in self._staff_track_ids
+            ]
 
             if self.bag_engine is not None and active_tracks and (ts - self._last_bag_ts) >= self.bag_interval_sec:
                 self._last_bag_ts = ts
@@ -199,6 +244,29 @@ class LiveGpuAnalyzer:
                             entry_track_ids=entry_ids,
                             exit_track_ids=exit_ids,
                         )
+                        bags_map = bag_res.get("bags_by_person") or {}
+                        for e_tid in entry_ids:
+                            self.handover_detector.record_entry_bag_state(e_tid, bool(bags_map.get(str(e_tid))))
+                        fh, fw = frame_bgr.shape[:2]
+                        for tr_d in tracked_people_dicts:
+                            ctid = int(tr_d["track_id"])
+                            cbags = bags_map.get(str(ctid)) or []
+                            if cbags:
+                                # İlk görüldüğü saniye içerideyken henüz kayıt yoksa sonradan oluşan poşet olarak değerlendir
+                                hv = self.handover_detector.evaluate(
+                                    track_id=ctid,
+                                    bbox=tr_d["bbox"],
+                                    bags=cbags,
+                                    staff_bboxes=staff_bboxes,
+                                    frame_shape=(fh, fw),
+                                    now_epoch=ts,
+                                    customer_label=self._track_labels.get(ctid),
+                                )
+                                if hv is not None:
+                                    self._track_has_new_bag[ctid] = True
+                                    self._track_bag_conf[ctid] = max(self._track_bag_conf.get(ctid, 0.0), float(hv["confidence"]))
+                                    self._track_bag_handover_ts[ctid] = ts
+                                    new_bag_handovers.append(hv)
                         for rep in (bag_res.get("exit_reports") or []):
                             ptid = int(rep["track_id"])
                             if int(rep.get("new_bag_count") or 0) > 0:
@@ -261,19 +329,27 @@ class LiveGpuAnalyzer:
                     bag_confidence=self._track_bag_conf.get(tid, 0.72 if has_new_bag else 0.0),
                     camera_id=self.camera_id,
                 )
+                hv_ts = self._track_bag_handover_ts.get(tid)
                 if eval_res["status"] == "receipt_matched":
                     self._receipted_customer_exits += 1
+                    self._recent_exit_history.append({"track_id": tid, "exit_ts": ts, "handover_ts": hv_ts, "matched": True})
                 elif eval_res["status"] == "alert_raised" and eval_res.get("alert"):
                     self._unreceipted_customer_exits += 1
+                    self._recent_exit_history.append({"track_id": tid, "exit_ts": ts, "handover_ts": hv_ts, "matched": False})
                     alert = dict(eval_res["alert"])
                     alert["dwell_sec"] = round(dwell_sec, 1)
                     alert["customer_label"] = self._track_labels.get(tid) or f"Müşteri #{tid}"
+                    if hv_ts is not None:
+                        alert["bag_handover_ts"] = hv_ts
                     receipt_alerts.append(alert)
 
                 self._track_entry_ts.pop(tid, None)
                 self._track_has_new_bag.pop(tid, None)
                 self._track_bag_conf.pop(tid, None)
+                self._track_bag_handover_ts.pop(tid, None)
                 self._track_labels.pop(tid, None)
+                self.handover_detector.clear_track(tid)
+                self.centroid_smoother.drop(tid)
 
             return {
                 "vision_engine": f"GPU {self.people_model_name} + ByteTrack (GTX 1070)",
@@ -285,6 +361,7 @@ class LiveGpuAnalyzer:
                 "track_labels": {str(k): v for k, v in self._track_labels.items()},
                 "passerbys": people_res.get("passerbys", 0),
                 "current_inside": people_res.get("current_inside", 0),
+                "new_bag_handovers": new_bag_handovers,
                 "receipt_alerts": receipt_alerts,
                 **self.get_metrics(),
             }
@@ -300,4 +377,5 @@ class LiveGpuAnalyzer:
                 "receipted_customer_exits": self._receipted_customer_exits,
                 "unreceipted_customer_exits": self._unreceipted_customer_exits,
                 "unreceipted_exit_rate_pct": rate,
+                "vision_libraries": self.vision_libraries,
             }

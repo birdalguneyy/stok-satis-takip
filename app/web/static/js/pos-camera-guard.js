@@ -438,8 +438,11 @@
         else alert(data?.message || 'Bu satış için kayıtlı kamera görüntüsü bulunamadı.');
         return;
       }
+      const isHandover = data.moment_type === 'bag_handover';
       openEvidencePlayer({
-        title: `Satış Anı Kamera Kaydı (${label || receiptNo || saleId || ''})`,
+        title: isHandover
+          ? `🛍️ Poşet Teslim Anı (${label || receiptNo || saleId || ''})`
+          : `Satış Anı Kamera Kaydı (${label || receiptNo || saleId || ''})`,
         subtitle: data.summary || String(data.occurred_at || soldAt || ''),
         clipRel: data.clip_rel,
         startSec: data.start_sec || 0,
@@ -470,11 +473,13 @@
         ['all', 'Tümü'],
         ['entry', `🟢 Girişler (${sum.entries || 0})`],
         ['exit', `🚪 Çıkışlar (${sum.exits || 0})`],
+        ['handover', `🛍️ Poşet Teslimi (${sum.handovers || 0})`],
         ['shelf', `📦 Raf Alımları (${sum.shelves || 0})`],
         ['unpaid', `⚠️ Fişsiz / Alarm (${sum.unpaid || 0})`]
       ];
       const kindBadge = (ev) => {
         if (ev.kind === 'customer_entry') return '<span style="color:#34d399; font-weight:800;">🟢 Giriş</span>';
+        if (ev.kind === 'bag_handover') return '<span style="color:#f472b6; font-weight:800;">🛍️ Poşet Teslimi</span>';
         if (ev.kind === 'customer_exit') return ev.receipt_cut ? '<span style="color:#38bdf8; font-weight:800;">🚪 Çıkış (Fişli)</span>' : '<span style="color:#fbbf24; font-weight:800;">🚪 Çıkış (Fişsiz)</span>';
         if (ev.kind === 'shelf_pickup') return '<span style="color:#c084fc; font-weight:800;">📦 Raf Alımı</span>';
         return '<span style="color:#f87171; font-weight:800;">🚨 Alarm</span>';
@@ -572,7 +577,7 @@
 
       const segs = Array.isArray(data.segments) ? data.segments : [];
       const dates = Array.isArray(data.available_dates) ? data.available_dates : [data.date];
-      const tagLabel = (t) => ({ entry: '🟢 Giriş', exit: '🚪 Çıkış', shelf: '📦 Raf', sale: '🧾 Satış', cleaning: '🧹 Temizlik' })[t] || t;
+      const tagLabel = (t) => ({ entry: '🟢 Giriş', exit: '🚪 Çıkış', bag_handover: '🛍️ Poşet', shelf: '📦 Raf', sale: '🧾 Satış', cleaning: '🧹 Temizlik' })[t] || t;
 
       const allMinutes = [];
       segs.forEach((s, si) => {

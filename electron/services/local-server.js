@@ -816,8 +816,8 @@ class LocalDesktopServer {
     const bodyBuf = isBodyMethod ? await readRequestBody(req) : Buffer.alloc(0);
 
     const isLogin = method === 'POST' && ['/api/gate/verify', '/api/auth/login'].includes(pathname);
-    if (isLogin && this.localBackendManager && !this.localBackendManager.isFirebaseReady()) {
-      await this.localBackendManager.waitUntilReady(6000).catch(() => {});
+    if (isLogin && this.localBackendManager && !(this.localBackendManager.isLocalReady ? this.localBackendManager.isLocalReady() : this.localBackendManager.isFirebaseReady())) {
+      await this.localBackendManager.waitUntilReady(5000).catch(() => {});
       await this.localBackendManager.probeHealth(1500).catch(() => {});
     }
     const localFirebaseOrigin = this.localBackendManager ? this.localBackendManager.getActiveOrigin() : null;

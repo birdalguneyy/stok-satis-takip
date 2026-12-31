@@ -20,9 +20,15 @@ class LocalBackendManager {
     this.ready = false;
     this.hasFirebase = false;
     this.hydrationCompleted = false;
+    this.pendingCloudSync = 0;
     this.lastError = null;
     this.starting = false;
     this._readyWaiters = [];
+    this._monitorTimer = null;
+  }
+
+  isLocalReady() {
+    return Boolean(this.ready);
   }
 
   isFirebaseReady() {
@@ -30,7 +36,8 @@ class LocalBackendManager {
   }
 
   getActiveOrigin() {
-    return this.isFirebaseReady() ? this.origin : null;
+    // Route to local PC backend whenever it is ready (both online Firebase and offline SQLite!)
+    return this.isLocalReady() ? this.origin : null;
   }
 
   getStatus() {
@@ -39,8 +46,9 @@ class LocalBackendManager {
       ready: this.ready,
       hasFirebase: this.hasFirebase,
       hydrationCompleted: this.hydrationCompleted,
+      pendingCloudSync: this.pendingCloudSync,
       lastError: this.lastError,
-      mode: this.isFirebaseReady() ? 'local_firebase' : 'standby'
+      mode: this.isFirebaseReady() ? 'local_firebase' : (this.ready ? 'local_offline' : 'standby')
     };
   }
 
@@ -106,6 +114,7 @@ class LocalBackendManager {
         this.ready = true;
         this.hasFirebase = Boolean(json.has_firebase);
         this.hydrationCompleted = Boolean(json.hydration_completed);
+        this.pendingCloudSync = Number(json.pending_cloud_sync || 0);
         this.lastError = null;
         this._notifyWaiters();
         return this.getStatus();
@@ -204,7 +213,30 @@ class LocalBackendManager {
     });
   }
 
+  startHealthMonitor(intervalMs = 20000) {
+    this.stopHealthMonitor();
+    this._monitorTimer = setInterval(async () => {
+      try {
+        const st = await this.probeHealth(2000);
+        if (!st && !this.proc && !this.starting) {
+          await this.start();
+        }
+      } catch (_) {}
+    }, Math.max(5000, Number(intervalMs || 20000)));
+    if (typeof this._monitorTimer.unref === 'function') {
+      this._monitorTimer.unref();
+    }
+  }
+
+  stopHealthMonitor() {
+    if (this._monitorTimer) {
+      clearInterval(this._monitorTimer);
+      this._monitorTimer = null;
+    }
+  }
+
   stop() {
+    this.stopHealthMonitor();
     if (this.proc) {
       try { this.proc.kill(); } catch (_) {}
       this.proc = null;

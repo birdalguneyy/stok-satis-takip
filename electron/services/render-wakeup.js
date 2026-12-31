@@ -163,6 +163,7 @@ class RenderWakeUpService extends EventEmitter {
               internetOnline: true,
               firebaseConnected: true,
               hydrationCompleted: localRes.hydrationCompleted,
+              localSqliteReady: true,
               backendMode: 'local_firebase',
               lastCheckedAt: nowLocal,
               lastConnectedAt: nowLocal,
@@ -171,6 +172,23 @@ class RenderWakeUpService extends EventEmitter {
               attemptCount: attempt + 1
             });
             this.state.label = 'Bağlı (Doğrudan Firebase)';
+            return this.getStatus();
+          }
+          if (localRes.ok && !localRes.hasFirebase) {
+            const nowOff = new Date().toISOString();
+            this._setStatus(STATUS.OFFLINE, {
+              label: 'Çevrimdışı (Yerel PC · İnternet gelince Firebase senkronize edilir)',
+              internetOnline: false,
+              firebaseConnected: false,
+              hydrationCompleted: false,
+              localSqliteReady: true,
+              backendMode: 'local_offline',
+              lastCheckedAt: nowOff,
+              lastLatencyMs: localRes.latencyMs,
+              lastError: null,
+              attemptCount: attempt + 1
+            });
+            this.state.label = 'Çevrimdışı (Yerel PC · İnternet gelince Firebase senkronize edilir)';
             return this.getStatus();
           }
         }

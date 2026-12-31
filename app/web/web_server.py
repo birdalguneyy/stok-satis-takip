@@ -340,10 +340,31 @@ def health_ping():
         "git_commit": get_git_commit(),
         "git_branch": os.getenv("RENDER_GIT_BRANCH", "").strip() or None,
         "has_firebase": has_fb,
+        "local_sqlite_ready": True,
+        "pending_cloud_sync": int((cloud_db.get_pending_cloud_sync_counts() or {}).get("total_pending") or 0),
         "hydration_completed": bool(cloud_db._hydration_completed),
         "server_time": get_turkey_now_str(),
         "timestamp": time.time(),
     })
+
+
+@app.route("/api/sync/push-now", methods=["POST"])
+def api_sync_push_now():
+    try:
+        if not cloud_db.can_reach_firebase_host(2.0):
+            pend = cloud_db.get_pending_cloud_sync_counts()
+            return jsonify({
+                "ok": False,
+                "synced": False,
+                "offline": True,
+                "pending": int(pend.get("total_pending") or 0),
+                "message": "İnternet/Firebase bağlantısı henüz yok; kayıtlar bilgisayarda güvende.",
+            })
+        res = cloud_db.sync_offline_data_with_firebase(allow_pull=False)
+        pend = cloud_db.get_pending_cloud_sync_counts()
+        return jsonify({"ok": bool(res.get("synced")), "pending": int(pend.get("total_pending") or 0), **res})
+    except Exception as exc:
+        return jsonify({"ok": False, "synced": False, "message": str(exc)}), 500
 
 
 @app.route("/api/gate/verify", methods=["POST"])

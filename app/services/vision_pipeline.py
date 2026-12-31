@@ -1403,6 +1403,12 @@ class TrackedPerson:
     carrying_bag: bool = False
     entered_with_bag: bool = False
     bag_frames: int = 0
+    bag_handover_detected: bool = False
+    bag_handover_epoch: Optional[float] = None
+    bag_handover_at: Optional[str] = None
+    bag_handover_snapshot_rel: Optional[str] = None
+    bag_handover_clip_rel: Optional[str] = None
+    bag_handover_offset_sec: Optional[int] = None
     touched_shelf: bool = False
     shelf_ids: List[str] = field(default_factory=list)
     counted_entry: bool = False
@@ -1792,6 +1798,7 @@ class PersonAndBagTracker:
         suspicious_tracks: List[TrackedPerson] = []
         staff_seen: List[TrackedPerson] = []
         newly_identified_staff: List[TrackedPerson] = []
+        new_bag_handovers: List[TrackedPerson] = []
 
         for tid in list(self.tracks.keys()):
             tr = self.tracks[tid]
@@ -1808,6 +1815,14 @@ class PersonAndBagTracker:
             if (tr.is_staff or tr.holding_broom) and tr.counted_entry and not tr.reclassified_as_staff:
                 tr.reclassified_as_staff = True
                 newly_identified_staff.append(tr)
+
+            if (
+                tr.bag_handover_detected
+                and tr.bag_handover_epoch == now_epoch
+                and not tr.is_staff
+                and not tr.holding_broom
+            ):
+                new_bag_handovers.append(tr)
 
             cur_side = self._side_of_door(tr.centroid[0], w, prev_side=tr.last_side)
             if cur_side == "inside":
@@ -1868,6 +1883,7 @@ class PersonAndBagTracker:
             "suspicious_tracks": suspicious_tracks,
             "staff_seen": staff_seen,
             "newly_identified_staff": newly_identified_staff,
+            "new_bag_handovers": new_bag_handovers,
             "broom_detected": broom_active,
             "cleaning_tool_type": best_clean_track.cleaning_tool_type if best_clean_track else None,
             "cleaning_confidence": best_clean_track.cleaning_confidence if best_clean_track else 0.0,
@@ -1966,6 +1982,10 @@ class PersonAndBagTracker:
                 # Dışarıdayken veya içeri girdikten ilk 4 saniye içinde zaten poşet varsa -> dışarıdan getirilmiş poşet!
                 if tr.last_side == "outside" or (now_epoch - tr.first_seen_epoch) <= 4.0 or not tr.ever_inside:
                     tr.entered_with_bag = True
+                elif not tr.is_staff and not tr.holding_broom and tr.ever_inside and not tr.bag_handover_detected:
+                    tr.bag_handover_detected = True
+                    tr.bag_handover_epoch = now_epoch
+                    tr.bag_handover_at = timestamp_str
                 if not had_bag and not tr.entered_with_bag and tr.touched_shelf and tr.shelf_reach_frames >= 6 and not tr.has_receipt:
                     tr.suspicion_score = min(1.0, tr.suspicion_score + 0.55)
                     if "Raf teması sonrası poşet/gizleme hareketi" not in tr.suspicion_reasons:

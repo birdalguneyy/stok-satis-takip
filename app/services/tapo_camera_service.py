@@ -260,6 +260,7 @@ class TapoGuardianEngine:
         self._gpu_init_attempted: bool = False
         self._gpu_metrics: Dict[str, Any] = {}
         self._last_receipt_check_epoch: float = 0.0
+        self._track_handovers: Dict[int, Dict[str, Any]] = {}
         self._frame_quality: Dict[str, Any] = {"lighting_quality": "İyi", "tamper_suspected": False}
         self._live_crowd: Dict[str, Any] = {"customers": 0, "staff": 0, "crowd_level": "Sakin"}
         self._active_motion_session: Optional[Dict[str, Any]] = None
@@ -318,7 +319,7 @@ class TapoGuardianEngine:
             "unpaid_exit_instant_alarm": True,
             "employee_intervention_seconds": 25.0,
             "unbilled_alert_minutes": 5.0,
-            "sale_match_window_seconds": 300.0,
+            "sale_match_window_seconds": 600.0,
             "staff_match_threshold": 0.80,
             "door_line_x": 0.66,
             "outside_side": "right",
@@ -590,6 +591,7 @@ class TapoGuardianEngine:
                 "receipted_customer_exits": int(self._gpu_metrics.get("receipted_customer_exits") or daily.get("matched_sales") or 0),
                 "unreceipted_customer_exits": int(self._gpu_metrics.get("unreceipted_customer_exits") or 0),
                 "unreceipted_exit_rate_pct": float(self._gpu_metrics.get("unreceipted_exit_rate_pct") or 0.0),
+                "vision_libraries": self._gpu_metrics.get("vision_libraries") or {},
                 "daily_stats": daily,
                 "config": self.get_public_config(),
             }
@@ -1566,7 +1568,7 @@ class TapoGuardianEngine:
 
     def get_activity_timeline(self, *, date_filter: Optional[str] = None, kind: str = "all") -> Dict[str, Any]:
         day_s = (str(date_filter).strip()[:10] if date_filter else get_turkey_now_str("%Y-%m-%d"))
-        allowed = {"customer_entry", "customer_exit", "shelf_pickup", "unpaid_exit_alarm", "product_stolen_alarm"}
+        allowed = {"customer_entry", "customer_exit", "bag_handover", "shelf_pickup", "unpaid_exit_alarm", "product_stolen_alarm"}
         kind_l = str(kind or "all").strip().lower()
         with self._lock:
             available_dates = sorted({str(e.get("occurred_at") or "")[:10] for e in self._events if len(str(e.get("occurred_at") or "")) >= 10}, reverse=True)
@@ -1579,6 +1581,7 @@ class TapoGuardianEngine:
         summary = {
             "entries": sum(1 for e in day_evs if e.get("kind") == "customer_entry"),
             "exits": sum(1 for e in day_evs if e.get("kind") == "customer_exit"),
+            "handovers": sum(1 for e in day_evs if e.get("kind") == "bag_handover"),
             "shelves": sum(1 for e in day_evs if e.get("kind") == "shelf_pickup"),
             "unpaid": sum(1 for e in day_evs if (e.get("kind") == "customer_exit" and not e.get("receipt_cut")) or e.get("kind") in ("unpaid_exit_alarm", "product_stolen_alarm")),
         }
@@ -1586,6 +1589,8 @@ class TapoGuardianEngine:
             day_evs = [e for e in day_evs if e.get("kind") == "customer_entry"]
         elif kind_l in ("exit", "exits", "customer_exit"):
             day_evs = [e for e in day_evs if e.get("kind") == "customer_exit"]
+        elif kind_l in ("handover", "handovers", "bag_handover", "bag"):
+            day_evs = [e for e in day_evs if e.get("kind") == "bag_handover"]
         elif kind_l in ("shelf", "shelves", "shelf_pickup"):
             day_evs = [e for e in day_evs if e.get("kind") == "shelf_pickup"]
         elif kind_l in ("unpaid", "alarm", "alerts"):
@@ -1601,6 +1606,7 @@ class TapoGuardianEngine:
                 "label": f"{hh}:00 – {hh}:59",
                 "entries": 0,
                 "exits": 0,
+                "handovers": 0,
                 "shelves": 0,
                 "unpaid": 0,
                 "items": [],
@@ -1612,6 +1618,8 @@ class TapoGuardianEngine:
                 b["exits"] += 1
                 if not ev.get("receipt_cut"):
                     b["unpaid"] += 1
+            elif k == "bag_handover":
+                b["handovers"] += 1
             elif k == "shelf_pickup":
                 b["shelves"] += 1
             elif k in ("unpaid_exit_alarm", "product_stolen_alarm"):
@@ -1685,14 +1693,64 @@ class TapoGuardianEngine:
                 target_epoch = None
 
         with self._lock:
-            best_ev: Optional[Dict[str, Any]] = None
+            def _seg_for_epoch(ep_val: float) -> Tuple[Optional[str], int]:
+                all_segs_loc = list(self._continuous_segments)
+                if self._active_segment and all(s.get("id") != self._active_segment.get("id") for s in all_segs_loc):
+                    all_segs_loc.append(self._active_segment)
+                for seg in reversed(all_segs_loc):
+                    s_ep = float(seg.get("start_epoch") or 0.0)
+                    e_ep = float(seg.get("end_epoch") or s_ep + 900.0)
+                    rel = str(seg.get("clip_rel") or "")
+                    if s_ep - 10.0 <= ep_val <= e_ep + 30.0 and rel and (self.storage_dir / rel).is_file():
+                        return rel, max(0, int(ep_val - s_ep) - 4)
+                return None, 0
+
+            linked_evs: List[Dict[str, Any]] = []
             for ev in reversed(self._events):
-                if sid and str(ev.get("linked_sale_id") or "") == sid:
-                    best_ev = dict(ev)
-                    break
-                if rno and str(ev.get("receipt_no") or "") == rno:
-                    best_ev = dict(ev)
-                    break
+                if (sid and str(ev.get("linked_sale_id") or "") == sid) or (rno and str(ev.get("receipt_no") or "") == rno):
+                    linked_evs.append(dict(ev))
+
+            # Öncelik 1: Bağlı poşet teslim anı (fişin kesildiği an DEĞİL, poşetin alındığı an!)
+            handover_ev = next((e for e in linked_evs if e.get("kind") == "bag_handover" or e.get("handover_clip_rel") or e.get("bag_handover_clip_rel") or e.get("handover_snapshot_rel") or e.get("bag_handover_snapshot_rel")), None)
+            if handover_ev:
+                hv_clip = handover_ev.get("handover_clip_rel") or handover_ev.get("bag_handover_clip_rel") or (handover_ev.get("clip_rel") if handover_ev.get("kind") == "bag_handover" else None)
+                hv_off = handover_ev.get("handover_offset_sec") if handover_ev.get("handover_offset_sec") is not None else (handover_ev.get("bag_handover_offset_sec") if handover_ev.get("bag_handover_offset_sec") is not None else handover_ev.get("clip_offset_sec"))
+                hv_ep = handover_ev.get("handover_epoch") or handover_ev.get("bag_handover_epoch") or (handover_ev.get("epoch") if handover_ev.get("kind") == "bag_handover" else None)
+                hv_at = handover_ev.get("handover_occurred_at") or handover_ev.get("bag_handover_at") or handover_ev.get("occurred_at")
+                hv_snap = handover_ev.get("handover_snapshot_rel") or handover_ev.get("bag_handover_snapshot_rel") or handover_ev.get("snapshot_rel") or handover_ev.get("sale_snapshot_rel")
+                delay_s = handover_ev.get("receipt_delay_sec")
+                delay_lbl = f" · Fiş {max(0, round(float(delay_s) / 60.0))} dk sonra kesildi" if delay_s and float(delay_s) >= 30 else ""
+                if hv_clip and (self.storage_dir / hv_clip).is_file():
+                    return {
+                        "ok": True,
+                        "matched": True,
+                        "source": "bag_handover",
+                        "moment_type": "bag_handover",
+                        "clip_rel": hv_clip,
+                        "start_sec": max(0, int(hv_off or 0) - 4),
+                        "snapshot_rel": hv_snap,
+                        "occurred_at": hv_at,
+                        "receipt_delay_sec": delay_s,
+                        "summary": f"🛍️ Poşet Teslim Anı ({str(hv_at or '')[-8:]}){delay_lbl}",
+                    }
+                if hv_ep is not None:
+                    s_rel, s_off = _seg_for_epoch(float(hv_ep))
+                    if s_rel:
+                        return {
+                            "ok": True,
+                            "matched": True,
+                            "source": "bag_handover",
+                            "moment_type": "bag_handover",
+                            "clip_rel": s_rel,
+                            "start_sec": s_off,
+                            "snapshot_rel": hv_snap,
+                            "occurred_at": hv_at,
+                            "receipt_delay_sec": delay_s,
+                            "summary": f"🛍️ Poşet Teslim Anı ({str(hv_at or '')[-8:]}){delay_lbl}",
+                        }
+
+            # Öncelik 2: Diğer bağlı olaylar (shelf_pickup / customer_exit / customer_entry / sale_tagged)
+            best_ev = linked_evs[0] if linked_evs else None
             if best_ev:
                 clip_rel = best_ev.get("clip_rel")
                 offset_sec = max(0, int(best_ev.get("clip_offset_sec") or 0) - 5) if best_ev.get("clip_offset_sec") is not None else 0
@@ -1701,41 +1759,68 @@ class TapoGuardianEngine:
                         "ok": True,
                         "matched": True,
                         "source": "event",
+                        "moment_type": str(best_ev.get("kind") or "event"),
                         "clip_rel": clip_rel,
                         "start_sec": offset_sec,
-                        "snapshot_rel": best_ev.get("sale_snapshot_rel") or best_ev.get("snapshot_rel"),
+                        "snapshot_rel": best_ev.get("handover_snapshot_rel") or best_ev.get("bag_handover_snapshot_rel") or best_ev.get("snapshot_rel") or best_ev.get("sale_snapshot_rel"),
                         "occurred_at": best_ev.get("occurred_at"),
                         "summary": best_ev.get("summary") or "",
                     }
 
+            # Öncelik 3: Henüz bağlı değilse satıştan önceki 10 dk içindeki en yakın poşet teslim anı!
             if target_epoch is not None:
-                all_segs = list(self._continuous_segments)
-                if self._active_segment and all(s.get("id") != self._active_segment.get("id") for s in all_segs):
-                    all_segs.append(self._active_segment)
-                for seg in reversed(all_segs):
-                    s_ep = float(seg.get("start_epoch") or 0.0)
-                    e_ep = float(seg.get("end_epoch") or s_ep + 900.0)
-                    rel = str(seg.get("clip_rel") or "")
-                    if s_ep - 10.0 <= target_epoch <= e_ep + 30.0 and rel and (self.storage_dir / rel).is_file():
+                win_sec = float(self._config.get("sale_match_window_seconds") or 600.0)
+                cand_hv = next(
+                    (
+                        ev for ev in reversed(self._events)
+                        if ev.get("kind") == "bag_handover"
+                        and -15.0 <= (target_epoch - float(ev.get("epoch") or 0.0)) <= win_sec
+                    ),
+                    None,
+                )
+                if cand_hv:
+                    c_rel = cand_hv.get("clip_rel")
+                    c_off = max(0, int(cand_hv.get("clip_offset_sec") or 0) - 4)
+                    if not (c_rel and (self.storage_dir / c_rel).is_file()):
+                        c_rel, c_off = _seg_for_epoch(float(cand_hv.get("epoch") or target_epoch))
+                    delay_s = max(0.0, target_epoch - float(cand_hv.get("epoch") or target_epoch))
+                    if c_rel or cand_hv.get("snapshot_rel"):
                         return {
                             "ok": True,
                             "matched": True,
-                            "source": "continuous_segment",
-                            "clip_rel": rel,
-                            "start_sec": max(0, int(target_epoch - s_ep) - 5),
-                            "snapshot_rel": (best_ev or {}).get("sale_snapshot_rel") or (best_ev or {}).get("snapshot_rel"),
-                            "occurred_at": sold_at,
-                            "summary": f"Satış anı kaydı ({str(sold_at)[-8:]})",
+                            "source": "bag_handover",
+                            "moment_type": "bag_handover",
+                            "clip_rel": c_rel,
+                            "start_sec": c_off,
+                            "snapshot_rel": cand_hv.get("snapshot_rel"),
+                            "occurred_at": cand_hv.get("occurred_at"),
+                            "receipt_delay_sec": round(delay_s, 1),
+                            "summary": f"🛍️ Poşet Teslim Anı ({str(cand_hv.get('occurred_at') or '')[-8:]}) · Fiş {max(0, round(delay_s / 60.0))} dk sonra kesildi",
                         }
 
-            if best_ev and (best_ev.get("sale_snapshot_rel") or best_ev.get("snapshot_rel")):
+                s_rel, s_off = _seg_for_epoch(target_epoch)
+                if s_rel:
+                    return {
+                        "ok": True,
+                        "matched": True,
+                        "source": "continuous_segment",
+                        "moment_type": "continuous_segment",
+                        "clip_rel": s_rel,
+                        "start_sec": max(0, s_off - 1),
+                        "snapshot_rel": (best_ev or {}).get("snapshot_rel") or (best_ev or {}).get("sale_snapshot_rel"),
+                        "occurred_at": sold_at,
+                        "summary": f"Satış anı kaydı ({str(sold_at)[-8:]})",
+                    }
+
+            if best_ev and (best_ev.get("snapshot_rel") or best_ev.get("sale_snapshot_rel")):
                 return {
                     "ok": True,
                     "matched": True,
                     "source": "snapshot_only",
+                    "moment_type": str(best_ev.get("kind") or "snapshot_only"),
                     "clip_rel": None,
                     "start_sec": 0,
-                    "snapshot_rel": best_ev.get("sale_snapshot_rel") or best_ev.get("snapshot_rel"),
+                    "snapshot_rel": best_ev.get("handover_snapshot_rel") or best_ev.get("bag_handover_snapshot_rel") or best_ev.get("snapshot_rel") or best_ev.get("sale_snapshot_rel"),
                     "occurred_at": best_ev.get("occurred_at"),
                     "summary": best_ev.get("summary") or "",
                 }
@@ -1815,12 +1900,22 @@ class TapoGuardianEngine:
         with self._lock:
             if self._gpu_analyzer is not None:
                 try:
-                    self._gpu_analyzer.record_sale(
-                        sale_id=sale_id,
-                        receipt_no=rec_no,
-                        total_amount=float(total_amount or 0.0),
-                        sold_ts=ts,
-                    )
+                    win_g = float(self._config.get("sale_match_window_seconds") or 600.0)
+                    if hasattr(self._gpu_analyzer, "record_late_sale"):
+                        self._gpu_analyzer.record_late_sale(
+                            sale_id=sale_id,
+                            receipt_no=rec_no,
+                            total_amount=float(total_amount or 0.0),
+                            sold_ts=ts,
+                            match_window_sec=win_g,
+                        )
+                    else:
+                        self._gpu_analyzer.record_sale(
+                            sale_id=sale_id,
+                            receipt_no=rec_no,
+                            total_amount=float(total_amount or 0.0),
+                            sold_ts=ts,
+                        )
                 except Exception as exc:
                     logger.debug("GPU satış kaydı aktarılamadı: %s", exc)
             snap_rel = self._save_snapshot_bytes(self._latest_jpeg, f"fis_{sale_id}", sold_str)
@@ -1838,25 +1933,48 @@ class TapoGuardianEngine:
             self._recent_sales.append(sale_info)
             self._recent_sales = self._recent_sales[-100:]
 
-            # 1) Aktif/son satış eşleştirme penceresi içindeki en yakın fişsiz müşteri giriş/hareket olayını eşleştir
-            win_sec = float(self._config.get("sale_match_window_seconds") or 300.0)
+            # 1) Çıkış sonrası gecikmeli fiş desteği (varsayılan 10 dk): önce poşet teslim anı, sonra çıkış/raf olayı!
+            win_sec = float(self._config.get("sale_match_window_seconds") or 600.0)
             best_ev: Optional[Dict[str, Any]] = None
-            best_delta = float("inf")
+            best_score = float("inf")
             for ev in reversed(self._events):
-                if ev.get("kind") in ("customer_entry", "customer_exit", "motion_customer") and not ev.get("receipt_cut"):
-                    ev_ep = float(ev.get("epoch") or 0.0)
-                    delta = abs(ts - ev_ep)
-                    if delta <= win_sec and delta < best_delta:
-                        # Aktif veya raf teması olan olaylara öncelik ver
-                        weighted = delta * (0.65 if ev.get("kind") == "customer_entry" else 1.0)
-                        if weighted < best_delta:
-                            best_delta = weighted
-                            best_ev = ev
+                k_ev = ev.get("kind")
+                if k_ev not in ("bag_handover", "customer_exit", "shelf_pickup", "customer_entry", "motion_customer"):
+                    continue
+                if ev.get("receipt_cut"):
+                    continue
+                ev_ep = float(ev.get("epoch") or 0.0)
+                delay = ts - ev_ep
+                if not (-15.0 <= delay <= win_sec):
+                    continue
+                abs_d = abs(delay)
+                # Düşük puan = yüksek öncelik (poşet teslimi > poşetli çıkış > raf > diğer)
+                if k_ev == "bag_handover":
+                    weight = 0.20
+                elif k_ev == "customer_exit" and (ev.get("bag_handover_clip_rel") or ev.get("carrying_bag")):
+                    weight = 0.35
+                elif k_ev == "shelf_pickup":
+                    weight = 0.55
+                elif k_ev == "customer_exit":
+                    weight = 0.70
+                else:
+                    weight = 1.0
+                score = abs_d * weight
+                if score < best_score:
+                    best_score = score
+                    best_ev = ev
+
             matched_motion = False
             match_conf = 0.0
             if best_ev is not None:
-                raw_delta = abs(ts - float(best_ev.get("epoch") or ts))
-                match_conf = round(max(0.35, min(0.99, 1.0 - (raw_delta / max(1.0, win_sec)) * 0.6)), 2)
+                raw_delay = max(0.0, ts - float(best_ev.get("epoch") or ts))
+                match_conf = round(max(0.40, min(0.99, 1.0 - (raw_delay / max(1.0, win_sec)) * 0.55)), 2)
+                hv_clip = best_ev.get("bag_handover_clip_rel") or (best_ev.get("clip_rel") if best_ev.get("kind") == "bag_handover" else None)
+                hv_off = best_ev.get("bag_handover_offset_sec") if best_ev.get("bag_handover_offset_sec") is not None else (best_ev.get("clip_offset_sec") if best_ev.get("kind") == "bag_handover" else None)
+                hv_snap = best_ev.get("bag_handover_snapshot_rel") or (best_ev.get("snapshot_rel") if best_ev.get("kind") == "bag_handover" else None)
+                hv_ep = best_ev.get("bag_handover_epoch") or (best_ev.get("epoch") if best_ev.get("kind") == "bag_handover" else None)
+                hv_at = best_ev.get("bag_handover_at") or (best_ev.get("occurred_at") if best_ev.get("kind") == "bag_handover" else None)
+
                 best_ev["receipt_cut"] = True
                 best_ev["linked_sale_id"] = sale_id
                 best_ev["receipt_no"] = rec_no
@@ -1865,11 +1983,45 @@ class TapoGuardianEngine:
                 best_ev["payment_method"] = payment_method
                 best_ev["items_summary"] = items_summary
                 best_ev["match_confidence"] = match_conf
+                best_ev["receipt_delay_sec"] = round(raw_delay, 1)
+                if hv_clip:
+                    best_ev["handover_clip_rel"] = hv_clip
+                    best_ev["handover_offset_sec"] = hv_off
+                if hv_snap:
+                    best_ev["handover_snapshot_rel"] = hv_snap
+                if hv_ep is not None:
+                    best_ev["handover_epoch"] = hv_ep
+                if hv_at:
+                    best_ev["handover_occurred_at"] = hv_at
                 if snap_rel and not best_ev.get("sale_snapshot_rel"):
                     best_ev["sale_snapshot_rel"] = snap_rel
                 if not best_ev.get("clip_rel") and (self._active_motion_session or {}).get("clip_rel"):
                     best_ev["clip_rel"] = (self._active_motion_session or {}).get("clip_rel")
                 matched_motion = True
+
+                # Aynı müşteri track/profiline ait diğer fişsiz çıkış/giriş/teslim olaylarını da geriye dönük ödenmiş işaretle
+                m_tid = best_ev.get("track_id")
+                m_pid = best_ev.get("customer_profile_id")
+                for rel_ev in self._events:
+                    if rel_ev is best_ev or rel_ev.get("receipt_cut"):
+                        continue
+                    if rel_ev.get("kind") not in ("customer_exit", "customer_entry", "bag_handover"):
+                        continue
+                    rel_ep = float(rel_ev.get("epoch") or 0.0)
+                    if not (-15.0 <= (ts - rel_ep) <= win_sec):
+                        continue
+                    if (m_tid is not None and rel_ev.get("track_id") == m_tid) or (m_pid and rel_ev.get("customer_profile_id") == m_pid):
+                        rel_ev["receipt_cut"] = True
+                        rel_ev["linked_sale_id"] = sale_id
+                        rel_ev["receipt_no"] = rec_no
+                        rel_ev["receipt_delay_sec"] = round(max(0.0, ts - rel_ep), 1)
+                        if rel_ev.get("kind") == "customer_exit":
+                            rel_ev["status"] = "customer_exited_paid"
+                        if hv_clip:
+                            rel_ev["handover_clip_rel"] = hv_clip
+                            rel_ev["handover_offset_sec"] = hv_off
+                        if hv_snap:
+                            rel_ev["handover_snapshot_rel"] = hv_snap
 
             # Aktif müşteri izlerini ödendi olarak işaretle (kapıdan çıkarken bip bip çalmasın)
             paid_tracks = self._person_tracker.mark_active_customers_paid()
@@ -2686,7 +2838,37 @@ class TapoGuardianEngine:
                             "receipted_customer_exits": gpu_res.get("receipted_customer_exits", 0),
                             "unreceipted_customer_exits": gpu_res.get("unreceipted_customer_exits", 0),
                             "unreceipted_exit_rate_pct": gpu_res.get("unreceipted_exit_rate_pct", 0.0),
+                            "vision_libraries": gpu_res.get("vision_libraries") or {},
                         }
+                        for hv in (gpu_res.get("new_bag_handovers") or []):
+                            hv_tid = int(hv["track_id"])
+                            hv_snap = self._save_snapshot_bytes(cur_jpeg, "poset_teslim", now_str)
+                            hv_lbl = str(hv.get("customer_label") or f"Müşteri #{hv_tid}")
+                            self._track_handovers[hv_tid] = {
+                                "snapshot_rel": hv_snap,
+                                "clip_rel": c_rel_g,
+                                "offset_sec": c_off_g,
+                                "epoch": ts,
+                                "occurred_at": now_str,
+                            }
+                            self._events.append({
+                                "id": f"hv_g_{uuid.uuid4().hex[:10]}",
+                                "kind": "bag_handover",
+                                "camera_model": self._config.get("camera_model") or "Tapo TC71",
+                                "occurred_at": now_str,
+                                "epoch": ts,
+                                "track_id": hv_tid,
+                                "customer_label": hv_lbl,
+                                "confidence": hv.get("confidence", 0.8),
+                                "reason": hv.get("reason", "Yeni poşet teslimi"),
+                                "receipt_cut": False,
+                                "snapshot_rel": hv_snap,
+                                "clip_rel": c_rel_g,
+                                "clip_offset_sec": c_off_g,
+                                "status": "bag_handed_over",
+                                "summary": f"🛍️ Poşet Teslim Edildi ({hv_lbl}) — {hv.get('reason', 'Mağaza poşeti')}",
+                            })
+                            self._record_segment_minute(ts, now_str, motion_score=1.0, event_tag="bag_handover")
                         lbls_g = gpu_res.get("track_labels") or {}
                         for gid in (gpu_res.get("new_entry_ids") or []):
                             snap_ge = self._save_snapshot_bytes(cur_jpeg, "musteri_giris", now_str)
@@ -2710,7 +2892,8 @@ class TapoGuardianEngine:
                         for gid in (gpu_res.get("new_exit_ids") or []):
                             snap_gx = self._save_snapshot_bytes(cur_jpeg, "musteri_cikis", now_str)
                             cl_gx = lbls_g.get(str(gid)) or f"Müşteri #{gid}"
-                            paid_gx = any(float(s.get("epoch") or 0.0) >= ts - 300.0 for s in self._recent_sales)
+                            hv_info = self._track_handovers.pop(int(gid), None) or {}
+                            paid_gx = any(float(s.get("epoch") or 0.0) >= ts - 600.0 for s in self._recent_sales)
                             self._events.append({
                                 "id": f"exit_g_{uuid.uuid4().hex[:10]}",
                                 "kind": "customer_exit",
@@ -2719,12 +2902,18 @@ class TapoGuardianEngine:
                                 "epoch": ts,
                                 "track_id": gid,
                                 "customer_label": cl_gx,
+                                "carrying_bag": bool(hv_info),
+                                "bag_handover_snapshot_rel": hv_info.get("snapshot_rel"),
+                                "bag_handover_clip_rel": hv_info.get("clip_rel"),
+                                "bag_handover_offset_sec": hv_info.get("offset_sec"),
+                                "bag_handover_epoch": hv_info.get("epoch"),
+                                "bag_handover_at": hv_info.get("occurred_at"),
                                 "receipt_cut": paid_gx,
                                 "snapshot_rel": snap_gx,
                                 "clip_rel": c_rel_g,
                                 "clip_offset_sec": c_off_g,
                                 "status": "customer_exited_paid" if paid_gx else "customer_exited_unpaid",
-                                "summary": f"🚪 Müşteri Çıkışı ({cl_gx}) — {'✅ Fiş kesildi' if paid_gx else '⚠️ Fiş kesilmedi'}",
+                                "summary": f"🚪 Müşteri Çıkışı ({cl_gx}) — {'✅ Fiş kesildi' if paid_gx else '⚠️ Fiş kesilmedi'}" + (" · 🛍️ Poşetli" if hv_info else ""),
                             })
                             self._record_segment_minute(ts, now_str, event_tag="exit")
                         if gpu_res.get("new_entry_ids") or gpu_res.get("new_exit_ids"):
@@ -2835,6 +3024,38 @@ class TapoGuardianEngine:
                         "summary": f"👤 Çalışan algılandı ({tr.staff_name}) — Müşteri sayımına eklenmedi.",
                     })
 
+                for tr in ([] if gpu_handled_counting else (tracker_res.get("new_bag_handovers") or [])):
+                    c_rel_h, c_off_h = self._current_clip_ref(ts)
+                    snap_h = self._save_snapshot_bytes(cur_jpeg, "poset_teslim", now_str)
+                    tr.bag_handover_snapshot_rel = snap_h
+                    tr.bag_handover_clip_rel = c_rel_h
+                    tr.bag_handover_offset_sec = c_off_h
+                    lbl_h = tr.customer_label or f"İz #{tr.track_id}"
+                    self._track_handovers[tr.track_id] = {
+                        "snapshot_rel": snap_h,
+                        "clip_rel": c_rel_h,
+                        "offset_sec": c_off_h,
+                        "epoch": ts,
+                        "occurred_at": now_str,
+                    }
+                    self._events.append({
+                        "id": f"hv_{uuid.uuid4().hex[:10]}",
+                        "kind": "bag_handover",
+                        "camera_model": self._config.get("camera_model") or "Tapo TC71",
+                        "occurred_at": now_str,
+                        "epoch": ts,
+                        "track_id": tr.track_id,
+                        "customer_profile_id": tr.customer_profile_id,
+                        "customer_label": lbl_h,
+                        "receipt_cut": False,
+                        "snapshot_rel": snap_h,
+                        "clip_rel": c_rel_h,
+                        "clip_offset_sec": c_off_h,
+                        "status": "bag_handed_over",
+                        "summary": f"🛍️ Poşet Teslim Edildi ({lbl_h})",
+                    })
+                    self._record_segment_minute(ts, now_str, motion_score=1.0, event_tag="bag_handover")
+
                 for tr in ([] if gpu_handled_counting else tracker_res["new_entries"]):
                     self._scene_detector.record_track_boundary_point(tr.centroid[0] / float(w_s), tr.centroid[1] / float(h_s))
                     snap_rel = self._save_snapshot_bytes(cur_jpeg, "musteri_giris", now_str)
@@ -2908,6 +3129,7 @@ class TapoGuardianEngine:
                         for s in self._recent_sales
                     )
                     cust_lbl = tr.customer_label or tr.customer_profile_id or f"İz #{tr.track_id}"
+                    hv_c = self._track_handovers.pop(tr.track_id, None) or {}
                     self._events.append({
                         "id": f"exit_{uuid.uuid4().hex[:10]}",
                         "kind": "customer_exit",
@@ -2918,6 +3140,11 @@ class TapoGuardianEngine:
                         "customer_profile_id": tr.customer_profile_id,
                         "customer_label": cust_lbl,
                         "carrying_bag": tr.carrying_bag,
+                        "bag_handover_snapshot_rel": hv_c.get("snapshot_rel") or tr.bag_handover_snapshot_rel,
+                        "bag_handover_clip_rel": hv_c.get("clip_rel") or tr.bag_handover_clip_rel,
+                        "bag_handover_offset_sec": hv_c.get("offset_sec") if hv_c.get("offset_sec") is not None else tr.bag_handover_offset_sec,
+                        "bag_handover_epoch": hv_c.get("epoch") or tr.bag_handover_epoch,
+                        "bag_handover_at": hv_c.get("occurred_at") or tr.bag_handover_at,
                         "touched_shelf": tr.touched_shelf,
                         "shelf_ids": list(tr.shelf_ids),
                         "receipt_cut": has_paid,

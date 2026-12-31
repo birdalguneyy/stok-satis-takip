@@ -117,20 +117,31 @@ def main() -> None:
 
     has_firebase = False
     try:
-        has_firebase = bool(cloud_db.ensure_firebase())
+        if cloud_db.can_reach_firebase_host(2.0):
+            has_firebase = bool(cloud_db.ensure_firebase())
     except Exception:
         has_firebase = False
 
     _grant_windows_users_modify(data_dir)
 
-    if has_firebase:
-        def _hydrate() -> None:
+    def _auto_sync_loop() -> None:
+        import time as _time
+        while True:
             try:
-                cloud_db.ensure_initial_hydration()
+                if cloud_db.can_reach_firebase_host(2.0):
+                    if cloud_db.firestore_db is None:
+                        cloud_db.ensure_firebase(force=True)
+                    if cloud_db.firestore_db is not None:
+                        if not cloud_db._hydration_completed:
+                            cloud_db.ensure_initial_hydration()
+                        pend = cloud_db.get_pending_cloud_sync_counts()
+                        if int(pend.get("total_pending") or 0) > 0:
+                            cloud_db.sync_offline_data_with_firebase(allow_pull=False)
             except Exception:
                 pass
+            _time.sleep(25.0)
 
-        threading.Thread(target=_hydrate, name="GallusLocalHydration", daemon=True).start()
+    threading.Thread(target=_auto_sync_loop, name="GallusFirebaseAutoSync", daemon=True).start()
 
     sys.stdout.write(f"GALLUS_LOCAL_BACKEND_READY:{port}:firebase={'1' if has_firebase else '0'}\n")
     sys.stdout.flush()
